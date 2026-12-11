@@ -25,6 +25,9 @@ class MockCapture:
         self.resolution = (1920, 1080)
         self.monitors = [{"id": 0, "name": "Display 1", "rect": (0, 0, 1920, 1080)}]
 
+    def close(self):
+        pass
+
 class TestDeckButtonsAndAdminPrivileges(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         os.environ["MEIKOVA_TEST_MODE"] = "1"
@@ -107,6 +110,9 @@ class TestDeckButtonsAndAdminPrivileges(unittest.IsolatedAsyncioTestCase):
         mock_curtain_enable, mock_block_input, mock_is_admin
     ):
         service = HostService(relay_url="ws://localhost:9999", room_id="TEST_ADMIN_ROOM", pin="123456")
+        self.addCleanup(service.stop)
+        if getattr(service, "capture", None):
+            service.capture.close()
         service.capture = MockCapture()
         mock_ws = AsyncMock()
 
@@ -151,6 +157,9 @@ class TestDeckButtonsAndAdminPrivileges(unittest.IsolatedAsyncioTestCase):
         mock_block_input, mock_is_admin
     ):
         service = HostService(relay_url="ws://localhost:9999", room_id="TEST_NO_ADMIN_ROOM", pin="123456")
+        self.addCleanup(service.stop)
+        if getattr(service, "capture", None):
+            service.capture.close()
         service.capture = MockCapture()
         mock_ws = AsyncMock()
 
@@ -200,6 +209,9 @@ class TestDeckButtonsAndAdminPrivileges(unittest.IsolatedAsyncioTestCase):
     @patch("host_service.InputInjector.trigger_system_hotkey", return_value=True)
     async def test_non_privileged_hotkeys_succeed_for_standard_user(self, mock_hotkey, mock_is_admin):
         service = HostService(relay_url="ws://localhost:9999", room_id="TEST_STD_ROOM", pin="123456")
+        self.addCleanup(service.stop)
+        if getattr(service, "capture", None):
+            service.capture.close()
         service.capture = MockCapture()
         mock_ws = AsyncMock()
 

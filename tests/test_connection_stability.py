@@ -13,6 +13,9 @@ class TestConnectionStability(unittest.TestCase):
     def setUp(self):
         self.host = HostService(relay_url="ws://127.0.0.1:8080", room_id="TEST-ROOM-123", pin="1234")
 
+    def tearDown(self):
+        self.host.stop()
+
     def test_screen_stream_recovers_from_transient_capture_error(self):
         """Verify that _stream_screen catches transient capture exceptions and continues running."""
         async def run_test():

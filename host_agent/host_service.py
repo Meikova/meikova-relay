@@ -341,17 +341,15 @@ class HostService:
         self.on_status_change = None
         self.on_config_updated = None
 
-        # Clipboard Sync (Multi-type: Text, Images, Files)
+        # Clipboard Sync (started when HostService.start() runs)
         self.clipboard = ClipboardManager(
             on_clipboard_change=self._on_local_clipboard_change,
             on_clipboard_image=self._on_local_clipboard_image,
             on_clipboard_files=self._on_local_clipboard_files
         )
-        self.clipboard.start_listener()
 
-        # Cursor Shape Sync
+        # Cursor Shape Sync (started when HostService.start() runs)
         self.cursor_manager = CursorManager(on_cursor_change=self._on_local_cursor_change)
-        self.cursor_manager.start_listener()
 
         # Terminal Session (started on demand)
         self.terminal = TerminalManager(on_output=self._on_terminal_output)
@@ -432,24 +430,25 @@ class HostService:
         except Exception:
             pass
 
-        try:
-            if hasattr(self, "capture") and self.capture:
-                self.capture.close()
-            if hasattr(self, "_capture_executor") and self._capture_executor:
+        cleanup_ops = (
+            ("capture", lambda: self.capture.close() if getattr(self, "capture", None) else None),
+            ("audio_capture", lambda: self.audio_capture.stop() if getattr(self, "audio_capture", None) else None),
+            ("audio_playback", lambda: self.audio_playback.stop() if getattr(self, "audio_playback", None) else None),
+            ("cursor_manager", lambda: self.cursor_manager.stop_listener() if getattr(self, "cursor_manager", None) else None),
+            ("clipboard", lambda: self.clipboard.stop_listener() if getattr(self, "clipboard", None) else None),
+            ("terminal", lambda: self.terminal.stop() if getattr(self, "terminal", None) else None),
+        )
+        for name, fn in cleanup_ops:
+            try:
+                fn()
+            except Exception as e:
+                logger.warning(f"Cleanup failed for {name}: {e}")
+        if getattr(self, "_capture_executor", None):
+            try:
                 self._capture_executor.shutdown(wait=False, cancel_futures=True)
-                self._capture_executor = None
-            if hasattr(self, "audio_capture") and self.audio_capture:
-                self.audio_capture.stop()
-            if hasattr(self, "audio_playback") and self.audio_playback:
-                self.audio_playback.stop()
-            if hasattr(self, "cursor_manager") and self.cursor_manager:
-                self.cursor_manager.stop_listener()
-            if hasattr(self, "clipboard") and self.clipboard:
-                self.clipboard.stop_listener()
-            if hasattr(self, "terminal") and self.terminal:
-                self.terminal.stop()
-        except Exception:
-            pass
+            except Exception as e:
+                logger.warning(f"Cleanup failed for capture_executor: {e}")
+            self._capture_executor = None
 
         ws = getattr(self, "ws", None)
         loop = getattr(self, "loop", None)
@@ -3010,6 +3009,10 @@ class HostService:
             PowerManager.prevent_sleep(True)
 
         system_proxy = configure_system_proxies()
+        if getattr(self, "clipboard", None) and not getattr(self.clipboard, "_running", False):
+            self.clipboard.start_listener()
+        if getattr(self, "cursor_manager", None) and not getattr(self.cursor_manager, "_running", False):
+            self.cursor_manager.start_listener()
         parsed_url = urllib.parse.urlparse(self.relay_url)
         origin_scheme = "https" if parsed_url.scheme == "wss" else "http"
         origin_header = f"{origin_scheme}://{parsed_url.netloc}"
@@ -3161,6 +3164,16 @@ class HostService:
                             pass
                     await asyncio.sleep(5)
         finally:
+            if getattr(self, "cursor_manager", None):
+                try:
+                    self.cursor_manager.stop_listener()
+                except Exception:
+                    pass
+            if getattr(self, "clipboard", None):
+                try:
+                    self.clipboard.stop_listener()
+                except Exception:
+                    pass
             self.curtain_active_sessions.clear()
             privacy_curtain.disable()
             InputInjector.set_block_input(False)

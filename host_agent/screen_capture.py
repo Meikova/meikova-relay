@@ -1075,48 +1075,71 @@ class ScreenCapture:
     def _bg_capture_loop(self):
         """Dedicated background loop that grabs and encodes DWM screen updates while always yielding the GIL
         so the main asyncio WebSocket loop can stream frames and MKR0 ticks at 120-1000+ FPS."""
-        while not self._bg_stop_event.is_set():
-            now_poll = time.perf_counter()
-            if now_poll - self._last_poll_ts > 1.5:
-                self._bg_wake_event.clear()
-                self._bg_wake_event.wait(timeout=0.5)
-                continue
+        try:
+            while not self._bg_stop_event.is_set():
+                now_poll = time.perf_counter()
+                if now_poll - self._last_poll_ts > 1.5:
+                    self._bg_wake_event.clear()
+                    self._bg_wake_event.wait(timeout=0.5)
+                    continue
 
-            t0 = now_poll
-            prev_seq = self._last_encoded_seq
-            try:
-                self._capture_and_encode_sync(force=False)
-            except Exception:
-                pass
-            elapsed = time.perf_counter() - t0
-            frame_changed = (self._last_encoded_seq != prev_seq)
-            if not frame_changed and not getattr(self, "_last_frame_crisp_refined", True):
+                t0 = now_poll
+                prev_seq = self._last_encoded_seq
                 try:
-                    refined = self.maybe_encode_crisp_idle_frame(idle_after_sec=0.12)
-                    if refined:
-                        frame_changed = True
-                        cb = self._on_frame_ready_cb
-                        if cb is not None:
-                            try:
-                                cb()
-                            except Exception:
-                                pass
+                    self._capture_and_encode_sync(force=False)
                 except Exception:
                     pass
-            is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
-            # Yield GIL cleanly without artificial 6ms sleep ceiling when uncapped/high-FPS is active.
-            target_iv = max(0.0005, float(getattr(self, "bg_min_interval", 0.002)))
-            if is_input_hot or frame_changed:
-                wait_sec = max(0.0008, target_iv - elapsed)
-            else:
-                wait_sec = max(0.0035, min(0.008, target_iv - elapsed if target_iv > elapsed else 0.0035))
-            self._bg_wake_event.clear()
-            self._bg_wake_event.wait(timeout=wait_sec)
+                elapsed = time.perf_counter() - t0
+                frame_changed = (self._last_encoded_seq != prev_seq)
+                if not frame_changed and not getattr(self, "_last_frame_crisp_refined", True):
+                    try:
+                        refined = self.maybe_encode_crisp_idle_frame(idle_after_sec=0.12)
+                        if refined:
+                            frame_changed = True
+                            cb = self._on_frame_ready_cb
+                            if cb is not None:
+                                try:
+                                    cb()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
+                # Yield GIL cleanly without artificial 6ms sleep ceiling when uncapped/high-FPS is active.
+                target_iv = max(0.0005, float(getattr(self, "bg_min_interval", 0.002)))
+                if is_input_hot or frame_changed:
+                    wait_sec = max(0.0008, target_iv - elapsed)
+                else:
+                    wait_sec = max(0.0035, min(0.008, target_iv - elapsed if target_iv > elapsed else 0.0035))
+                self._bg_wake_event.clear()
+                self._bg_wake_event.wait(timeout=wait_sec)
+        finally:
+            # Close thread-local capture handles (including X11 mss socket on Linux) before worker exits.
+            tls_cap = getattr(self._tls, "native_cap", None)
+            if tls_cap is not None and tls_cap is not self._native_cap:
+                try:
+                    tls_cap.close()
+                except Exception:
+                    pass
+                self._tls.native_cap = None
+            tls_sct = getattr(self._tls, "sct", None)
+            if tls_sct is not None and tls_sct is not self._sct:
+                try:
+                    tls_sct.close()
+                except Exception:
+                    pass
+                self._tls.sct = None
 
     def close(self):
         """Releases native capture contexts and stops background producer thread."""
         self._bg_stop_event.set()
         self._bg_wake_event.set()
+        if self._bg_thread is not None and self._bg_thread.is_alive() and self._bg_thread is not threading.current_thread():
+            try:
+                self._bg_thread.join(timeout=0.5)
+            except Exception:
+                pass
+        self._bg_thread = None
         if getattr(self, "video_encoder", None) is not None:
             try:
                 self.video_encoder.close()
@@ -1285,6 +1308,29 @@ class ScreenCapture:
 
         return "delta", px_rects
 
+    def _encode_cv2_jpeg(self, arr, quality: int, subsampling: int, grayscale: bool = False) -> Optional[bytes]:
+        """Encodes numpy image via OpenCV while enforcing requested chroma subsampling."""
+        if cv2 is None:
+            return None
+        params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)]
+        if not grayscale:
+            samp_flag = getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR", None)
+            if samp_flag is not None:
+                factor_map = {
+                    0: getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444", None),
+                    1: getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_422", None),
+                    2: getattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_420", None),
+                }
+                factor = factor_map.get(subsampling)
+                if factor is not None:
+                    params.extend([int(samp_flag), int(factor)])
+                elif subsampling == 0:
+                    return None
+            elif subsampling == 0:
+                return None
+        ok, buf = cv2.imencode(".jpg", arr, params)
+        return buf.tobytes() if ok else None
+
     def _encode_subrect_bgra(self, full_arr, full_w: int, rx: int, ry: int, rw: int, rh: int, quality: int, subsampling: int, grayscale: bool) -> Optional[bytes]:
         """Zero-copy SIMD TurboJPEG sub-rectangle encoder using row stride pitch = full_w * 4."""
         if not grayscale and _CTYPES_TJ.available and full_arr.flags["C_CONTIGUOUS"]:
@@ -1301,8 +1347,7 @@ class ScreenCapture:
                 encoded = _CTYPES_TJ.encode_raw(sub_gray, rw, rh, rw, TJPF_GRAY, quality, subsampling, True)
                 if encoded:
                     return encoded
-            ok, buf = cv2.imencode(".jpg", sub_gray, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-            return buf.tobytes() if ok else None
+            return self._encode_cv2_jpeg(sub_gray, quality, subsampling, grayscale=True)
         if _PY_TJ is not None:
             try:
                 subsamp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
@@ -1315,12 +1360,11 @@ class ScreenCapture:
                 )
             except Exception:
                 pass
-        if cv2 is not None:
-            ok, buf = cv2.imencode(".jpg", sub, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-            if ok:
-                return buf.tobytes()
+        encoded = self._encode_cv2_jpeg(sub, quality, subsampling, grayscale=False)
+        if encoded:
+            return encoded
         img = Image.frombuffer("RGB", (rw, rh), sub.tobytes(), "raw", "BGRX", 0, 1)
-        return self._encode_pil_image(img, None)
+        return self._encode_pil_image(img, None, quality=quality, subsampling=subsampling)
 
     def _encode_bgra_with_delta(self, raw_bgra, width: int, height: int, effective_max_w: Optional[int], force_full: bool = False, auto_commit: bool = True) -> Optional[bytes]:
         """Adaptive Hybrid Encoder:
@@ -1525,9 +1569,9 @@ class ScreenCapture:
                         )
                         if encoded:
                             return encoded
-                    ok, buf = cv2.imencode('.jpg', arr_gray, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                    if ok:
-                        return buf.tobytes()
+                    encoded = self._encode_cv2_jpeg(arr_gray, quality, subsampling, grayscale=True)
+                    if encoded:
+                        return encoded
                 else:
                     if _CTYPES_TJ.available and arr.flags['C_CONTIGUOUS']:
                         encoded = _CTYPES_TJ.encode_raw(
@@ -1547,17 +1591,23 @@ class ScreenCapture:
                             )
                         except Exception:
                             pass
-                    ok, buf = cv2.imencode('.jpg', arr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                    if ok:
-                        return buf.tobytes()
+                    encoded = self._encode_cv2_jpeg(arr, quality, subsampling, grayscale=False)
+                    if encoded:
+                        return encoded
             except Exception:
                 pass
 
         # Fallback Path 3: Pillow with zero-copy Image.frombuffer
         img = Image.frombuffer("RGB", (width, height), raw_bgra, "raw", "BGRX", 0, 1)
-        return self._encode_pil_image(img, effective_max_w)
+        return self._encode_pil_image(img, effective_max_w, quality=quality, subsampling=subsampling)
 
-    def _encode_pil_image(self, img: Image.Image, effective_max_w: Optional[int]) -> bytes:
+    def _encode_pil_image(
+        self,
+        img: Image.Image,
+        effective_max_w: Optional[int],
+        quality: Optional[int] = None,
+        subsampling: Optional[int] = None,
+    ) -> bytes:
         if effective_max_w and img.width > effective_max_w:
             aspect = img.height / float(img.width)
             new_w = max(2, int(effective_max_w) & ~1)
@@ -1579,14 +1629,16 @@ class ScreenCapture:
             self._tls.pil_buf = buf
         buf.seek(0)
         buf.truncate(0)
+        eff_quality = self.quality if quality is None else max(10, min(100, int(quality)))
+        eff_sub = getattr(self, "subsampling", 2) if subsampling is None else int(subsampling)
         save_kwargs = {
             "format": "JPEG",
-            "quality": self.quality,
+            "quality": eff_quality,
             "optimize": False,
             "fastdct": True,
         }
         if not getattr(self, "grayscale", False):
-            save_kwargs["subsampling"] = getattr(self, "subsampling", 2)
+            save_kwargs["subsampling"] = eff_sub
 
         img.save(buf, **save_kwargs)
         return buf.getvalue()

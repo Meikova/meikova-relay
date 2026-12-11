@@ -17,7 +17,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 from PIL import Image
@@ -180,6 +180,41 @@ class TestAdaptiveHybridCodecAndCrispness(unittest.TestCase):
         self.assertNotEqual(sof_idx, -1)
         self.assertEqual(crisp[sof_idx + 11], 0x11, "Idle refinement frame must use 4:4:4 Y subsampling")
         self.assertTrue(self.cap._last_frame_crisp_refined)
+
+    def test_cv2_and_pillow_fallback_honor_444_without_turbojpeg(self):
+        """Regression guard for Windows/Linux CI hosts without native turbojpeg DLL."""
+        import host_agent.screen_capture as sc_mod
+
+        f1 = _make_pattern_bgra(640, 360, 0)
+        f2 = f1.copy()
+        f2[40:96, 80:176, 0] = 25
+        f2[40:96, 80:176, 1] = 235
+        f2[40:96, 80:176, 2] = 245
+
+        with patch.object(sc_mod._CTYPES_TJ, "_lib", None), patch.object(sc_mod, "_PY_TJ", None):
+            # Path A: OpenCV imencode fallback without TurboJPEG
+            self.cap._encode_bgra_with_delta(f1, 640, 360, None, force_full=True)
+            pkt = self.cap._encode_bgra_with_delta(f2, 640, 360, None, force_full=False)
+            self.assertIsNotNone(pkt)
+            self.assertEqual(pkt[:4], DELTA_MAGIC)
+            _, _, _, _, jlen = struct.unpack_from(">HHHHI", pkt, 10)
+            jbytes = pkt[22 : 22 + jlen]
+            sof_idx = jbytes.find(b"\xff\xc0")
+            self.assertNotEqual(sof_idx, -1)
+            comp_bytes = jbytes[sof_idx + 9 : sof_idx + 18]
+            self.assertEqual((comp_bytes[2], comp_bytes[5], comp_bytes[8]), (0x11, 0x11, 0x11))
+
+            # Path B: Pillow fallback when OpenCV is also unavailable
+            with patch.object(sc_mod, "cv2", None):
+                self.cap._last_change_ts = time.perf_counter() - 0.5
+                self.cap._last_frame_crisp_refined = False
+                self.cap._last_raw_frame_arr = f2.copy()
+                self.cap._last_raw_frame_dims = (640, 360)
+                crisp_pil = self.cap.maybe_encode_crisp_idle_frame(idle_after_sec=0.05)
+                self.assertIsNotNone(crisp_pil)
+                sof_pil = crisp_pil.find(b"\xff\xc0")
+                self.assertNotEqual(sof_pil, -1)
+                self.assertEqual(crisp_pil[sof_pil + 11], 0x11)
 
     def test_video_congestion_adapts_bitrate_without_downscaling_resolution(self):
         svc = HostService(relay_url="wss://relay.example.com", room_id="VID-BITRATE", pin="123456")

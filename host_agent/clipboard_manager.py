@@ -5,6 +5,7 @@ import ctypes
 import io
 import base64
 import hashlib
+import shutil
 import struct
 from typing import Callable, Optional, Tuple, List
 
@@ -373,10 +374,16 @@ class ClipboardManager:
                 pass
 
     def _loop(self):
+        linux_tool_available = None
+        if self._init_platform not in ("win32", "darwin"):
+            linux_tool_available = bool(shutil.which("xclip") or shutil.which("xsel"))
         while self._running:
             try:
                 if sys.platform != self._init_platform:
                     self._stop_event.wait(0.08)
+                    continue
+                if sys.platform not in ("win32", "darwin") and linux_tool_available is False:
+                    self._stop_event.wait(0.5)
                     continue
                 if sys.platform == "win32":
                     seq = user32.GetClipboardSequenceNumber()
@@ -403,17 +410,17 @@ class ClipboardManager:
                         has_text, has_files, has_image = True, True, True
 
                 # 1. Text
-                if has_text:
+                if has_text and self._running:
                     curr_text = self.get_clipboard_text()
                     if curr_text and curr_text != self.last_text:
                         self.last_text = curr_text
                         if self.on_clipboard_change:
                             self.on_clipboard_change(curr_text)
-                        time.sleep(0.08)
+                        self._stop_event.wait(0.08)
                         continue
 
                 # 2. Image
-                if has_image and self.on_clipboard_image:
+                if has_image and self.on_clipboard_image and self._running:
                     img_data = self.get_clipboard_image()
                     if img_data:
                         b64, mime = img_data
@@ -421,18 +428,18 @@ class ClipboardManager:
                         if h != self.last_image_hash:
                             self.last_image_hash = h
                             self.on_clipboard_image(b64, mime)
-                            time.sleep(0.08)
+                            self._stop_event.wait(0.08)
                             continue
 
                 # 3. Files
-                if has_files and self.on_clipboard_files:
+                if has_files and self.on_clipboard_files and self._running:
                     files = self.get_clipboard_files()
                     if files and files != self.last_files:
                         self.last_files = files
                         self.on_clipboard_files(files)
-                        time.sleep(0.08)
+                        self._stop_event.wait(0.08)
                         continue
 
             except Exception:
                 pass
-            self._stop_event.wait(0.08)
+            self._stop_event.wait(0.08 if sys.platform == "win32" else 0.25)

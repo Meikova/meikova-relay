@@ -36,6 +36,7 @@ class TestTwentyPointUpgrade(unittest.IsolatedAsyncioTestCase):
     def test_01_uncapped_fps_and_custom_fps_limit_controls(self):
         """Item 1: Uncapped FPS mode (0 = Unlimited) and custom FPS Limit up to 1000 FPS."""
         service = HostService(relay_url="ws://localhost:9999", room_id="FPS-ROOM", pin="123456", fps_limit=0, uncapped_fps=True)
+        self.addCleanup(service.stop)
         self.assertTrue(service.uncapped_fps)
         self.assertEqual(service.fps_limit, 0)
         self.assertGreaterEqual(service.fps, 240)
@@ -47,6 +48,7 @@ class TestTwentyPointUpgrade(unittest.IsolatedAsyncioTestCase):
     def test_02_anti_aliasing_and_even_aspect_ratio_preservation(self):
         """Item 2: Eliminate jagged edges (NEAREST neighbor removed) and aspect distortion."""
         sc = ScreenCapture(quality=80, max_width=1920)
+        self.addCleanup(sc.close)
         sc.set_custom_resolution(2560, 1440)
         self.assertEqual(sc.resolution, (2560, 1440))
         # Physical monitor capture rect must not be overwritten by virtual output resolution
@@ -95,6 +97,7 @@ class TestTwentyPointUpgrade(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="modalRemoteHostConfig"', html)
 
         service = HostService(relay_url="ws://localhost:9999", room_id="CAP-ROOM", pin="123456")
+        self.addCleanup(service.stop)
         mock_ws = AsyncMock()
         await service.handle_control_event(json.dumps({"type": "get_host_config"}), mock_ws)
         sent = json.loads(mock_ws.send.call_args[0][0])
@@ -228,6 +231,7 @@ class TestTwentyPointUpgrade(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args.resolution, "1920x1080")
 
         svc = HostService(relay_url="ws://localhost:8080", room_id="RD-TEST9", stream_mode="low_latency_drop")
+        self.addCleanup(svc.stop)
         self.assertEqual(svc.stream_mode, "low_latency_drop")
         self.assertIn("stream_mode", svc.get_host_config_dict())
 
