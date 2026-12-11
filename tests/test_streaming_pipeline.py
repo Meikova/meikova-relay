@@ -33,7 +33,8 @@ class TestStreamingPipeline(unittest.TestCase):
 
     def test_preset_suggested_scale_is_1to1_only_for_native(self):
         # 30Hz matching resolution selects native_1to1 and suggests 1to1
-        res = self.service.negotiate_optimal_display_profile(client_w=1920, client_h=1080, client_fps=30)
+        host_w, host_h = self.service.capture.resolution
+        res = self.service.negotiate_optimal_display_profile(client_w=max(1920, host_w), client_h=max(1080, host_h), client_fps=30)
         self.assertEqual(res["recommended_preset"], "native_1to1")
         self.assertEqual(res["suggested_scale"], "1to1")
 

@@ -910,6 +910,7 @@
       'toast.requires_admin_hotkey': 'Tổ hợp phím SAS (Ctrl+Alt+Del) yêu cầu quyền Quản trị viên (Admin) trên máy trạm',
       'toast.requires_admin_power': 'Tác vụ nguồn yêu cầu quyền Quản trị viên (Admin) trên máy trạm',
       'dashboard.group_all': 'Tất cả',
+      'dashboard.group_default': 'Mặc định',
       'dashboard.group_fav': 'Yêu thích',
       'dashboard.group_work': 'Văn phòng',
       'dashboard.group_servers': 'Máy chủ (Server)',
@@ -1058,7 +1059,7 @@
 
       'nav.home': 'Trang chủ',
       'ro.landing': 'TRANG CHỦ // GIỚI THIỆU',
-      'landing.badge': 'v1.6.2 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS',
+      'landing.badge': 'v1.6.3 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS',
       'landing.hero_title': 'ĐIỀU KHIỂN TỪ XA ĐA NỀN TẢNG CHÍNH XÁC CAO',
       'landing.hero_subtitle': 'Màn hình 120 FPS, âm thanh 2 chiều, kéo thả bố cục đa màn hình, thanh Deck 3 chế độ thông minh và quản trị máy trạm Windows, macOS, Linux an toàn qua Outbound Relay.',
       'landing.os_support_lbl': 'MÁY TRẠM HỖ TRỢ:',
@@ -2513,6 +2514,7 @@
       'toast.requires_admin_hotkey': 'Sending SAS (Ctrl+Alt+Del) requires Administrator privileges on remote host',
       'toast.requires_admin_power': 'Power restart / shutdown requires Administrator privileges on remote host',
       'dashboard.group_all': 'All',
+      'dashboard.group_default': 'Default',
       'dashboard.group_fav': 'Favorites',
       'dashboard.group_work': 'Office / Work',
       'dashboard.group_servers': 'Servers',
@@ -2661,7 +2663,7 @@
 
       'nav.home': 'Home',
       'ro.landing': 'HOME // OVERVIEW',
-      'landing.badge': 'v1.6.2 // OWASP HARDENED // CROSS-PLATFORM // WINDOWS • LINUX • MACOS • IPADOS',
+      'landing.badge': 'v1.6.3 // OWASP HARDENED // CROSS-PLATFORM // WINDOWS • LINUX • MACOS • IPADOS',
       'landing.hero_title': 'PRECISION CROSS-PLATFORM REMOTE CONTROL',
       'landing.hero_subtitle': '120 FPS display, 2-way audio, multi-monitor grid layout, 3-mode smart deck, and secure remote control for Windows, macOS, and Linux workstations via Outbound Relay.',
       'landing.os_support_lbl': 'SUPPORTED WORKSTATIONS:',
