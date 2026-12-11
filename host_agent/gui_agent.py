@@ -48,7 +48,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.6.1"
+APP_VERSION = "1.6.2"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -2321,13 +2321,34 @@ class HostApi:
         relay_url = self._config.get("relay") or "wss://meikova-relay.onrender.com"
         info = check_for_updates(relay_url, APP_VERSION)
         if info:
-            return {"success": True, "update": info}
-        return {"success": True, "message": "Up to date", "version": APP_VERSION}
+            return {"success": True, "available": True, "update": info, "version": APP_VERSION}
+        return {"success": True, "available": False, "message": "Up to date", "version": APP_VERSION}
 
     def apply_update_now(self) -> dict:
         relay_url = self._config.get("relay") or "wss://meikova-relay.onrender.com"
-        ok = check_and_apply_update(relay_url, APP_VERSION)
-        return {"success": ok}
+        info = check_for_updates(relay_url, APP_VERSION)
+        if not info or not info.get("available"):
+            self._log(f"Đang ở phiên bản mới nhất (v{APP_VERSION}).")
+            return {"success": True, "available": False, "version": APP_VERSION}
+        latest = info.get("latest_version", "")
+        self._log(f"Đang tải bản cập nhật v{latest} và sẽ tự khởi động lại...")
+        def _bg_apply():
+            def _release_locks():
+                try:
+                    if self._host_service:
+                        self._host_service.stop()
+                except Exception:
+                    pass
+                try:
+                    if _single_instance_lock:
+                        _single_instance_lock.release()
+                except Exception:
+                    pass
+            ok = apply_update(info["download_url"], on_before_exit=_release_locks, latest_version=latest)
+            if not ok:
+                self._log(f"Không thể tự động cập nhật v{latest} (kiểm tra quyền ghi thư mục cài đặt hoặc mạng).")
+        threading.Thread(target=_bg_apply, daemon=True, name="ManualUpdateWorker").start()
+        return {"success": True, "available": True, "latest_version": latest}
 
     def disconnect_client(self):
         if self._host_service and self._host_service.ws and self._host_service.loop:
@@ -3071,12 +3092,18 @@ def main():
         except Exception:
             pass
 
-    # Start auto-update polling loop if enabled
+    # Start auto-update polling loop if enabled (releases mutex & terminates cleanly via os._exit on swap)
     if initial_config.get("auto_update", True):
         relay_target = initial_config.get("relay") or initial_config.get("relay_url")
         if relay_target:
+            def _release_before_auto_update():
+                try:
+                    if _single_instance_lock:
+                        _single_instance_lock.release()
+                except Exception:
+                    pass
             try:
-                start_auto_update_loop(relay_target, APP_VERSION)
+                start_auto_update_loop(relay_target, APP_VERSION, on_before_exit=_release_before_auto_update)
             except Exception:
                 pass
 
@@ -3122,9 +3149,17 @@ def main():
             sys.exit(0)
 
     # System-wide single instance check (Named Mutex / lockfile)
+    # When relaunched via --updated, retry mutex acquisition briefly while old process exits cleanly
     global _single_instance_lock
     _single_instance_lock = SingleInstanceLock("MeikovaRelayHost_AppMutex")
-    if not _single_instance_lock.acquire():
+    acquired = _single_instance_lock.acquire()
+    if not acquired and "--updated" in sys.argv:
+        for _ in range(25):
+            time.sleep(0.2)
+            acquired = _single_instance_lock.acquire()
+            if acquired:
+                break
+    if not acquired:
         # Another instance is already running or initializing. Try IPC SHOW command with retry.
         for _ in range(15):
             resp = send_ipc_command("SHOW")

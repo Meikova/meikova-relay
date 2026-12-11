@@ -31,38 +31,79 @@ def parse_semver(ver_str: str) -> Tuple[int, ...]:
     return tuple(parts)
 
 
-def check_for_updates(relay_url: str, current_version: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
-    """Polls the relay server's /api/version endpoint to check for newer releases."""
-    if not relay_url:
-        return None
+def _check_github_latest_release(current_version: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    """Fallback check directly against GitHub Releases latest API if relay /api/version is unavailable."""
     try:
-        http_base = relay_url.replace("ws://", "http://").replace("wss://", "https://").rstrip("/")
-        api_url = f"{http_base}/api/version"
-        req = urllib.request.Request(api_url, headers={"User-Agent": f"MeikovaRelayHost/{current_version}"})
+        api_url = "https://api.github.com/repos/Meikova/meikova-relay/releases/latest"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": f"MeikovaRelayHost/{current_version}",
+                "Accept": "application/vnd.github+json",
+            },
+        )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
-                remote_version = data.get("version", "")
-                if remote_version and parse_semver(remote_version) > parse_semver(current_version):
-                    dl_url = data.get("download_url") or f"/api/download/app/{'MeikovaRelayHost.exe' if sys.platform == 'win32' else 'meikova-relay-host'}"
-                    if not dl_url.startswith("http"):
-                        dl_url = f"{http_base}{dl_url if dl_url.startswith('/') else '/' + dl_url}"
+                tag = str(data.get("tag_name") or "").strip()
+                remote_ver = tag.lstrip("vV")
+                if remote_ver and parse_semver(remote_ver) > parse_semver(current_version):
+                    asset_name = "MeikovaRelayHost.exe" if sys.platform == "win32" else ("MeikovaRelayHost" if sys.platform == "darwin" else "meikova-relay-host")
+                    dl_url = f"https://github.com/Meikova/meikova-relay/releases/latest/download/{asset_name}"
+                    for a in (data.get("assets") or []):
+                        if a.get("name") == asset_name and a.get("browser_download_url"):
+                            dl_url = a["browser_download_url"]
+                            break
                     return {
                         "available": True,
                         "current_version": current_version,
-                        "latest_version": remote_version,
+                        "latest_version": remote_ver,
                         "download_url": dl_url,
-                        "name": data.get("name", "Meikova Relay")
+                        "name": "Meikova Relay",
                     }
     except Exception:
         pass
     return None
 
 
-def apply_update(download_url: str, target_exe: Optional[Path] = None, restart_args: Optional[list] = None) -> bool:
-    """Downloads updated binary, performs atomic swap via NTFS rename, and relaunches."""
+def check_for_updates(relay_url: str, current_version: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    """Polls the relay server's /api/version endpoint (with GitHub Releases fallback) to check for newer releases."""
+    if relay_url:
+        try:
+            http_base = relay_url.replace("ws://", "http://").replace("wss://", "https://").rstrip("/")
+            api_url = f"{http_base}/api/version"
+            req = urllib.request.Request(api_url, headers={"User-Agent": f"MeikovaRelayHost/{current_version}"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    remote_version = data.get("version", "")
+                    if remote_version and parse_semver(remote_version) > parse_semver(current_version):
+                        dl_url = data.get("download_url") or f"/api/download/{'MeikovaRelayHost.exe' if sys.platform == 'win32' else 'meikova-relay-host'}"
+                        if not dl_url.startswith("http"):
+                            dl_url = f"{http_base}{dl_url if dl_url.startswith('/') else '/' + dl_url}"
+                        return {
+                            "available": True,
+                            "current_version": current_version,
+                            "latest_version": remote_version,
+                            "download_url": dl_url,
+                            "name": data.get("name", "Meikova Relay")
+                        }
+                    return None
+        except Exception:
+            pass
+    return _check_github_latest_release(current_version, timeout=timeout)
+
+
+def apply_update(
+    download_url: str,
+    target_exe: Optional[Path] = None,
+    restart_args: Optional[list] = None,
+    on_before_exit: Optional[Callable[[], None]] = None,
+    latest_version: str = "",
+) -> bool:
+    """Downloads updated binary, performs atomic swap via NTFS rename, releases locks, relaunches, and exits process."""
     is_frozen = getattr(sys, "frozen", False)
-    if sys.platform == "win32" and not is_frozen:
+    if sys.platform == "win32" and not is_frozen and target_exe is None:
         return False
 
     target = (target_exe or Path(sys.executable)).resolve()
@@ -70,9 +111,9 @@ def apply_update(download_url: str, target_exe: Optional[Path] = None, restart_a
     old_backup = target.with_suffix(".exe.old" if sys.platform == "win32" else ".old")
 
     try:
-        # Download update with chunked stream
+        # Download update with chunked stream (90s timeout for ~80MB GitHub asset over WAN)
         req = urllib.request.Request(download_url, headers={"User-Agent": "MeikovaRelayAutoUpdater"})
-        with urllib.request.urlopen(req, timeout=60.0) as resp, open(str(temp_update), "wb") as out:
+        with urllib.request.urlopen(req, timeout=90.0) as resp, open(str(temp_update), "wb") as out:
             shutil.copyfileobj(resp, out, length=64 * 1024)
 
         # Validate downloaded binary integrity
@@ -109,14 +150,32 @@ def apply_update(download_url: str, target_exe: Optional[Path] = None, restart_a
         else:
             temp_update.replace(target)
 
+        if latest_version:
+            try:
+                (target.parent / ".installed_version").write_text(str(latest_version).strip() + "\n", encoding="utf-8")
+            except Exception:
+                pass
+
+        # Release single-instance mutex & sockets BEFORE spawning the replacement process
+        if on_before_exit:
+            try:
+                on_before_exit()
+            except Exception:
+                pass
+
         # Filter out existing --updated from argv to avoid duplication
         raw_args = restart_args if restart_args is not None else sys.argv[1:]
         clean_args = [a for a in raw_args if a != "--updated"]
         args = [str(target), "--updated"] + clean_args
 
-        # Spawn new binary
-        subprocess.Popen(args, cwd=str(target.parent), close_fds=True)
-        sys.exit(0)
+        # Spawn new binary detached from current console/job
+        creation_flags = 0
+        if sys.platform == "win32":
+            creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        subprocess.Popen(args, cwd=str(target.parent), close_fds=True, creationflags=creation_flags)
+        # CRITICAL: os._exit(0) terminates the ENTIRE process even when invoked from AutoUpdateWorker daemon thread
+        # (sys.exit(0) in a background thread only kills that thread, leaving the old GUI & mutex alive forever!).
+        os._exit(0)
     except Exception:
         # Rollback atomic swap if failure occurred
         try:
@@ -162,26 +221,34 @@ def check_and_apply_update(
     relay_url: str,
     current_version: str,
     target_exe: Optional[Path] = None,
-    restart_args: Optional[list] = None
+    restart_args: Optional[list] = None,
+    on_before_exit: Optional[Callable[[], None]] = None,
 ) -> bool:
     """Checks relay server for newer version and applies atomic swap if available."""
     info = check_for_updates(relay_url, current_version)
     if info and info.get("available") and info.get("download_url"):
-        return apply_update(info["download_url"], target_exe=target_exe, restart_args=restart_args)
+        return apply_update(
+            info["download_url"],
+            target_exe=target_exe,
+            restart_args=restart_args,
+            on_before_exit=on_before_exit,
+            latest_version=info.get("latest_version", ""),
+        )
     return False
 
 
 def start_auto_update_loop(
     relay_url: str,
     current_version: str,
-    interval_seconds: float = 1800.0,
+    interval_seconds: float = 300.0,
     target_exe: Optional[Path] = None,
-    on_update_found: Optional[Callable[[Dict[str, Any]], None]] = None
+    on_update_found: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_before_exit: Optional[Callable[[], None]] = None,
 ) -> threading.Thread:
     """Spawns background daemon thread to periodically poll for updates and apply atomic swap."""
     def _loop():
-        # Delay initial check by 20 seconds so application boots smoothly
-        time.sleep(20.0)
+        # Delay initial check by 10 seconds so application boots smoothly
+        time.sleep(10.0)
         while True:
             try:
                 info = check_for_updates(relay_url, current_version)
@@ -191,7 +258,12 @@ def start_auto_update_loop(
                             on_update_found(info)
                         except Exception:
                             pass
-                    apply_update(info["download_url"], target_exe=target_exe)
+                    apply_update(
+                        info["download_url"],
+                        target_exe=target_exe,
+                        on_before_exit=on_before_exit,
+                        latest_version=info.get("latest_version", ""),
+                    )
                     break
             except Exception:
                 pass

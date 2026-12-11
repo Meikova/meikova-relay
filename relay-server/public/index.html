@@ -21,8 +21,8 @@
   <meta name="apple-mobile-web-app-title" content="Meikova Relay">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   
-  <link rel="stylesheet" href="/css/tokens.css?v=1.6.1">
-  <link rel="stylesheet" href="/css/style.css?v=1.6.1">
+  <link rel="stylesheet" href="/css/tokens.css?v=1.6.2">
+  <link rel="stylesheet" href="/css/style.css?v=1.6.2">
 </head>
 <body>
 
@@ -175,7 +175,7 @@
           <div class="landing-hero-left">
             <div class="landing-telemetry-badge mono-font">
               <span class="status-dot online"></span>
-              <span data-i18n="landing.badge">v1.6.1 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS</span>
+              <span data-i18n="landing.badge">v1.6.2 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS</span>
             </div>
 
             <h1 class="landing-hero-title brand-font" data-i18n="landing.hero_title">ĐIỀU KHIỂN TỪ XA ĐA NỀN TẢNG CHÍNH XÁC CAO</h1>
@@ -1189,7 +1189,7 @@
           </div>
           <div class="guard-telemetry guard-telemetry--br mono-font" aria-hidden="true">
             <span class="telemetry-label" data-i18n="deck.telemetry_engine">ENGINE</span>
-            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.6.1</span>
+            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.6.2</span>
           </div>
 
           <!-- Central Ambient Glass Instrument Card -->
@@ -4034,13 +4034,13 @@
       <input type="hidden" id="inpMetaRoomId">
       <div class="form-group">
         <label for="inpMetaGroupName" data-i18n="dashboard.meta_group_label">Nhóm máy trạm (Group)</label>
-        <input type="text" id="inpMetaGroupName" class="instrument-input mono-font" placeholder="VD: Văn phòng, Server, Cá nhân..." data-i18n-placeholder="dashboard.ph_meta_group" list="groupSuggestions">
-        <datalist id="groupSuggestions">
-          <option value="Favorites"></option>
-          <option value="Work"></option>
-          <option value="Servers"></option>
-          <option value="Personal"></option>
-        </datalist>
+        <div class="meta-group-combobox" id="metaGroupCombobox">
+          <input type="text" id="inpMetaGroupName" class="instrument-input mono-font meta-group-input" placeholder="VD: Văn phòng, Server, Cá nhân..." data-i18n-placeholder="dashboard.ph_meta_group" autocomplete="off" spellcheck="false">
+          <button type="button" id="btnToggleMetaGroupDropdown" class="meta-group-toggle" aria-label="Chọn nhóm máy trạm" tabindex="-1">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 6 8 10 12 6"/></svg>
+          </button>
+          <div id="metaGroupDropdown" class="meta-group-dropdown hidden" role="listbox"></div>
+        </div>
       </div>
       <div class="form-group">
         <label for="inpMetaTags" data-i18n="dashboard.meta_tags_label">Thẻ gắn (Tags - cách nhau bởi dấu phẩy)</label>
@@ -4057,13 +4057,13 @@
     </div>
   </div>
 
-  <script src="/js/i18n.js?v=1.6.1"></script>
-  <script src="/js/sync_engine.js?v=1.6.1"></script>
-  <script src="/js/app.js?v=1.6.1"></script>
+  <script src="/js/i18n.js?v=1.6.2"></script>
+  <script src="/js/sync_engine.js?v=1.6.2"></script>
+  <script src="/js/app.js?v=1.6.2"></script>
   <script>
     if ('serviceWorker' in navigator && !window.pywebview) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js?v=1.6.1').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.6.2').then((reg) => {
           document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
               reg.update().catch(() => {});

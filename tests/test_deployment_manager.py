@@ -168,5 +168,40 @@ class TestDeploymentManager(unittest.TestCase):
         res = self_deploy_if_needed(relaunch=False)
         self.assertIsInstance(res, bool)
 
+    def test_auto_updater_uses_os_exit_and_releases_locks(self):
+        """Verifies apply_update invokes on_before_exit, writes .installed_version, and calls os._exit(0)
+        instead of thread-only sys.exit(0) so the old GUI process releases its SingleInstanceLock mutex."""
+        import io
+        from unittest.mock import patch, MagicMock
+        from host_agent.auto_updater import apply_update
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_path = Path(tmp_dir)
+            exe_path = temp_path / ("MeikovaRelayHost.exe" if sys.platform == "win32" else "meikova-relay-host")
+            exe_path.write_bytes(b"MZ" + b"0" * 3_100_000)
+
+            fake_payload = b"MZ" + b"1" * 3_200_000
+            fake_resp = io.BytesIO(fake_payload)
+            fake_resp.__enter__ = lambda s: s
+            fake_resp.__exit__ = lambda s, *a: False
+
+            released = []
+            with patch("urllib.request.urlopen", return_value=fake_resp), \
+                 patch("subprocess.Popen") as mock_popen, \
+                 patch("os._exit", side_effect=SystemExit(0)) as mock_os_exit:
+                with self.assertRaises(SystemExit):
+                    apply_update(
+                        "https://example.com/MeikovaRelayHost.exe",
+                        target_exe=exe_path,
+                        restart_args=["--gui"],
+                        on_before_exit=lambda: released.append(True),
+                        latest_version="1.6.2",
+                    )
+
+            self.assertEqual(released, [True], "on_before_exit must run before spawning replacement binary")
+            mock_popen.assert_called_once()
+            mock_os_exit.assert_called_once_with(0)
+            self.assertEqual((temp_path / ".installed_version").read_text(encoding="utf-8").strip(), "1.6.2")
+
 if __name__ == "__main__":
     unittest.main()

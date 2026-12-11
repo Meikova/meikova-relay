@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.6.1';
+    const PWA_VER = '1.6.2';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -12060,6 +12060,126 @@
   }
 
   const getDeviceMetaModal = () => document.getElementById('modalDeviceMeta');
+  const metaGroupCombobox = document.getElementById('metaGroupCombobox');
+  const inpMetaGroupName = document.getElementById('inpMetaGroupName');
+  const btnToggleMetaGroupDropdown = document.getElementById('btnToggleMetaGroupDropdown');
+  const metaGroupDropdown = document.getElementById('metaGroupDropdown');
+
+  function getPresetGroupItems() {
+    const base = [
+      { value: 'Default', label: t('dashboard.group_default') !== 'dashboard.group_default' ? t('dashboard.group_default') : 'Mặc định' },
+      { value: 'Favorites', label: t('dashboard.group_fav') !== 'dashboard.group_fav' ? t('dashboard.group_fav') : 'Yêu thích' },
+      { value: 'Work', label: t('dashboard.group_work') !== 'dashboard.group_work' ? t('dashboard.group_work') : 'Văn phòng' },
+      { value: 'Servers', label: t('dashboard.group_servers') !== 'dashboard.group_servers' ? t('dashboard.group_servers') : 'Máy chủ (Server)' },
+      { value: 'Personal', label: t('dashboard.group_personal') !== 'dashboard.group_personal' ? t('dashboard.group_personal') : 'Cá nhân' }
+    ];
+    const seen = new Set(base.map(i => i.value.toLowerCase()));
+    seen.add('mặc định');
+    if (Array.isArray(currentDeviceList)) {
+      currentDeviceList.forEach(d => {
+        const g = String(d?.group_name || '').trim();
+        if (g && !seen.has(g.toLowerCase())) {
+          seen.add(g.toLowerCase());
+          base.push({ value: g, label: g });
+        }
+      });
+    }
+    return base;
+  }
+
+  function formatGroupDisplayValue(rawVal) {
+    const clean = String(rawVal || 'Default').trim() || 'Default';
+    const items = getPresetGroupItems();
+    const hit = items.find(i => i.value.toLowerCase() === clean.toLowerCase() || i.label.toLowerCase() === clean.toLowerCase());
+    return hit ? hit.value : clean;
+  }
+
+  function closeMetaGroupDropdown() {
+    metaGroupDropdown?.classList.add('hidden');
+    metaGroupCombobox?.classList.remove('open');
+  }
+
+  function renderMetaGroupDropdown(filterText = '') {
+    if (!metaGroupDropdown) return;
+    const items = getPresetGroupItems();
+    const curRaw = String(inpMetaGroupName?.value || '').trim();
+    const q = String(filterText || '').trim().toLowerCase();
+    const filtered = q
+      ? items.filter(i => i.value.toLowerCase().includes(q) || i.label.toLowerCase().includes(q))
+      : items;
+
+    let html = filtered.map(item => {
+      const isAct = curRaw.toLowerCase() === item.value.toLowerCase() || curRaw.toLowerCase() === item.label.toLowerCase();
+      const subHtml = item.label.toLowerCase() !== item.value.toLowerCase()
+        ? `<span class="meta-group-option-sub mono-font">${escapeHtml(item.value)}</span>`
+        : '';
+      return `<button type="button" class="meta-group-option ${isAct ? 'active' : ''}" data-group-val="${escapeHtml(item.value)}" role="option" aria-selected="${isAct ? 'true' : 'false'}">
+        <span>${escapeHtml(item.label)}</span>
+        ${subHtml}
+      </button>`;
+    }).join('');
+
+    if (q && !items.some(i => i.value.toLowerCase() === q || i.label.toLowerCase() === q)) {
+      html += `<button type="button" class="meta-group-option" data-group-val="${escapeHtml(curRaw)}" role="option">
+        <span>+ ${escapeHtml(curRaw)}</span>
+        <span class="meta-group-option-sub mono-font">NEW</span>
+      </button>`;
+    }
+
+    metaGroupDropdown.innerHTML = html;
+    metaGroupDropdown.classList.remove('hidden');
+    metaGroupCombobox?.classList.add('open');
+  }
+
+  inpMetaGroupName?.addEventListener('focus', () => {
+    // Always show full group list on focus (unlike native datalist which hides all options when pre-filled!)
+    renderMetaGroupDropdown('');
+  });
+
+  inpMetaGroupName?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    renderMetaGroupDropdown('');
+  });
+
+  inpMetaGroupName?.addEventListener('input', () => {
+    renderMetaGroupDropdown(inpMetaGroupName.value);
+  });
+
+  inpMetaGroupName?.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      closeMetaGroupDropdown();
+    }
+  });
+
+  btnToggleMetaGroupDropdown?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (metaGroupDropdown && !metaGroupDropdown.classList.contains('hidden')) {
+      closeMetaGroupDropdown();
+    } else {
+      inpMetaGroupName?.focus();
+      renderMetaGroupDropdown('');
+    }
+  });
+
+  metaGroupDropdown?.addEventListener('mousedown', (e) => {
+    const opt = e.target.closest('.meta-group-option');
+    if (!opt) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const val = opt.getAttribute('data-group-val') || 'Default';
+    if (inpMetaGroupName) {
+      inpMetaGroupName.value = val;
+    }
+    closeMetaGroupDropdown();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (metaGroupCombobox && !metaGroupCombobox.contains(e.target)) {
+      closeMetaGroupDropdown();
+    }
+  });
+
   document.addEventListener('click', (e) => {
     const metaBtn = e.target.closest('.btn-edit-device-meta');
     if (!metaBtn) return;
@@ -12070,31 +12190,35 @@
     if (!modal) return;
     document.getElementById('inpMetaRoomId').value = room;
     document.getElementById('deviceMetaSubtitle').textContent = `${metaBtn.dataset.name || room} // ${room}`;
-    document.getElementById('inpMetaGroupName').value = metaBtn.dataset.group || 'Default';
+    document.getElementById('inpMetaGroupName').value = formatGroupDisplayValue(metaBtn.dataset.group || 'Default');
     document.getElementById('inpMetaTags').value = metaBtn.dataset.tags || '';
     document.getElementById('inpMetaNotes').value = metaBtn.dataset.notes || '';
+    closeMetaGroupDropdown();
     modal.classList.remove('hidden');
   });
 
   document.getElementById('btnCancelDeviceMeta')?.addEventListener('click', () => {
+    closeMetaGroupDropdown();
     getDeviceMetaModal()?.classList.add('hidden');
   });
 
   getDeviceMetaModal()?.addEventListener('click', (e) => {
     if (e.target === getDeviceMetaModal()) {
+      closeMetaGroupDropdown();
       getDeviceMetaModal()?.classList.add('hidden');
     }
   });
 
   document.getElementById('btnSaveDeviceMeta')?.addEventListener('click', async () => {
     const roomId = document.getElementById('inpMetaRoomId')?.value;
-    const groupName = document.getElementById('inpMetaGroupName')?.value.trim() || 'Default';
+    const groupName = formatGroupDisplayValue(document.getElementById('inpMetaGroupName')?.value.trim() || 'Default');
     const tags = document.getElementById('inpMetaTags')?.value.trim() || '';
     const notes = document.getElementById('inpMetaNotes')?.value.trim() || '';
     if (!roomId) return;
     try {
       const res = await apiFetch('/api/devices/meta', 'POST', { roomId, groupName, tags, notes });
       if (res && res.success) {
+        closeMetaGroupDropdown();
         getDeviceMetaModal()?.classList.add('hidden');
         showToast(t('toast.save_meta_success'), 'success');
         loadDeviceFleet(true);
