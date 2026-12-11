@@ -1610,16 +1610,45 @@ echo.
 echo [1/4] Don dep ma nguon legacy (neu co)...
 powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%TARGET_DIR%' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.py','.pyc','.pyw' } | Remove-Item -Force -ErrorAction SilentlyContinue; if (Test-Path '%TARGET_DIR%\\__pycache__') { Remove-Item -Path '%TARGET_DIR%\\__pycache__' -Recurse -Force -ErrorAction SilentlyContinue }"
 
-echo [2/4] Kiem tra va cap nhat ban Standalone Desktop (.exe)...
+echo [2/4] Kiem tra va cap nhat ban Standalone Desktop (v${APP_VERSION})...
 powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gui_agent\\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 600"
 
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe.new'); if ((Get-Item '%TARGET_DIR%\\MeikovaRelayHost.exe.new').Length -gt 5000000) { Move-Item -Path '%TARGET_DIR%\\MeikovaRelayHost.exe.new' -Destination '%TARGET_DIR%\\MeikovaRelayHost.exe' -Force } } catch { Write-Host ('[!] Khong the cap nhat tu server: ' + $_.Exception.Message) }"
-if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
-
-if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
-    echo Dang tai MeikovaRelayHost.exe tu Relay Server...
-    powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { (New-Object Net.WebClient).DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe') } catch {}"
+set "NEED_DL=1"
+set "CUR_VER="
+if exist "%TARGET_DIR%\\.installed_version" set /p CUR_VER=<"%TARGET_DIR%\\.installed_version"
+if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
+    for %%I in ("%TARGET_DIR%\\MeikovaRelayHost.exe") do (
+        if %%~zI GTR 5000000 if "%CUR_VER%"=="${APP_VERSION}" set "NEED_DL=0"
+    )
 )
+
+if "%NEED_DL%"=="0" (
+    echo [OK] Da co san phien ban moi nhat v${APP_VERSION} - Bo qua tai lai!
+    goto :AFTER_EXE_DL
+)
+
+echo [*] Dang tai MeikovaRelayHost.exe v${APP_VERSION} (~85MB)... Vui long cho, KHONG nhan Ctrl+C!
+where curl.exe >nul 2>&1
+if errorlevel 1 goto :PS_DL
+curl.exe -L --progress-bar --fail --connect-timeout 15 --retry 2 -A "MeikovaRelaySetup/${APP_VERSION}" "${cfg.origin}/api/download/MeikovaRelayHost.exe" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+goto :VERIFY_EXE_DL
+
+:PS_DL
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${APP_VERSION}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe.new') } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message) }"
+
+:VERIFY_EXE_DL
+if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" goto :AFTER_EXE_DL
+for %%I in ("%TARGET_DIR%\\MeikovaRelayHost.exe.new") do (
+    if %%~zI GTR 5000000 (
+        move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+        >"%TARGET_DIR%\\.installed_version" echo ${APP_VERSION}
+        echo [OK] Da cap nhat thanh cong len phien ban v${APP_VERSION}!
+    ) else (
+        del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+        echo [!] File tai ve khong hop le, giu lai ban hien tai.
+    )
+)
+:AFTER_EXE_DL
 
 set "USE_STANDALONE=0"
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
@@ -1734,7 +1763,7 @@ echo   Room ID:    %CONF_ROOM%   ^|   PIN: %CONF_PIN%
 echo   Che do:     Desktop Tray Agent (Khay he thong + Cua so Chat truc quan)
 echo ==============================================================
 echo.
-pause
+timeout /t 2 /nobreak >nul 2>&1
 exit /b 0
 `;
 
