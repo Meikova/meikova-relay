@@ -9,7 +9,6 @@ dist/
 !MeikovaRelayHost.spec
 !client_desktop/client.spec
 *.exe
-!relay-server/MeikovaRelayHost.exe
 *.msi
 *.dll
 *.so

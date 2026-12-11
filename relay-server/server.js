@@ -1613,7 +1613,7 @@ powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%TARGET_DIR%' 
 echo [2/4] Kiem tra va cap nhat ban Standalone Desktop (.exe)...
 powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gui_agent\\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 600"
 
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { (New-Object Net.WebClient).DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe.new'); if ((Get-Item '%TARGET_DIR%\\MeikovaRelayHost.exe.new').Length -gt 5000000) { Move-Item -Path '%TARGET_DIR%\\MeikovaRelayHost.exe.new' -Destination '%TARGET_DIR%\\MeikovaRelayHost.exe' -Force } } catch {}"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe.new'); if ((Get-Item '%TARGET_DIR%\\MeikovaRelayHost.exe.new').Length -gt 5000000) { Move-Item -Path '%TARGET_DIR%\\MeikovaRelayHost.exe.new' -Destination '%TARGET_DIR%\\MeikovaRelayHost.exe' -Force } } catch { Write-Host ('[!] Khong the cap nhat tu server: ' + $_.Exception.Message) }"
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
 
 if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
@@ -1795,22 +1795,26 @@ exit /b 0
 
     if (artifactMap[pathname] && (req.method === 'GET' || req.method === 'HEAD')) {
       const art = artifactMap[pathname];
-      const candidates = [
-        path.join(__dirname, art.name),
-        path.join(__dirname, '..', 'dist', art.name)
-      ];
-      let foundPath = candidates.find(p => fs.existsSync(p));
-      if (foundPath) {
-        const stat = fs.statSync(foundPath);
-        res.writeHead(200, {
-          'Content-Type': art.type,
-          'Content-Length': stat.size,
-          'Content-Disposition': `attachment; filename="${art.name}"`,
-          'Cache-Control': 'no-cache'
-        });
-        if (req.method === 'HEAD') return res.end();
-        fs.createReadStream(foundPath).pipe(res);
-        return;
+      // Always redirect to the latest GitHub Release by default so Render/Docker never serves a stale
+      // committed binary after a new version is released. Local dist/ serving is opt-in via PREFER_LOCAL_ARTIFACTS=1.
+      if (process.env.PREFER_LOCAL_ARTIFACTS === '1') {
+        const candidates = [
+          path.join(__dirname, '..', 'dist', art.name),
+          path.join(__dirname, art.name)
+        ];
+        const foundPath = candidates.find(p => fs.existsSync(p));
+        if (foundPath) {
+          const stat = fs.statSync(foundPath);
+          res.writeHead(200, {
+            'Content-Type': art.type,
+            'Content-Length': stat.size,
+            'Content-Disposition': `attachment; filename="${art.name}"`,
+            'Cache-Control': 'no-cache'
+          });
+          if (req.method === 'HEAD') return res.end();
+          fs.createReadStream(foundPath).pipe(res);
+          return;
+        }
       }
 
       const releaseBase = 'https://github.com/Meikova/meikova-relay/releases/latest/download';

@@ -119,16 +119,18 @@ class TestDownloadEndpoints(unittest.TestCase):
 
     def test_host_exe_download(self):
         url = f"http://127.0.0.1:{self.port}/api/download/MeikovaRelayHost.exe"
-        # Handler does HEAD or GET (if present returns 200, else 307)
+        # Must redirect (307) to GitHub Releases latest by default so stale binaries are never served
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 return None
         opener = urllib.request.build_opener(NoRedirect)
         try:
             resp = opener.open(url)
-            self.assertIn(resp.status, [200, 307])
+            self.assertEqual(resp.status, 307)
+            self.assertIn("releases/latest/download/MeikovaRelayHost.exe", resp.headers.get("Location", ""))
         except urllib.error.HTTPError as e:
-            self.assertIn(e.code, [200, 307])
+            self.assertEqual(e.code, 307)
+            self.assertIn("releases/latest/download/MeikovaRelayHost.exe", e.headers.get("Location", ""))
 
     def test_client_exe_download(self):
         url = f"http://127.0.0.1:{self.port}/api/download/MeikovaRelayClient.exe"
