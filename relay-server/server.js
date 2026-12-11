@@ -38,7 +38,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.6.0';
+let APP_VERSION = '1.6.1';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2598,7 +2598,7 @@ wss.on('connection', (ws, req) => {
                 if (client.latestPendingFrame || client.ws.bufferedAmount > 64 * 1024) {
                   continue;
                 }
-                if (nowMs - (client._lastMkr0FwdMs || 0) < 30) {
+                if (nowMs - (client._lastMkr0FwdMs || 0) < 15) {
                   continue;
                 }
                 client._lastMkr0FwdMs = nowMs;

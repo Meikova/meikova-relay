@@ -52,7 +52,7 @@ except ImportError:
             raise RuntimeError("websockets package is required for live relay connections")
     websockets = _WebsocketsStub()
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.6.1"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -274,6 +274,8 @@ class HostService:
         self._consecutive_high_rtt: int = 0
         self._consecutive_low_rtt: int = 0
         self._inflight_frame_ts = deque(maxlen=32)
+        self._bytes_in_flight: int = 0
+        self._base_rtt_ms: float = 0.0
         self._ewma_frame_rtt_ms: float = 0.0
         self._congestion_window: int = 2
         self._consecutive_frame_congested: int = 0
@@ -840,41 +842,89 @@ class HostService:
         self._force_full_frame = True
         return preset
 
-    def _record_frame_sent(self, ts: Optional[float] = None):
-        """Records send timestamp of a real JPEG frame for true end-to-end pipeline RTT tracking."""
-        self._inflight_frame_ts.append(time.perf_counter() if ts is None else float(ts))
+    def _record_frame_sent(self, ts: Optional[float] = None, size_bytes: int = 0):
+        """Records send timestamp and byte size of a real frame for BDP + end-to-end RTT tracking."""
+        sz = max(0, int(size_bytes or 0))
+        if len(self._inflight_frame_ts) == self._inflight_frame_ts.maxlen:
+            _, dropped_sz = self._inflight_frame_ts.popleft()
+            self._bytes_in_flight = max(0, self._bytes_in_flight - dropped_sz)
+        self._inflight_frame_ts.append((time.perf_counter() if ts is None else float(ts), sz))
+        self._bytes_in_flight += sz
 
-    def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False):
-        """Tightens congestion window to 1 (stop-and-wait) and adapts JPEG payload size to eliminate progressive bufferbloat."""
-        self._congestion_window = 1
+    def _pop_inflight_frame(self) -> Optional[Tuple[float, int]]:
+        if not self._inflight_frame_ts:
+            return None
+        sent_ts, sz = self._inflight_frame_ts.popleft()
+        self._bytes_in_flight = max(0, self._bytes_in_flight - sz)
+        return sent_ts, sz
+
+    def _compute_bdp_target_window(self) -> int:
+        """Computes Bandwidth-Delay Product (BDP) frame window so high-RTT cloud relays (e.g. Render 200ms)
+        sustain 30-60 FPS cleanly while low-RTT LAN stays tight at 2-3 frames."""
+        if self.is_local_or_lan():
+            return 2
+        base_rtt = self._base_rtt_ms if self._base_rtt_ms > 0.0 else (self.last_rtt_ms if self.last_rtt_ms > 0.0 else 60.0)
+        target_fps = 60.0 if self.uncapped_fps else min(60.0, max(15.0, 1.0 / max(0.005, self.frame_interval)))
+        bdp = int(round(target_fps * (base_rtt / 1000.0))) + 1
+        return max(2, min(10, bdp))
+
+    def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
+        """Applies multiplicative decrease on congestion window and adapts payload size to drain true bufferbloat."""
+        severe = relay_congested or queue_delay_ms >= 200.0 or frame_rtt_ms >= 300.0
+        if severe:
+            self._congestion_window = 1
+        else:
+            self._congestion_window = max(1, self._congestion_window // 2)
         self._consecutive_frame_healthy = 0
         self._consecutive_frame_congested += 1
-        if relay_congested or self._consecutive_frame_congested >= 2 or frame_rtt_ms >= 220.0:
+        if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
             if self.capture.quality > 38:
-                step = 8 if (relay_congested or frame_rtt_ms >= 300.0) else 6
+                step = 8 if severe else 6
                 self.capture.quality = max(35, self.capture.quality - step)
-            if frame_rtt_ms >= 360.0 and self.active_preset not in ("native_1to1", "native_120_1to1"):
+            if (queue_delay_ms >= 260.0 or frame_rtt_ms >= 420.0) and self.active_preset not in ("native_1to1", "native_120_1to1"):
                 cur_w = self.capture.max_width or self.capture.resolution[0]
                 if cur_w > 1280:
                     self.capture.max_width = 1280
-                elif cur_w > 960 and frame_rtt_ms >= 550.0:
+                elif cur_w > 960 and (queue_delay_ms >= 420.0 or frame_rtt_ms >= 600.0):
                     self.capture.max_width = 960
             self._consecutive_frame_congested = 0
 
     def _on_frame_ack_sample(self, frame_rtt_ms: float):
-        """Adapts congestion window and quality from real Host->Relay->Client->Decode->ACK round-trip time."""
+        """BBR-style Queue-Delay congestion controller: separates propagation delay (base_rtt_ms, e.g. 200ms Render WAN)
+        from true queueing delay (bufferbloat = frame_rtt - base_rtt) so healthy cloud WAN runs at high FPS."""
         if self._ewma_frame_rtt_ms <= 0.0:
             self._ewma_frame_rtt_ms = frame_rtt_ms
         else:
             self._ewma_frame_rtt_ms = (self._ewma_frame_rtt_ms * 0.7) + (frame_rtt_ms * 0.3)
 
-        if frame_rtt_ms > 220.0 or self._ewma_frame_rtt_ms > 200.0:
-            self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms)
-        elif self._ewma_frame_rtt_ms < 110.0:
+        # Calibrate baseline propagation RTT (clamped <= 260ms so congested samples never hide bufferbloat)
+        if frame_rtt_ms <= 260.0:
+            if self._base_rtt_ms <= 0.0:
+                self._base_rtt_ms = min(frame_rtt_ms, self.last_rtt_ms) if (0.0 < self.last_rtt_ms <= 260.0) else frame_rtt_ms
+            elif frame_rtt_ms < self._base_rtt_ms:
+                self._base_rtt_ms = frame_rtt_ms
+            else:
+                self._base_rtt_ms = min(260.0, self._base_rtt_ms * 0.998 + frame_rtt_ms * 0.002)
+
+        baseline = self._base_rtt_ms if self._base_rtt_ms > 0.0 else (min(220.0, self.last_rtt_ms) if self.last_rtt_ms > 0.0 else 80.0)
+        queue_delay_ms = max(0.0, frame_rtt_ms - baseline)
+        ewma_queue_delay = max(0.0, self._ewma_frame_rtt_ms - baseline)
+
+        # True congestion only when queueing delay exceeds threshold (or uncalibrated extreme RTT >= 290ms)
+        is_congested = (
+            queue_delay_ms >= 130.0
+            or ewma_queue_delay >= 115.0
+            or (self._base_rtt_ms <= 0.0 and frame_rtt_ms >= 290.0)
+        )
+        if is_congested:
+            self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms, queue_delay_ms=max(queue_delay_ms, ewma_queue_delay))
+        elif ewma_queue_delay < 75.0:
             self._consecutive_frame_healthy += 1
             self._consecutive_frame_congested = 0
-            if self._consecutive_frame_healthy >= 12:
-                self._congestion_window = 2
+            if self._consecutive_frame_healthy >= 4:
+                bdp_target = self._compute_bdp_target_window()
+                if self._congestion_window < bdp_target:
+                    self._congestion_window += 1
                 target_q = int(getattr(self, "_preset_base_quality", 70) or 70)
                 if self.capture.quality < target_q:
                     self.capture.quality = min(target_q, self.capture.quality + 4)
@@ -885,6 +935,9 @@ class HostService:
     def _update_congestion_control(self, rtt_ms: float):
         """Dynamic Congestion Control (DCC) adapting compression quality & FPS across Localhost/LAN and WAN/Cloudflare Tunnel."""
         self.last_rtt_ms = float(rtt_ms)
+        if 1.0 <= self.last_rtt_ms <= 260.0:
+            if self._base_rtt_ms <= 0.0 or self.last_rtt_ms < self._base_rtt_ms:
+                self._base_rtt_ms = self.last_rtt_ms
         has_custom_fps = bool((getattr(self, "custom_fps_limit", 0) and self.custom_fps_limit > 0) or getattr(self, "uncapped_fps", False))
         if rtt_ms > 240:
             self._client_is_lan = False
@@ -1130,9 +1183,9 @@ class HostService:
                             and (now_pc - getattr(self.capture, "_input_dirty_until", 0.0)) > 15.0
                         )
                         # Rate-limit static MKR0 ticks even when uncapped_fps=True so tiny frames never flood
-                        # the TCP/Cloudflare pipe or browser event loop (max ~30Hz VFR, ~60Hz CFR, ~10Hz idle eco).
-                        min_mkr0_iv = 0.10 if is_idle_eco else (0.0166 if s_mode in ("continuous_cfr", "youtube_smooth") else 0.033)
-                        if self.frames_in_flight > 0:
+                        # the TCP/Cloudflare pipe or browser event loop (max ~60Hz active, ~10Hz idle eco = 240 B/s).
+                        min_mkr0_iv = 0.10 if is_idle_eco else 0.0166
+                        if self._bytes_in_flight > (128 * 1024):
                             await asyncio.sleep(0.008)
                             continue
                         if transport and hasattr(transport, "get_write_buffer_size") and transport.get_write_buffer_size() > (64 * 1024):
@@ -1148,37 +1201,38 @@ class HostService:
                         is_input_burst = now_pc < getattr(self.capture, "_input_dirty_until", 0.0)
                         if is_lan:
                             max_in_flight = 2  # ponytail: was 16, reduced to prevent bufferbloat on LAN
-                        elif s_mode in ("low_latency_drop", "zero_replay") or (s_mode in ("adaptive_vfr", "adaptive_hybrid") and is_input_burst):
-                            max_in_flight = 2
+                        elif s_mode in ("low_latency_drop", "zero_replay"):
+                            max_in_flight = 4
                         elif s_mode in ("continuous_cfr", "youtube_smooth"):
                             max_in_flight = 12
                         else:
-                            max_in_flight = 2
+                            max_in_flight = 10
 
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
-                        if s_mode in ("continuous_cfr", "youtube_smooth") and cwnd >= 2:
-                            effective_max_in_flight = min(max_in_flight, 4)
-                        else:
-                            effective_max_in_flight = max(1, min(max_in_flight, cwnd))
+                        effective_max_in_flight = max(1, min(max_in_flight, cwnd))
+                        max_inflight_bytes = (768 * 1024) if is_lan else ((220 * 1024) if cwnd <= 1 else (480 * 1024))
 
                         rtt_ms_est = max(
                             float(getattr(self, "last_rtt_ms", 0.0) or 0.0),
+                            float(getattr(self, "_base_rtt_ms", 0.0) or 0.0),
                             float(getattr(self, "_ewma_frame_rtt_ms", 0.0) or 0.0),
                             40.0,
                         )
                         rtt_sec = max(0.04, rtt_ms_est / 1000.0)
 
-                        if is_real_jpeg and self.frames_in_flight >= effective_max_in_flight:
+                        over_frame_cap = self.frames_in_flight >= effective_max_in_flight
+                        over_byte_cap = (self.frames_in_flight >= 1 and self._bytes_in_flight >= max_inflight_bytes)
+                        if is_real_jpeg and (over_frame_cap or over_byte_cap):
                             if self.ack_event is not None:
                                 self.ack_event.clear()
-                                wait_timeout = max(0.18, min(0.75, rtt_sec * 2.5))
+                                wait_timeout = max(0.18, min(0.85, rtt_sec * 2.5))
                                 ack_received = True
                                 try:
                                     await asyncio.wait_for(self.ack_event.wait(), timeout=wait_timeout)
                                 except asyncio.TimeoutError:
                                     ack_received = False
 
-                                if not ack_received and self.frames_in_flight >= effective_max_in_flight:
+                                if not ack_received and (self.frames_in_flight >= effective_max_in_flight or self._bytes_in_flight >= max_inflight_bytes):
                                     # Closed-loop backpressure: client/link did not ACK in time.
                                     # Tighten window & quality, and allow at most 1 slow probe per cooldown
                                     # instead of blindly blasting full JPEGs into TCP buffers.
@@ -1189,8 +1243,7 @@ class HostService:
                                         continue
                                     self._last_probe_send_ts = now_probe
                                     self.frames_in_flight = max(0, effective_max_in_flight - 1)
-                                    if self._inflight_frame_ts:
-                                        self._inflight_frame_ts.popleft()
+                                    self._pop_inflight_frame()
 
                                 while not self.frame_queue.empty():
                                     try:
@@ -1206,7 +1259,7 @@ class HostService:
                         self._last_cfr_full_send_time = now_send
                         self._force_full_frame = False
                         self.frames_in_flight = min(16, self.frames_in_flight + 1)
-                        self._record_frame_sent(now_send)
+                        self._record_frame_sent(now_send, size_bytes=len(frame))
                         if hasattr(self.capture, "commit_sent_frame"):
                             self.capture.commit_sent_frame(frame)
                         await ws.send(frame)
@@ -1324,6 +1377,8 @@ class HostService:
                     self._last_sent_frame_obj_id = None
                     self.frames_in_flight = 0
                     self._inflight_frame_ts.clear()
+                    self._bytes_in_flight = 0
+                    self._base_rtt_ms = 0.0
                     self._ewma_frame_rtt_ms = 0.0
                     self._congestion_window = 2
                     self._consecutive_frame_congested = 0
@@ -1506,15 +1561,14 @@ class HostService:
                         if hasattr(self.capture, "invalidate_delta_reference"):
                             self.capture.invalidate_delta_reference()
                     if is_congested:
-                        if self._inflight_frame_ts:
-                            self._inflight_frame_ts.popleft()
+                        self._pop_inflight_frame()
                         self._on_pipeline_congestion(relay_congested=True)
                     elif is_dropped:
-                        if self._inflight_frame_ts:
-                            self._inflight_frame_ts.popleft()
+                        self._pop_inflight_frame()
                     else:
-                        if self._inflight_frame_ts:
-                            sent_ts = self._inflight_frame_ts.popleft()
+                        popped = self._pop_inflight_frame()
+                        if popped is not None:
+                            sent_ts, _ = popped
                             frame_rtt_ms = (now_ack - sent_ts) * 1000.0
                             if 0.5 < frame_rtt_ms < 10000.0:
                                 self._on_frame_ack_sample(frame_rtt_ms)

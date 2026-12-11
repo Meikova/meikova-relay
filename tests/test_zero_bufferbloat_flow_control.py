@@ -210,6 +210,35 @@ class TestHostClosedLoopFlowControl(unittest.TestCase):
             "Host must tighten congestion window to 1 under heavy pipeline latency to stop bufferbloat",
         )
 
+    def test_healthy_200ms_cloud_wan_scales_bdp_window_for_high_fps(self):
+        """Healthy 200ms cloud relay RTT (e.g. Render US) with low queueing delay must scale cwnd to BDP
+        instead of falsely collapsing to cwnd=1 (4.5 FPS) or degrading JPEG quality."""
+        ws = AsyncMock()
+        self.service.capture.quality = 75
+        self.service._preset_base_quality = 75
+        self.service.last_rtt_ms = 195.0
+        self.service.frame_interval = 1.0 / 60.0
+
+        async def run():
+            # Simulate 24 healthy ACKs with ~200ms propagation RTT and only ~15ms jitter (zero bufferbloat!)
+            for i in range(24):
+                rtt = 0.195 + (0.015 if (i % 2) else 0.005)
+                self.service._record_frame_sent(ts=time.perf_counter() - rtt, size_bytes=8192)
+                self.service.frames_in_flight += 1
+                await self.service.handle_control_event(json.dumps({"type": "frame_ack"}), ws)
+
+        asyncio.run(run())
+        self.assertGreaterEqual(
+            self.service._congestion_window,
+            5,
+            f"Healthy 200ms Render WAN must scale cwnd >= 5 (got {self.service._congestion_window}) to sustain 30-60 FPS!",
+        )
+        self.assertEqual(
+            self.service.capture.quality,
+            75,
+            "Healthy 200ms cloud WAN RTT must NOT falsely degrade JPEG quality!",
+        )
+
     def test_request_keyframe_is_rate_limited_and_does_not_bypass_flood_guard(self):
         """Rapid request_keyframe spam must be rate-limited so it cannot amplify congestion."""
         sent_frames = []
