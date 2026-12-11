@@ -19,6 +19,8 @@ class SecurityShield {
     this.maxWsPerIp = options.maxWsPerIp || parseInt(process.env.MAX_WS_PER_IP || '32', 10);
     this.tokenCapacity = options.tokenCapacity || 120;
     this.tokenRefillRate = options.tokenRefillRate || 60; // tokens per second
+    this.realtimeTokenCapacity = options.realtimeTokenCapacity || 600;
+    this.realtimeTokenRefillRate = options.realtimeTokenRefillRate || 400; // high-frequency input/audio/cursor budget
     this.maxHttpPayload = options.maxHttpPayload || 1024 * 1024; // 1MB default
 
     // In-memory state tracking
@@ -129,6 +131,10 @@ class SecurityShield {
       tokens: this.tokenCapacity,
       lastRefill: Date.now()
     };
+    ws._realtimeTokenBucket = {
+      tokens: this.realtimeTokenCapacity,
+      lastRefill: Date.now()
+    };
   }
 
   consumeToken(ws, cost = 1) {
@@ -146,6 +152,23 @@ class SecurityShield {
       return true; // Allowed
     }
     return false; // Rate limited
+  }
+
+  consumeRealtimeToken(ws, cost = 1) {
+    if (!ws._realtimeTokenBucket) {
+      this.initTokenBucket(ws);
+    }
+    const bucket = ws._realtimeTokenBucket;
+    const now = Date.now();
+    const elapsedSec = (now - bucket.lastRefill) / 1000.0;
+    bucket.tokens = Math.min(this.realtimeTokenCapacity, bucket.tokens + elapsedSec * this.realtimeTokenRefillRate);
+    bucket.lastRefill = now;
+
+    if (bucket.tokens >= cost) {
+      bucket.tokens -= cost;
+      return true;
+    }
+    return false;
   }
 
   // --- 6. CLEANUP ROUTINE ---

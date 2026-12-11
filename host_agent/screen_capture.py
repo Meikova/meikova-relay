@@ -12,11 +12,12 @@ import os
 import time
 import sys
 import zlib
+import struct
 import ctypes
 import ctypes.util
 import threading
 from pathlib import Path
-from typing import Tuple, Optional, List, Dict, Any
+from typing import Tuple, Optional, List, Dict, Any, Callable
 from PIL import Image, ImageGrab
 
 try:
@@ -166,6 +167,16 @@ SM_CYVIRTUALSCREEN = 79
 DESKTOPHORZRES = 118
 DESKTOPVERTRES = 117
 
+# Binary Dirty-Tile Delta Frame Magic ("MKD1"):
+# Header (>4sHHH): magic(4B), full_w(u16), full_h(u16), rect_count(u16)
+# Rect   (>HHHHI): x(u16), y(u16), w(u16), h(u16), jpeg_len(u32) + jpeg_bytes
+DELTA_MAGIC = b"MKD1"
+_STANDARD_WIN32_CURSOR_IDS = (
+    32512, 32513, 32514, 32515, 32516,
+    32640, 32641, 32642, 32643, 32644,
+    32645, 32646, 32648, 32649, 32650, 32651,
+)
+
 
 def _compute_frame_checksum(raw_buf) -> int:
     """Computes a fast C-level CRC32 over 100% of pixels in raw_buf (~0.4ms for 1080p)
@@ -256,7 +267,7 @@ class _CtypesTurboJPEG:
             self._tls.handle = h
         return h
 
-    def encode_raw(self, raw_buf, width: int, height: int, pitch: int, pixel_format: int, quality: int, subsampling: int, grayscale: bool = False) -> Optional[bytes]:
+    def encode_raw(self, raw_buf, width: int, height: int, pitch: int, pixel_format: int, quality: int, subsampling: int, grayscale: bool = False, byte_offset: int = 0) -> Optional[bytes]:
         if not self._lib:
             return None
         handle = self._get_handle()
@@ -273,14 +284,17 @@ class _CtypesTurboJPEG:
             subsamp = TJSAMP_420
 
         if isinstance(raw_buf, bytes):
-            src_ptr = ctypes.cast(raw_buf, ctypes.c_void_p)
+            base_addr = ctypes.cast(raw_buf, ctypes.c_void_p).value
         elif hasattr(raw_buf, "ctypes"):
-            src_ptr = ctypes.c_void_p(raw_buf.ctypes.data)
+            base_addr = int(raw_buf.ctypes.data)
         else:
             try:
-                src_ptr = ctypes.cast(ctypes.byref(raw_buf), ctypes.c_void_p)
+                base_addr = ctypes.cast(ctypes.byref(raw_buf), ctypes.c_void_p).value
             except Exception:
                 return None
+        if not base_addr:
+            return None
+        src_ptr = ctypes.c_void_p(base_addr + int(byte_offset))
 
         jpeg_buf = ctypes.c_void_p()
         jpeg_size = ctypes.c_ulong(0)
@@ -337,6 +351,7 @@ class NativeWin32Capture:
         self.raw_array = None
         self.last_cursor_state = None
         self.hdesk = None
+        self._std_cursor_handles = set()
 
         if user32:
             from ctypes import wintypes
@@ -351,6 +366,13 @@ class NativeWin32Capture:
                 ]
             self.ci = CURSORINFO()
             self.ci.cbSize = ctypes.sizeof(CURSORINFO)
+            for res_id in _STANDARD_WIN32_CURSOR_IDS:
+                try:
+                    hc = user32.LoadCursorW(None, res_id)
+                    if hc:
+                        self._std_cursor_handles.add(hc)
+                except Exception:
+                    pass
         else:
             self.ci = None
 
@@ -455,7 +477,7 @@ class NativeWin32Capture:
         self.raw_array = (ctypes.c_char * size).from_address(self.pBits.value)
         return True
 
-    def grab(self, left: int, top: int, w: int, h: int):
+    def grab(self, left: int, top: int, w: int, h: int, suppress_standard_cursor: bool = False):
         if not self._ensure_bitmap(w, h):
             return None, None, False
         # Pure SRCCOPY without CAPTUREBLT prevents Windows 10/11 DWM composition stall (~30ms lock)
@@ -470,12 +492,15 @@ class NativeWin32Capture:
                 return None, None, False
         c_changed = False
         if user32 and self.ci and user32.GetCursorInfo(ctypes.byref(self.ci)) and (self.ci.flags & 1):
-            cur_state = (self.ci.ptScreenPos.x, self.ci.ptScreenPos.y, self.ci.hCursor)
-            if cur_state != self.last_cursor_state:
-                c_changed = True
-                self.last_cursor_state = cur_state
-            # Draw hardware cursor onto DIBSection
-            user32.DrawIconEx(self.mem_dc, self.ci.ptScreenPos.x - left, self.ci.ptScreenPos.y - top, self.ci.hCursor, 0, 0, 0, 0, 3)
+            is_std_cursor = bool(self.ci.hCursor and self.ci.hCursor in self._std_cursor_handles)
+            draw_baked_cursor = not (suppress_standard_cursor and is_std_cursor)
+            if draw_baked_cursor:
+                cur_state = (self.ci.ptScreenPos.x, self.ci.ptScreenPos.y, self.ci.hCursor)
+                if cur_state != self.last_cursor_state:
+                    c_changed = True
+                    self.last_cursor_state = cur_state
+                # Draw hardware cursor onto DIBSection (skipped for standard cursors on desktop 0ms native cursor mode)
+                user32.DrawIconEx(self.mem_dc, self.ci.ptScreenPos.x - left, self.ci.ptScreenPos.y - top, self.ci.hCursor, 0, 0, 0, 0, 3)
         gdi32.GdiFlush()
         return (w, h), self.raw_array, c_changed
 
@@ -550,6 +575,13 @@ class ScreenCapture:
         self._last_encoded_frame: Optional[bytes] = None
         self._last_encoded_seq: int = 0
         self._last_encode_params: Optional[Tuple[Any, ...]] = None
+        self.delta_enabled: bool = False
+        self.suppress_standard_cursor: bool = False
+        self._prev_bgra_ref: Optional[Any] = None
+        self._prev_bgra_shape: Optional[Tuple[int, int]] = None
+        self._pending_ref_commit: Optional[Tuple[int, Any, Optional[List[Tuple[int, int, int, int]]]]] = None
+        self._ref_lock = threading.Lock()
+        self._on_frame_ready_cb: Optional[Callable[[], None]] = None
         self._placeholder_cache: Dict[Tuple[int, int], bytes] = {}
         self._native_cap: Optional[NativeWin32Capture] = None
         if user32 and gdi32:
@@ -565,13 +597,15 @@ class ScreenCapture:
         self._bg_wake_event = threading.Event()
         self._last_poll_ts: float = 0.0
 
-    def notify_input_activity(self, duration: float = 0.40):
+    def notify_input_activity(self, duration: float = 0.12, force_reencode: bool = False):
         """Marks the screen as actively receiving user keyboard/mouse input so the background producer
-        immediately wakes up and encodes every frame without static-cache skipping."""
-        deadline = time.perf_counter() + float(duration)
+        immediately wakes up to capture OS visual updates without redundant static re-encoding."""
+        eff_dur = min(0.15, max(0.03, float(duration)))
+        deadline = time.perf_counter() + eff_dur
         self._input_dirty_until = deadline
         self._force_active_until = deadline
-        self._last_frame_hash = None
+        if force_reencode:
+            self._last_frame_hash = None
         self._bg_wake_event.set()
 
     @property
@@ -785,12 +819,53 @@ class ScreenCapture:
             })
         return results
 
+    def set_frame_ready_callback(self, cb: Optional[Callable[[], None]]):
+        """Registers a fast thread-safe callback invoked immediately after a new frame is encoded."""
+        self._on_frame_ready_cb = cb
+
+    def invalidate_delta_reference(self):
+        """Forces the next encoded frame to be a full JPEG keyframe (e.g. on client connect/preset change/drop)."""
+        with self._ref_lock:
+            self._prev_bgra_ref = None
+            self._prev_bgra_shape = None
+            self._pending_ref_commit = None
+        self._last_frame_hash = None
+
+    def commit_sent_frame(self, sent_frame_bytes: bytes):
+        """Advances _prev_bgra_ref ONLY when the encoded frame is actually transmitted over WebSocket,
+        so skipped intermediate capture frames automatically coalesce their dirty regions into the next delta."""
+        if not self.delta_enabled or sent_frame_bytes is None:
+            return
+        pending = self._pending_ref_commit
+        if pending is None or pending[0] != id(sent_frame_bytes):
+            return
+        with self._ref_lock:
+            pending = self._pending_ref_commit
+            if pending is None or pending[0] != id(sent_frame_bytes):
+                return
+            _, snap_arr, rects = pending
+            self._pending_ref_commit = None
+            if snap_arr is None:
+                return
+            h, w = int(snap_arr.shape[0]), int(snap_arr.shape[1])
+            if rects is None:
+                if self._prev_bgra_ref is not None and self._prev_bgra_shape == (h, w):
+                    np.copyto(self._prev_bgra_ref, snap_arr)
+                else:
+                    self._prev_bgra_ref = snap_arr.copy()
+                    self._prev_bgra_shape = (h, w)
+            elif self._prev_bgra_ref is not None and self._prev_bgra_shape == (h, w):
+                for rx, ry, rw, rh in rects:
+                    self._prev_bgra_ref[ry : ry + rh, rx : rx + rw] = snap_arr[ry : ry + rh, rx : rx + rw]
+
     def set_active_monitor(self, monitor_id: int):
         """Sets active monitor to capture (0 for entire virtual desktop, 1..N for specific monitor)."""
         self.active_monitor_id = monitor_id
         self._cached_geom = None
         self._last_frame_hash = None
         self._last_encoded_frame = None
+        self._prev_bgra_ref = None
+        self._prev_bgra_shape = None
         self._bg_wake_event.set()
 
     @property
@@ -973,6 +1048,233 @@ class ScreenCapture:
         self._last_frame_hash = None
         self._last_encoded_frame = None
         self._last_encoded_seq = 0
+        self._prev_bgra_ref = None
+        self._prev_bgra_shape = None
+
+    @staticmethod
+    def _compute_dirty_rects(curr_arr, prev_arr, tile_size: int = 64, max_dirty_ratio: float = 0.45) -> Tuple[str, List[Tuple[int, int, int, int]]]:
+        """Vectorized 64x64 tile diff over 100% of pixels using uint32 NumPy view (~0.8-1.5ms at 1080p).
+        Returns:
+          ('static', []) if zero pixels changed,
+          ('full', []) if dirty area exceeds max_dirty_ratio,
+          ('delta', [(x, y, w, h), ...]) with merged non-overlapping rectangles.
+        """
+        h, w = int(curr_arr.shape[0]), int(curr_arr.shape[1])
+        c32 = curr_arr.view(np.uint32).reshape(h, w)
+        p32 = prev_arr.view(np.uint32).reshape(h, w)
+        diff = (c32 != p32)
+        if not diff.any():
+            return "static", []
+
+        bh = tile_size
+        bw = tile_size
+        nh = h // bh
+        nw = w // bw
+        rem_h = h - (nh * bh)
+        rem_w = w - (nw * bw)
+        gh = nh + (1 if rem_h else 0)
+        gw = nw + (1 if rem_w else 0)
+
+        tile_mask = np.zeros((gh, gw), dtype=bool)
+        if nh > 0 and nw > 0:
+            tile_mask[:nh, :nw] = diff[: nh * bh, : nw * bw].reshape(nh, bh, nw, bw).any(axis=(1, 3))
+        if rem_h > 0 and nw > 0:
+            tile_mask[nh, :nw] = diff[nh * bh :, : nw * bw].reshape(rem_h, nw, bw).any(axis=(0, 2))
+        if rem_w > 0 and nh > 0:
+            tile_mask[:nh, nw] = diff[: nh * bh, nw * bw :].reshape(nh, bh, rem_w).any(axis=(1, 2))
+        if rem_h > 0 and rem_w > 0:
+            tile_mask[nh, nw] = bool(diff[nh * bh :, nw * bw :].any())
+
+        dirty_tiles = int(tile_mask.sum())
+        total_tiles = max(1, gh * gw)
+        if (dirty_tiles / float(total_tiles)) > max_dirty_ratio:
+            return "full", []
+
+        # Merge contiguous horizontal tile runs, then vertically merge identical runs
+        active_rects: Dict[Tuple[int, int], List[int]] = {}
+        finished: List[Tuple[int, int, int, int]] = []
+        for ty in range(gh):
+            row = tile_mask[ty]
+            runs: List[Tuple[int, int]] = []
+            tx = 0
+            while tx < gw:
+                if row[tx]:
+                    start = tx
+                    while tx < gw and row[tx]:
+                        tx += 1
+                    runs.append((start, tx))
+                else:
+                    tx += 1
+            run_set = set(runs)
+            for key in list(active_rects.keys()):
+                if key not in run_set:
+                    x0, y0, x1, y1 = active_rects.pop(key)
+                    finished.append((x0, y0, x1, y1))
+            for r0, r1 in runs:
+                key = (r0, r1)
+                if key in active_rects:
+                    active_rects[key][3] = ty + 1
+                else:
+                    active_rects[key] = [r0, ty, r1, ty + 1]
+        for x0, y0, x1, y1 in active_rects.values():
+            finished.append((x0, y0, x1, y1))
+
+        # Convert tile coordinates to pixel coordinates clamped to (w, h)
+        px_rects: List[Tuple[int, int, int, int]] = []
+        for tx0, ty0, tx1, ty1 in finished:
+            rx = tx0 * bw
+            ry = ty0 * bh
+            rx2 = min(w, tx1 * bw)
+            ry2 = min(h, ty1 * bh)
+            if rx2 > rx and ry2 > ry:
+                px_rects.append((rx, ry, rx2 - rx, ry2 - ry))
+
+        if not px_rects:
+            return "static", []
+
+        # If fragmented into > 6 small rectangles, collapse into 1 tight bounding box if compact
+        if len(px_rects) > 6:
+            min_x = min(r[0] for r in px_rects)
+            min_y = min(r[1] for r in px_rects)
+            max_x = max(r[0] + r[2] for r in px_rects)
+            max_y = max(r[1] + r[3] for r in px_rects)
+            bw_box = max_x - min_x
+            bh_box = max_y - min_y
+            if (bw_box * bh_box) / float(max(1, w * h)) > 0.55:
+                return "full", []
+            px_rects = [(min_x, min_y, bw_box, bh_box)]
+
+        return "delta", px_rects
+
+    def _encode_subrect_bgra(self, full_arr, full_w: int, rx: int, ry: int, rw: int, rh: int, quality: int, subsampling: int, grayscale: bool) -> Optional[bytes]:
+        """Zero-copy SIMD TurboJPEG sub-rectangle encoder using row stride pitch = full_w * 4."""
+        if not grayscale and _CTYPES_TJ.available and full_arr.flags["C_CONTIGUOUS"]:
+            byte_offset = (ry * full_w + rx) * 4
+            encoded = _CTYPES_TJ.encode_raw(
+                full_arr, rw, rh, full_w * 4, TJPF_BGRX, quality, subsampling, False, byte_offset=byte_offset
+            )
+            if encoded:
+                return encoded
+        sub = np.ascontiguousarray(full_arr[ry : ry + rh, rx : rx + rw])
+        if grayscale and cv2 is not None:
+            sub_gray = cv2.cvtColor(sub, cv2.COLOR_BGRA2GRAY)
+            if _CTYPES_TJ.available and sub_gray.flags["C_CONTIGUOUS"]:
+                encoded = _CTYPES_TJ.encode_raw(sub_gray, rw, rh, rw, TJPF_GRAY, quality, subsampling, True)
+                if encoded:
+                    return encoded
+            ok, buf = cv2.imencode(".jpg", sub_gray, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+            return buf.tobytes() if ok else None
+        if _PY_TJ is not None:
+            try:
+                subsamp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
+                return _PY_TJ.encode(
+                    sub,
+                    quality=quality,
+                    pixel_format=TJPF_BGRX,
+                    jpeg_subsample=subsamp_map.get(subsampling, TJSAMP_420),
+                    flags=TJFLAG_FASTDCT,
+                )
+            except Exception:
+                pass
+        if cv2 is not None:
+            ok, buf = cv2.imencode(".jpg", sub, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+            if ok:
+                return buf.tobytes()
+        img = Image.frombuffer("RGB", (rw, rh), sub.tobytes(), "raw", "BGRX", 0, 1)
+        return self._encode_pil_image(img, None)
+
+    def _encode_bgra_with_delta(self, raw_bgra, width: int, height: int, effective_max_w: Optional[int], force_full: bool = False, auto_commit: bool = True) -> Optional[bytes]:
+        """Encodes BGRA frame as either a compact MKD1 dirty-tile delta packet (10x-50x smaller on UI/typing)
+        or a standard full JPEG frame when full-screen motion occurs or delta_enabled is False."""
+        if not getattr(self, "delta_enabled", False) or np is None:
+            with self._ref_lock:
+                self._prev_bgra_ref = None
+                self._prev_bgra_shape = None
+                self._pending_ref_commit = None
+            return self._encode_bgra_fast(raw_bgra, width, height, effective_max_w)
+
+        needs_resize = bool(effective_max_w and width > effective_max_w)
+        grayscale = bool(getattr(self, "grayscale", False))
+        subsampling = getattr(self, "subsampling", 2)
+        quality = max(10, min(100, int(self.quality)))
+
+        try:
+            arr = np.frombuffer(raw_bgra, dtype=np.uint8).reshape((height, width, 4))
+            if needs_resize and effective_max_w and cv2 is not None:
+                new_w = max(2, int(effective_max_w) & ~1)
+                new_h = max(2, int(round(height * (new_w / float(width)))) & ~1)
+                use_nearest = bool(getattr(self, "strict_nearest", False) or getattr(self, "resample_filter", "bilinear") == "nearest")
+                interp = cv2.INTER_NEAREST if use_nearest else cv2.INTER_LINEAR
+                curr_arr = cv2.resize(arr, (new_w, new_h), interpolation=interp)
+                out_w, out_h = new_w, new_h
+            elif needs_resize:
+                with self._ref_lock:
+                    self._prev_bgra_ref = None
+                    self._prev_bgra_shape = None
+                    self._pending_ref_commit = None
+                return self._encode_bgra_fast(raw_bgra, width, height, effective_max_w)
+            else:
+                curr_arr = arr if arr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(arr)
+                out_w, out_h = width, height
+
+            with self._ref_lock:
+                prev_ref = self._prev_bgra_ref
+                prev_shape = self._prev_bgra_shape
+
+            can_delta = (
+                not force_full
+                and prev_ref is not None
+                and prev_shape == (out_h, out_w)
+            )
+            if can_delta:
+                mode_kind, rects = self._compute_dirty_rects(curr_arr, prev_ref)
+                if mode_kind == "static":
+                    return None
+                if mode_kind == "delta" and rects:
+                    chunks: List[bytes] = [struct.pack(">4sHHH", DELTA_MAGIC, out_w, out_h, len(rects))]
+                    valid = True
+                    for rx, ry, rw, rh in rects:
+                        jbytes = self._encode_subrect_bgra(curr_arr, out_w, rx, ry, rw, rh, quality, subsampling, grayscale)
+                        if not jbytes:
+                            valid = False
+                            break
+                        chunks.append(struct.pack(">HHHHI", rx, ry, rw, rh, len(jbytes)))
+                        chunks.append(jbytes)
+                    if valid:
+                        packet = b"".join(chunks)
+                        if auto_commit:
+                            with self._ref_lock:
+                                if self._prev_bgra_ref is not None and self._prev_bgra_shape == (out_h, out_w):
+                                    for rx, ry, rw, rh in rects:
+                                        self._prev_bgra_ref[ry : ry + rh, rx : rx + rw] = curr_arr[ry : ry + rh, rx : rx + rw]
+                        else:
+                            # Snapshot ONLY if curr_arr aliases live GDI DIBSection buffer
+                            snap = curr_arr.copy()
+                            with self._ref_lock:
+                                self._pending_ref_commit = (id(packet), snap, rects)
+                        return packet
+
+            # Full frame path: encode full JPEG and snapshot reference buffer
+            encoded_full = self._encode_bgra_fast(curr_arr, out_w, out_h, None)
+            if encoded_full:
+                if auto_commit:
+                    with self._ref_lock:
+                        if self._prev_bgra_ref is not None and self._prev_bgra_shape == (out_h, out_w):
+                            np.copyto(self._prev_bgra_ref, curr_arr)
+                        else:
+                            self._prev_bgra_ref = curr_arr.copy()
+                            self._prev_bgra_shape = (out_h, out_w)
+                else:
+                    snap = curr_arr.copy()
+                    with self._ref_lock:
+                        self._pending_ref_commit = (id(encoded_full), snap, None)
+            return encoded_full
+        except Exception:
+            with self._ref_lock:
+                self._prev_bgra_ref = None
+                self._prev_bgra_shape = None
+                self._pending_ref_commit = None
+            return self._encode_bgra_fast(raw_bgra, width, height, effective_max_w)
 
     def _encode_bgra_fast(self, raw_bgra, width: int, height: int, effective_max_w: Optional[int]) -> Optional[bytes]:
         """
@@ -1187,7 +1489,9 @@ class ScreenCapture:
             native_cap = self._get_thread_native_cap()
             if native_cap is not None and str(getattr(self, "encoder_mode", "auto")).lower() != "dxcam":
                 try:
-                    dims, raw_buf, cursor_changed = native_cap.grab(left, top, w, h)
+                    dims, raw_buf, cursor_changed = native_cap.grab(
+                        left, top, w, h, suppress_standard_cursor=bool(getattr(self, "suppress_standard_cursor", False))
+                    )
                     if dims is not None and raw_buf is not None:
                         curr_hash = _compute_frame_checksum(raw_buf)
                         is_static = (
@@ -1202,13 +1506,25 @@ class ScreenCapture:
                             self._last_frame_sent_time = now
                             return self._last_encoded_frame
 
-                        encoded = self._encode_bgra_fast(raw_buf, dims[0], dims[1], effective_max_w)
+                        encoded = self._encode_bgra_with_delta(
+                            raw_buf, dims[0], dims[1], effective_max_w, force_full=(force or params_changed), auto_commit=False
+                        )
+                        if encoded is None and self._last_encoded_frame is not None:
+                            self._last_frame_hash = curr_hash
+                            self._last_frame_sent_time = now
+                            return self._last_encoded_frame
                         if encoded:
                             self._last_frame_hash = curr_hash
                             self._last_frame_sent_time = now
                             self._last_encoded_frame = encoded
                             self._last_encoded_seq += 1
                             self._last_encode_params = current_params
+                            cb = self._on_frame_ready_cb
+                            if cb is not None:
+                                try:
+                                    cb()
+                                except Exception:
+                                    pass
                             return encoded
                     else:
                         self._attach_window_station(force=True)
@@ -1233,13 +1549,25 @@ class ScreenCapture:
                             ):
                                 self._last_frame_sent_time = now
                                 return self._last_encoded_frame
-                            encoded = self._encode_bgra_fast(frame_arr, fw, fh, effective_max_w)
+                            encoded = self._encode_bgra_with_delta(
+                                frame_arr, fw, fh, effective_max_w, force_full=(force or params_changed), auto_commit=False
+                            )
+                            if encoded is None and self._last_encoded_frame is not None:
+                                self._last_frame_hash = curr_hash
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
                             if encoded:
                                 self._last_frame_hash = curr_hash
                                 self._last_frame_sent_time = now
                                 self._last_encoded_frame = encoded
                                 self._last_encoded_seq += 1
                                 self._last_encode_params = current_params
+                                cb = self._on_frame_ready_cb
+                                if cb is not None:
+                                    try:
+                                        cb()
+                                    except Exception:
+                                        pass
                                 return encoded
                     except Exception:
                         pass
@@ -1269,13 +1597,25 @@ class ScreenCapture:
                         self._last_frame_sent_time = now
                         return self._last_encoded_frame
 
-                    encoded = self._encode_bgra_fast(raw_bgra, shot.width, shot.height, effective_max_w)
+                    encoded = self._encode_bgra_with_delta(
+                        raw_bgra, shot.width, shot.height, effective_max_w, force_full=(force or params_changed), auto_commit=False
+                    )
+                    if encoded is None and self._last_encoded_frame is not None:
+                        self._last_frame_hash = curr_hash
+                        self._last_frame_sent_time = now
+                        return self._last_encoded_frame
                     if encoded:
                         self._last_frame_hash = curr_hash
                         self._last_frame_sent_time = now
                         self._last_encoded_frame = encoded
                         self._last_encoded_seq += 1
                         self._last_encode_params = current_params
+                        cb = self._on_frame_ready_cb
+                        if cb is not None:
+                            try:
+                                cb()
+                            except Exception:
+                                pass
                         return encoded
                 except Exception:
                     self._tls.sct = None

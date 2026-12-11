@@ -38,7 +38,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.5.2';
+let APP_VERSION = '1.6.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2545,17 +2545,6 @@ wss.on('connection', (ws, req) => {
   ws.on('message', async (message, isBinary) => {
     ws.isAlive = true;
 
-    if (!isBinary && !securityShield.consumeToken(ws, 1)) {
-      try {
-        ws.send(JSON.stringify({
-          type: 'rate_limited',
-          code: 'RELAY_MESSAGE_FLOOD',
-          message: 'Gửi tin nhắn quá nhanh. Vui lòng giảm tần số.'
-        }));
-      } catch (_) { }
-      return;
-    }
-
     // 1. Forward raw binary frames (Screen frames to ALL active clients)
 
     if (isBinary) {
@@ -2563,27 +2552,51 @@ wss.on('connection', (ws, req) => {
         const room = rooms.get(currentRoomId);
         if (room) room.isStreaming = true;
         if (room && room.clients) {
+          const nowMs = Date.now();
           for (const client of room.clients.values()) {
             if (client.ws.readyState === WebSocket.OPEN) {
               // Zero-Replay WAN/Cloudflare Tunnel & LAN Latest-Frame Slot:
               const msgLen = message ? (message.byteLength || message.length || 0) : 0;
               if (msgLen === 4) {
-                // 4-byte MKR0 static frame repeat tick: virtually zero bandwidth (4 bytes), forward immediately unless socket is heavily congested (>2MB)
+                // 4-byte MKR0 static frame repeat tick: never flood congested sockets or queue behind pending JPEG frames
                 if (client.ws.bufferedAmount > 2 * 1024 * 1024) {
                   continue;
                 }
+                if (client.latestPendingFrame || client.ws.bufferedAmount > 64 * 1024) {
+                  continue;
+                }
+                if (nowMs - (client._lastMkr0FwdMs || 0) < 30) {
+                  continue;
+                }
+                client._lastMkr0FwdMs = nowMs;
                 try { client.ws.send(message, { binary: true }, () => { }); } catch (e) { }
                 continue;
               }
 
               // Dynamic buffer ceiling supporting FHD (100KB), 2K (300KB), and 4K (600-850KB) frames:
-              // allow at least 2 full frames of the current frame size (min 512KB, up to 1.5MB) in transit before slotting latestPendingFrame!
+              // allow at most 2 frames (min 128KB, max 384KB) in Node userspace buffer before slotting latestPendingFrame!
               const highWaterMark = Math.max(128 * 1024, Math.min(384 * 1024, msgLen * 2));  // ponytail: was 1.5MB, reduced to 384KB max to prevent bufferbloat
               const lowWaterMark = Math.max(64 * 1024, Math.floor(highWaterMark * 0.5));  // ponytail: reduced proportionally
               if (client.ws.bufferedAmount > highWaterMark) {
-                client.latestPendingFrame = message;
-                if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-                  try { room.hostWs.send(JSON.stringify({ type: 'frame_ack', dropped: true, ts: Date.now() })); } catch (_) { }
+                const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
+                if (isDeltaFrame) {
+                  // Dropping an MKD1 delta requires a clean full keyframe next so canvas never has stale patches
+                  client.latestPendingFrame = null;
+                } else {
+                  client.latestPendingFrame = message;
+                }
+                if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (isDeltaFrame || (nowMs - (client._lastDropAckMs || 0) >= 60))) {
+                  client._lastDropAckMs = nowMs;
+                  try {
+                    room.hostWs.send(JSON.stringify({
+                      type: 'frame_ack',
+                      dropped: true,
+                      congested: true,
+                      need_keyframe: isDeltaFrame,
+                      buffered: client.ws.bufferedAmount,
+                      ts: nowMs
+                    }));
+                  } catch (_) { }
                 }
                 if (!client.drainTimer) {
                   client.drainTimer = setInterval(() => {
@@ -2602,7 +2615,7 @@ wss.on('connection', (ws, req) => {
                         try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
                       }
                     }
-                  }, 2);
+                  }, 4);
                 }
                 continue;
               }
@@ -2630,12 +2643,50 @@ wss.on('connection', (ws, req) => {
     try {
       data = JSON.parse(message.toString());
     } catch {
+      if (!securityShield.consumeToken(ws, 1)) {
+        try {
+          ws.send(JSON.stringify({
+            type: 'rate_limited',
+            code: 'RELAY_MESSAGE_FLOOD',
+            message: 'Gửi tin nhắn quá nhanh. Vui lòng giảm tần số.'
+          }));
+        } catch (_) { }
+      }
       return;
     }
 
-
-
     const type = data.type;
+    const isAuthenticatedSession = Boolean((role === 'client' || role === 'host') && currentRoomId);
+    const isRealtimeInputOrMedia = isAuthenticatedSession && (
+      type === 'mouse_move' ||
+      type === 'mouse_down' ||
+      type === 'mouse_up' ||
+      type === 'mouse_wheel' ||
+      type === 'key_down' ||
+      type === 'key_up' ||
+      type === 'text_input' ||
+      type === 'cursor_update' ||
+      type === 'audio_chunk' ||
+      type === 'client_mic_chunk' ||
+      type === 'client_rtt' ||
+      type === 'request_keyframe'
+    );
+
+    if (!(isAuthenticatedSession && type === 'frame_ack')) {
+      const allowed = isRealtimeInputOrMedia
+        ? securityShield.consumeRealtimeToken(ws, 1)
+        : securityShield.consumeToken(ws, 1);
+      if (!allowed) {
+        try {
+          ws.send(JSON.stringify({
+            type: 'rate_limited',
+            code: 'RELAY_MESSAGE_FLOOD',
+            message: 'Gửi tin nhắn quá nhanh. Vui lòng giảm tần số.'
+          }));
+        } catch (_) { }
+        return;
+      }
+    }
 
 
 

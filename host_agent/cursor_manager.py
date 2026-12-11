@@ -143,19 +143,25 @@ class CursorManager:
                         self._handle_to_css[h] = css
                         return css
 
-                    # Heuristic fallback by hotspot coordinates
+                    # Heuristic fallback by hotspot coordinates (cached per handle to avoid repeated GDI allocs)
+                    css = "default"
                     if iiex.xHotspot == 0 and iiex.yHotspot == 0:
-                        return "default"
-                    if iiex.xHotspot in (4, 5, 6, 7, 8, 9, 10) and iiex.yHotspot in (0, 1, 2, 3):
-                        return "pointer"
-                    if iiex.xHotspot == iiex.yHotspot and iiex.xHotspot in (7, 8, 9, 10, 15, 16):
-                        return "crosshair"
+                        css = "default"
+                    elif iiex.xHotspot in (4, 5, 6, 7, 8, 9, 10) and iiex.yHotspot in (0, 1, 2, 3):
+                        css = "pointer"
+                    elif iiex.xHotspot == iiex.yHotspot and iiex.xHotspot in (7, 8, 9, 10, 15, 16):
+                        css = "crosshair"
+                    if len(self._handle_to_css) < 512:
+                        self._handle_to_css[h] = css
+                    return css
                 finally:
                     if iiex.hbmMask:
                         gdi32.DeleteObject(iiex.hbmMask)
                     if iiex.hbmColor:
                         gdi32.DeleteObject(iiex.hbmColor)
 
+            if len(self._handle_to_css) < 512:
+                self._handle_to_css[h] = "default"
             return "default"
         except Exception:
             return "default"

@@ -24,8 +24,23 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
 MOUSEEVENTF_ABSOLUTE = 0x8000
 MOUSEEVENTF_VIRTUALDESK = 0x4000
+
+EXTENDED_VKS = frozenset({
+    0x21, 0x22, 0x23, 0x24,  # PageUp, PageDown, End, Home
+    0x25, 0x26, 0x27, 0x28,  # Arrow Left/Up/Right/Down
+    0x2C, 0x2D, 0x2E,        # PrintScreen, Insert, Delete
+    0x5B, 0x5C, 0x5D,        # MetaLeft, MetaRight, ContextMenu
+    0x6F, 0x90,              # NumpadDivide, NumLock
+})
+EXTENDED_JS_CODES = frozenset({
+    "ControlRight", "AltRight", "NumpadEnter", "NumpadDivide",
+    "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown",
+    "Insert", "Delete", "Home", "End", "PageUp", "PageDown",
+    "MetaLeft", "MetaRight", "ContextMenu", "PrintScreen", "NumLock",
+})
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
@@ -184,13 +199,30 @@ class InputInjector:
             return False
 
     @staticmethod
+    def is_extended_key(vk_code: int, js_code: str = "") -> bool:
+        if js_code and js_code in EXTENDED_JS_CODES:
+            return True
+        return int(vk_code or 0) in EXTENDED_VKS
+
+    @staticmethod
+    def _vk_to_scan_code(vk_code: int) -> int:
+        if user32 is None or not vk_code:
+            return 0
+        try:
+            return int(user32.MapVirtualKeyW(int(vk_code), 0) or 0) & 0xFFFF
+        except Exception:
+            return 0
+
+    @staticmethod
     def mouse_wheel(delta_y: int) -> bool:
+        val = int(round(float(delta_y) * 1.2))
+        if val == 0 and delta_y != 0:
+            val = 30 if delta_y > 0 else -30
         if SendInput is not None and INPUT is not None:
             inp = INPUT()
             inp.type = INPUT_MOUSE
             inp.u.mi.dwFlags = MOUSEEVENTF_WHEEL
-            w_delta = int(delta_y * 1.2)
-            inp.u.mi.mouseData = w_delta
+            inp.u.mi.mouseData = val & 0xFFFFFFFF
             inp.u.mi.dwExtraInfo = MEIKOVA_INPUT_MAGIC
             return InputInjector._send(inp)
 
@@ -202,18 +234,37 @@ class InputInjector:
             return False
 
     @staticmethod
-    def key_down(vk_code: int, is_extended: bool = False) -> bool:
+    def mouse_hwheel(delta_x: int) -> bool:
+        val = int(round(float(delta_x) * 1.2))
+        if val == 0 and delta_x != 0:
+            val = 30 if delta_x > 0 else -30
+        if SendInput is not None and INPUT is not None:
+            inp = INPUT()
+            inp.type = INPUT_MOUSE
+            inp.u.mi.dwFlags = MOUSEEVENTF_HWHEEL
+            inp.u.mi.mouseData = val & 0xFFFFFFFF
+            inp.u.mi.dwExtraInfo = MEIKOVA_INPUT_MAGIC
+            return InputInjector._send(inp)
+
+        try:
+            import pyautogui
+            if hasattr(pyautogui, "hscroll"):
+                pyautogui.hscroll(int(delta_x))
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def key_down(vk_code: int, is_extended: bool = False, js_code: str = "") -> bool:
         if not vk_code:
             return False
+        ext = bool(is_extended or InputInjector.is_extended_key(vk_code, js_code))
         if SendInput is not None and INPUT is not None:
-            flags = 0
-            if is_extended:
-                flags |= KEYEVENTF_EXTENDEDKEY
-
+            flags = KEYEVENTF_EXTENDEDKEY if ext else 0
             inp = INPUT()
             inp.type = INPUT_KEYBOARD
             inp.u.ki.wVk = vk_code
-            inp.u.ki.wScan = 0
+            inp.u.ki.wScan = InputInjector._vk_to_scan_code(vk_code)
             inp.u.ki.dwFlags = flags
             inp.u.ki.time = 0
             inp.u.ki.dwExtraInfo = MEIKOVA_INPUT_MAGIC
@@ -227,18 +278,16 @@ class InputInjector:
             return False
 
     @staticmethod
-    def key_up(vk_code: int, is_extended: bool = False) -> bool:
+    def key_up(vk_code: int, is_extended: bool = False, js_code: str = "") -> bool:
         if not vk_code:
             return False
+        ext = bool(is_extended or InputInjector.is_extended_key(vk_code, js_code))
         if SendInput is not None and INPUT is not None:
-            flags = KEYEVENTF_KEYUP
-            if is_extended:
-                flags |= KEYEVENTF_EXTENDEDKEY
-
+            flags = KEYEVENTF_KEYUP | (KEYEVENTF_EXTENDEDKEY if ext else 0)
             inp = INPUT()
             inp.type = INPUT_KEYBOARD
             inp.u.ki.wVk = vk_code
-            inp.u.ki.wScan = 0
+            inp.u.ki.wScan = InputInjector._vk_to_scan_code(vk_code)
             inp.u.ki.dwFlags = flags
             inp.u.ki.time = 0
             inp.u.ki.dwExtraInfo = MEIKOVA_INPUT_MAGIC

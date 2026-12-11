@@ -64,6 +64,17 @@ class InputMapper:
         "Backslash": 0xDC,
         "BracketRight": 0xDD,
         "Quote": 0xDE,
+
+        # Numpad & Lock Keys
+        "NumLock": 0x90,
+        "ScrollLock": 0x91,
+        "Numpad0": 0x60, "Numpad1": 0x61, "Numpad2": 0x62, "Numpad3": 0x63, "Numpad4": 0x64,
+        "Numpad5": 0x65, "Numpad6": 0x66, "Numpad7": 0x67, "Numpad8": 0x68, "Numpad9": 0x69,
+        "NumpadMultiply": 0x6A,
+        "NumpadAdd": 0x6B,
+        "NumpadSubtract": 0x6D,
+        "NumpadDecimal": 0x6E,
+        "NumpadDivide": 0x6F,
     }
 
     @staticmethod

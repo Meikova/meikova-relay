@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.5.2';
+    const PWA_VER = '1.6.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -893,8 +893,19 @@
     Backquote: 0xC0, Minus: 0xBD, Equal: 0xBB,
     BracketLeft: 0xDB, BracketRight: 0xDD, Backslash: 0xDC,
     Semicolon: 0xBA, Quote: 0xDE,
-    Comma: 0xBC, Period: 0xBE, Slash: 0xBF
+    Comma: 0xBC, Period: 0xBE, Slash: 0xBF,
+    NumLock: 0x90, ScrollLock: 0x91,
+    Numpad0: 0x60, Numpad1: 0x61, Numpad2: 0x62, Numpad3: 0x63, Numpad4: 0x64,
+    Numpad5: 0x65, Numpad6: 0x66, Numpad7: 0x67, Numpad8: 0x68, Numpad9: 0x69,
+    NumpadMultiply: 0x6A, NumpadAdd: 0x6B, NumpadSubtract: 0x6D, NumpadDecimal: 0x6E, NumpadDivide: 0x6F
   };
+
+  const EXTENDED_KEY_CODES = new Set([
+    'ControlRight', 'AltRight', 'NumpadEnter', 'NumpadDivide',
+    'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown',
+    'Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown',
+    'MetaLeft', 'MetaRight', 'ContextMenu', 'PrintScreen', 'NumLock'
+  ]);
 
   // Default server URLs
   const isDesktopLocal = window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
@@ -1089,6 +1100,10 @@
   window.addEventListener('meikova-lang-changed', () => {
     syncUrlWithState(true);
     updateRoStatus();
+    remoteOverlaysHiddenAfterFrame = false;
+    pendingDeltaQueue.length = 0;
+    pendingFrameBlob = null;
+    if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
     syncRemoteStageOverlays();
     updateTerminalStatusBadge();
     syncFpsLimitUI(currentFpsLimit);
@@ -2663,6 +2678,10 @@
     }
 
     updateRoStatus();
+    remoteOverlaysHiddenAfterFrame = false;
+    pendingDeltaQueue.length = 0;
+    pendingFrameBlob = null;
+    if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
     syncRemoteStageOverlays();
 
     if (updateUrl) {
@@ -3977,6 +3996,9 @@
     }
 
     ws.onopen = () => {
+      remoteOverlaysHiddenAfterFrame = false;
+      pendingDeltaQueue.length = 0;
+      pendingFrameBlob = null;
       roStatus.textContent = `${roomId} // ${t('ro.authenticating')}`;
       let prevSessId = mySessionId;
       if (!prevSessId) {
@@ -4688,6 +4710,10 @@
       laserCtx.clearRect(0, 0, laserCanvas.width, laserCanvas.height);
     }
     updateRoStatus();
+    remoteOverlaysHiddenAfterFrame = false;
+    pendingDeltaQueue.length = 0;
+    pendingFrameBlob = null;
+    if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
     syncRemoteStageOverlays();
     if (window.history && window.history.replaceState) {
       window.history.replaceState({ view: 'dashboard' }, '', '/dashboard');
@@ -4887,6 +4913,12 @@
     });
   }
 
+  let remoteOverlaysHiddenAfterFrame = false;
+  let hasExplicitFpsOverride = false;
+  try {
+    hasExplicitFpsOverride = localStorage.getItem('meikova_fps_explicit') === '1';
+  } catch (_) {}
+
   async function syncDisplayProfileWithHost(silent = false) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (!silent) showToast(t('toast.not_connected'), 'info');
@@ -4896,8 +4928,7 @@
     if (!silent) {
       showToast(t('toast.screen_analyzing', { info: `${cap.screenW}x${cap.screenH} @ ${cap.estHz}Hz` }), 'info');
     }
-    const isUncapped = !currentFpsLimit || currentFpsLimit <= 0;
-    ws.send(JSON.stringify({
+    const payload = {
       type: 'sync_display_profile',
       client_w: cap.screenW,
       client_h: cap.screenH,
@@ -4906,9 +4937,17 @@
       viewport_w: cap.viewW,
       viewport_h: cap.viewH,
       is_mobile: cap.isMobileDevice,
-      fps_limit: isUncapped ? 0 : currentFpsLimit,
-      uncapped: isUncapped
-    }));
+      capabilities: {
+        delta_rects: true,
+        native_cursor: !cap.isMobileDevice
+      }
+    };
+    if (hasExplicitFpsOverride) {
+      const isUncapped = !currentFpsLimit || currentFpsLimit <= 0;
+      payload.fps_limit = isUncapped ? 0 : currentFpsLimit;
+      payload.uncapped = isUncapped;
+    }
+    ws.send(JSON.stringify(payload));
   }
 
   function handleDisplayProfileMatched(msg) {
@@ -4945,6 +4984,7 @@
   }
 
   let pendingFrameBlob = null;
+  let pendingDeltaQueue = [];
   let isFrameRendering = false;
   let lastDecodedBitmap = null;
   let lastDecodedBlobSize = -1;
@@ -4967,8 +5007,9 @@
     lastUserInputTime = performance.now();
   }
 
-  // Zero-Replay Network Sync Watchdog: detects when user input is awaiting a delayed WAN frame,
-  // displays a sleek translucent sync indicator instead of replaying stale queued frames, and requests an instant fresh keyframe.
+  // Zero-Replay Network Sync Watchdog: detects when user input is genuinely awaiting a delayed WAN frame
+  // (lastRealFrameRxTime < lastUserInputTime and waited > stallThreshold), displays a sleek translucent sync
+  // indicator, and requests a rate-limited fresh keyframe without amplifying congestion.
   setInterval(() => {
     if (!isConnected || currentView !== 'remote' || !ws || ws.readyState !== WebSocket.OPEN) {
       if (isNetworkSyncOverlayVisible) setNetworkSyncOverlay(false);
@@ -4976,22 +5017,22 @@
     }
     const now = performance.now();
     const currentRttMs = parseInt(metricPing?.textContent || '40', 10) || 40;
-    const inputAge = now - lastUserInputTime;
-    const frameAgeSinceInput = lastUserInputTime - lastRealFrameRxTime;
-    const stallThreshold = Math.max(420, Math.min(1100, currentRttMs * 2.8));
+    const awaitingFrameAfterInput = lastUserInputTime > 0 && lastRealFrameRxTime < lastUserInputTime;
+    const waitMs = awaitingFrameAfterInput ? (now - lastUserInputTime) : 0;
+    const stallThreshold = Math.max(750, Math.min(1800, currentRttMs * 4.0));
 
-    if (inputAge > 0 && inputAge < 1800 && frameAgeSinceInput > stallThreshold) {
+    if (awaitingFrameAfterInput && waitMs > stallThreshold && waitMs < 4000) {
       setNetworkSyncOverlay(true);
-      if (now - lastKeyframeRequestTime > 320) {
+      if (now - lastKeyframeRequestTime > 1500) {
         lastKeyframeRequestTime = now;
         try {
           ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() }));
         } catch (_) {}
       }
-    } else if (isNetworkSyncOverlayVisible && (now - lastRealFrameRxTime < 220 || inputAge >= 1800)) {
+    } else if (isNetworkSyncOverlayVisible && (!awaitingFrameAfterInput || now - lastRealFrameRxTime < 250 || waitMs >= 4000)) {
       setNetworkSyncOverlay(false);
     }
-  }, 90);
+  }, 150);
 
   async function computeFastBlobSig(blob) {
     if (!blob || !blob.size || typeof blob.slice !== 'function') return '';
@@ -5060,7 +5101,41 @@
       setNetworkSyncOverlay(false);
     }
 
-    // Zero-Replay Client Queue: overwrite any unrendered frame immediately with the newest frame
+    // Fast-Path for MKD1 Dirty-Tile Delta Packet (10x-50x smaller updates for typing/UI)
+    if (data instanceof ArrayBuffer && frameSize >= 10) {
+      const hdr = new Uint8Array(data, 0, 4);
+      if (hdr[0] === 0x4D && hdr[1] === 0x4B && hdr[2] === 0x44 && hdr[3] === 0x31) {
+        if (pendingDeltaQueue.length >= 6) {
+          // Extreme client decode stall: flush delta backlog & request 1 clean keyframe
+          const dropped = pendingDeltaQueue.length;
+          pendingDeltaQueue.length = 0;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            for (let i = 0; i < dropped; i++) {
+              try { ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() })); } catch (_) {}
+            }
+            try { ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() })); } catch (_) {}
+          }
+          return;
+        }
+        pendingDeltaQueue.push(data);
+        if (!isFrameRendering) {
+          isFrameRendering = true;
+          renderQueuedFrame();
+        }
+        return;
+      }
+    }
+
+    // Full JPEG frame supersedes any pending unrendered deltas AND any older pending full frame
+    if (pendingDeltaQueue.length > 0) {
+      const droppedDeltas = pendingDeltaQueue.length;
+      pendingDeltaQueue.length = 0;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        for (let i = 0; i < droppedDeltas; i++) {
+          try { ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() })); } catch (_) {}
+        }
+      }
+    }
     if (pendingFrameBlob !== null) {
       recordRenderedFrameTick();
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -5100,11 +5175,105 @@
     });
   }
 
+  async function renderDeltaPacket(arrayBuf) {
+    const dv = new DataView(arrayBuf);
+    const fullW = dv.getUint16(4, false);
+    const fullH = dv.getUint16(6, false);
+    const rectCount = dv.getUint16(8, false);
+    const rects = [];
+    let offset = 10;
+    for (let i = 0; i < rectCount; i++) {
+      if (offset + 12 > arrayBuf.byteLength) break;
+      const rx = dv.getUint16(offset, false);
+      const ry = dv.getUint16(offset + 2, false);
+      const rw = dv.getUint16(offset + 4, false);
+      const rh = dv.getUint16(offset + 6, false);
+      const jlen = dv.getUint32(offset + 8, false);
+      offset += 12;
+      if (offset + jlen > arrayBuf.byteLength) break;
+      const blob = new Blob([new Uint8Array(arrayBuf, offset, jlen)], { type: 'image/jpeg' });
+      rects.push({ x: rx, y: ry, w: rw, h: rh, blob });
+      offset += jlen;
+    }
+    if (rects.length === 0) return;
+
+    const decoded = await Promise.all(rects.map(r => decodeBlob(r.blob)));
+    if (remoteCanvas.width !== fullW || remoteCanvas.height !== fullH) {
+      updateHostResolution(fullW, fullH, true);
+    }
+
+    if (isGridMode && hostMonitors.length > 1 && monitorTileMap.size > 0) {
+      const vx = Math.min(...hostMonitors.map(m => m.rect[0]));
+      const vy = Math.min(...hostMonitors.map(m => m.rect[1]));
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        const bmp = decoded[i];
+        ctx.drawImage(bmp, r.x, r.y);
+        hostMonitors.forEach(m => {
+          const tileItem = monitorTileMap.get(m.id);
+          if (!tileItem) return;
+          const sx = Math.max(0, m.rect[0] - vx);
+          const sy = Math.max(0, m.rect[1] - vy);
+          const sw = Math.max(1, m.rect[2] - m.rect[0]);
+          const sh = Math.max(1, m.rect[3] - m.rect[1]);
+          const ix0 = Math.max(r.x, sx);
+          const iy0 = Math.max(r.y, sy);
+          const ix1 = Math.min(r.x + r.w, sx + sw);
+          const iy1 = Math.min(r.y + r.h, sy + sh);
+          if (ix1 > ix0 && iy1 > iy0) {
+            if (tileItem.canvas.width !== sw || tileItem.canvas.height !== sh) {
+              tileItem.canvas.width = sw;
+              tileItem.canvas.height = sh;
+            }
+            tileItem.ctx.drawImage(bmp, ix0 - r.x, iy0 - r.y, ix1 - ix0, iy1 - iy0, ix0 - sx, iy0 - sy, ix1 - ix0, iy1 - iy0);
+          }
+        });
+        if (bmp && typeof bmp.close === 'function') {
+          try { bmp.close(); } catch (_) {}
+        }
+      }
+    } else {
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        const bmp = decoded[i];
+        ctx.drawImage(bmp, r.x, r.y);
+        if (bmp && typeof bmp.close === 'function') {
+          try { bmp.close(); } catch (_) {}
+        }
+      }
+      if (!remoteOverlaysHiddenAfterFrame) {
+        remoteOverlaysHiddenAfterFrame = true;
+        syncRemoteStageOverlays();
+      }
+    }
+    lastAcceptedFrameTickTime = performance.now();
+    recordRenderedFrameTick();
+  }
+
   async function renderQueuedFrame() {
-    if (!pendingFrameBlob) {
+    if (!pendingFrameBlob && pendingDeltaQueue.length === 0) {
       isFrameRendering = false;
       return;
     }
+
+    if (!pendingFrameBlob && pendingDeltaQueue.length > 0) {
+      const deltaBuf = pendingDeltaQueue.shift();
+      try {
+        await renderDeltaPacket(deltaBuf);
+      } catch (err) {
+        console.warn('[MeikovaRelay] Delta render fallback error:', err);
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() }));
+      }
+      if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
+        renderQueuedFrame();
+      } else {
+        isFrameRendering = false;
+      }
+      return;
+    }
+
     const blobToRender = pendingFrameBlob;
     pendingFrameBlob = null;
 
@@ -5137,10 +5306,11 @@
         if (remoteCanvas.width !== width || remoteCanvas.height !== height) {
           updateHostResolution(width, height, true);
         }
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(imgObj, 0, 0);
-        syncRemoteStageOverlays();
+        if (!remoteOverlaysHiddenAfterFrame) {
+          remoteOverlaysHiddenAfterFrame = true;
+          syncRemoteStageOverlays();
+        }
       }
 
       if (lastDecodedBitmap && lastDecodedBitmap !== imgObj && typeof lastDecodedBitmap.close === 'function') {
@@ -5163,7 +5333,7 @@
       }
     }
 
-    if (pendingFrameBlob) {
+    if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
       renderQueuedFrame();
     } else {
       isFrameRendering = false;
@@ -5987,6 +6157,10 @@
   }
 
   function sendFpsAndEncoderConfig() {
+    hasExplicitFpsOverride = true;
+    try {
+      localStorage.setItem('meikova_fps_explicit', '1');
+    } catch (_) {}
     syncFpsLimitUI(currentFpsLimit);
     const isUncapped = !currentFpsLimit || currentFpsLimit <= 0;
     // Immediately reset client FPS measurement window & scheduled render timer so new limit takes effect in 0ms
@@ -6496,9 +6670,26 @@
   }
 
   let lastMove = 0;
+  let lastSentMouseX = -1;
+  let lastSentMouseY = -1;
+  let pendingMouseMoveCoords = null;
+  let mouseMoveTrailingTimer = null;
   let isCanvasPanning = false;
   let panStartX = 0;
   let panStartY = 0;
+
+  function flushMouseMove(coords) {
+    if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN || !coords) return;
+    if (Math.abs(coords.x - lastSentMouseX) < 0.0004 && Math.abs(coords.y - lastSentMouseY) < 0.0004) return;
+    lastSentMouseX = coords.x;
+    lastSentMouseY = coords.y;
+    lastMove = performance.now();
+    ws.send(JSON.stringify({
+      type: 'mouse_move',
+      x: coords.x,
+      y: coords.y
+    }));
+  }
 
   remoteCanvas.addEventListener('mousemove', (e) => {
     if (!isConnected || isCanvasPanning) return;
@@ -6510,20 +6701,63 @@
     }
 
     const now = performance.now();
-    if (now - lastMove < 12) return; // ponytail: 83Hz mouse sampling for smooth tracking
-    lastMove = now;
-
-    ws.send(JSON.stringify({
-      type: 'mouse_move',
-      x: coords.x,
-      y: coords.y
-    }));
+    const minInterval = (ws && ws.bufferedAmount > 64 * 1024) ? 33 : 16; // ~62Hz normal, ~30Hz if outbound WS buffered
+    if (now - lastMove >= minInterval) {
+      pendingMouseMoveCoords = null;
+      if (mouseMoveTrailingTimer) {
+        clearTimeout(mouseMoveTrailingTimer);
+        mouseMoveTrailingTimer = null;
+      }
+      flushMouseMove(coords);
+    } else {
+      pendingMouseMoveCoords = coords;
+      if (!mouseMoveTrailingTimer) {
+        mouseMoveTrailingTimer = setTimeout(() => {
+          mouseMoveTrailingTimer = null;
+          if (pendingMouseMoveCoords) {
+            const c = pendingMouseMoveCoords;
+            pendingMouseMoveCoords = null;
+            flushMouseMove(c);
+          }
+        }, minInterval);
+      }
+    }
   });
 
   remoteCanvas.addEventListener('mouseenter', () => {
     if (!isCanvasPanning) {
       remoteCanvas.style.cursor = currentHostCursor;
     }
+  });
+
+  const activeMouseButtons = new Set();
+  const pressedRemoteVks = new Map();
+
+  function releaseAllHeldRemoteInputs(sendOverWs = true) {
+    if (sendOverWs && isConnected && ws && ws.readyState === WebSocket.OPEN) {
+      pressedRemoteVks.forEach((vk, code) => {
+        try {
+          ws.send(JSON.stringify({
+            type: 'key_up',
+            code: code,
+            vk: vk,
+            is_extended: EXTENDED_KEY_CODES.has(code)
+          }));
+        } catch (_) {}
+      });
+      activeMouseButtons.forEach((btn) => {
+        try {
+          ws.send(JSON.stringify({ type: 'mouse_up', button: btn }));
+        } catch (_) {}
+      });
+    }
+    pressedRemoteVks.clear();
+    activeMouseButtons.clear();
+  }
+
+  window.addEventListener('blur', () => releaseAllHeldRemoteInputs(true));
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) releaseAllHeldRemoteInputs(true);
   });
 
   remoteCanvas.addEventListener('mousedown', (e) => {
@@ -6539,9 +6773,21 @@
     e.preventDefault();
     remoteCanvas.focus();
     markInteractiveInputSent();
+    const coords = getNormalizedCoords(e);
+    pendingMouseMoveCoords = null;
+    if (mouseMoveTrailingTimer) {
+      clearTimeout(mouseMoveTrailingTimer);
+      mouseMoveTrailingTimer = null;
+    }
+    lastSentMouseX = coords.x;
+    lastSentMouseY = coords.y;
+    lastMove = performance.now();
+    activeMouseButtons.add(e.button);
     ws.send(JSON.stringify({
       type: 'mouse_down',
-      button: e.button
+      button: e.button,
+      x: coords.x,
+      y: coords.y
     }));
   });
 
@@ -6551,6 +6797,17 @@
       panY = e.clientY - panStartY;
       applyCanvasTransform();
       e.preventDefault();
+      return;
+    }
+    // Keep dragging smoothly even when pointer crosses outside canvas edge
+    if (activeMouseButtons.size > 0 && isConnected && e.target !== remoteCanvas) {
+      const coords = getNormalizedCoords(e);
+      const now = performance.now();
+      if (now - lastMove >= 16) {
+        flushMouseMove(coords);
+      } else {
+        pendingMouseMoveCoords = coords;
+      }
     }
   });
 
@@ -6559,27 +6816,83 @@
       isCanvasPanning = false;
       remoteCanvas.style.cursor = currentHostCursor;
       e.preventDefault();
+      return;
+    }
+    if (activeMouseButtons.has(e.button) && isConnected && ws && ws.readyState === WebSocket.OPEN) {
+      activeMouseButtons.delete(e.button);
+      const coords = getNormalizedCoords(e);
+      pendingMouseMoveCoords = null;
+      if (mouseMoveTrailingTimer) {
+        clearTimeout(mouseMoveTrailingTimer);
+        mouseMoveTrailingTimer = null;
+      }
+      lastSentMouseX = coords.x;
+      lastSentMouseY = coords.y;
+      ws.send(JSON.stringify({
+        type: 'mouse_up',
+        button: e.button,
+        x: coords.x,
+        y: coords.y
+      }));
     }
   });
 
   remoteCanvas.addEventListener('mouseup', (e) => {
     if (!isConnected) return;
     e.preventDefault();
+    if (!activeMouseButtons.has(e.button)) return;
+    activeMouseButtons.delete(e.button);
+    const coords = getNormalizedCoords(e);
+    lastSentMouseX = coords.x;
+    lastSentMouseY = coords.y;
     ws.send(JSON.stringify({
       type: 'mouse_up',
-      button: e.button
+      button: e.button,
+      x: coords.x,
+      y: coords.y
     }));
   });
 
   remoteCanvas.addEventListener('contextmenu', e => e.preventDefault());
 
+  let wheelAccumY = 0;
+  let wheelAccumX = 0;
+  let wheelLastCoords = null;
+  let wheelFlushTimer = null;
+
+  function flushRemoteWheel() {
+    wheelFlushTimer = null;
+    if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+      wheelAccumY = 0;
+      wheelAccumX = 0;
+      return;
+    }
+    const dy = Math.round(wheelAccumY);
+    const dx = Math.round(wheelAccumX);
+    const c = wheelLastCoords;
+    wheelAccumY = 0;
+    wheelAccumX = 0;
+    if (dy !== 0 || dx !== 0) {
+      const pkt = { type: 'mouse_wheel', delta_y: dy, delta_x: dx };
+      if (c) {
+        pkt.x = c.x;
+        pkt.y = c.y;
+      }
+      ws.send(JSON.stringify(pkt));
+    }
+  }
+
   remoteCanvas.addEventListener('wheel', (e) => {
     if (!isConnected) return;
     e.preventDefault();
-    ws.send(JSON.stringify({
-      type: 'mouse_wheel',
-      delta_y: -e.deltaY
-    }));
+    markInteractiveInputSent();
+    const scaleMult = e.deltaMode === 1 ? 40 : (e.deltaMode === 2 ? 400 : 1);
+    wheelAccumY += -e.deltaY * scaleMult;
+    wheelAccumX += e.deltaX * scaleMult;
+    wheelLastCoords = getNormalizedCoords(e);
+    if (!wheelFlushTimer) {
+      wheelFlushTimer = setTimeout(flushRemoteWheel, 16);
+    }
   }, { passive: false });
 
   // --- LASER POINTER OVERLAY RENDERING ---
@@ -7300,14 +7613,16 @@
 
     const vk = JS_TO_VK[e.code] || 0;
     if (vk > 0) {
-      if (['Tab', 'AltLeft', 'AltRight', 'Backspace', 'F5', 'F11'].includes(e.code)) {
-        e.preventDefault();
-      }
+      // Intercept browser shortcuts (Ctrl+S/F/R/P/A/C/X/Z/Y/K/L/H/D/U, Space, Arrows, F1-F12, Tab, Backspace, Alt)
+      // so every shortcut acts directly on the remote machine instead of hijacking the local browser tab!
+      e.preventDefault();
       markInteractiveInputSent();
+      pressedRemoteVks.set(e.code || String(vk), vk);
       ws.send(JSON.stringify({
         type: 'key_down',
         code: e.code,
-        vk: vk
+        vk: vk,
+        is_extended: EXTENDED_KEY_CODES.has(e.code)
       }));
     }
   });
@@ -7330,13 +7645,13 @@
 
     const vk = JS_TO_VK[e.code] || 0;
     if (vk > 0) {
-      if (['Tab', 'AltLeft', 'AltRight', 'Backspace'].includes(e.code)) {
-        e.preventDefault();
-      }
+      e.preventDefault();
+      pressedRemoteVks.delete(e.code || String(vk));
       ws.send(JSON.stringify({
         type: 'key_up',
         code: e.code,
-        vk: vk
+        vk: vk,
+        is_extended: EXTENDED_KEY_CODES.has(e.code)
       }));
     }
   });

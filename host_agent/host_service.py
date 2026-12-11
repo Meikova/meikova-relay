@@ -11,6 +11,7 @@ import socket
 import ssl
 import urllib.request
 import urllib.parse
+from collections import deque
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Tuple, Any, Dict
@@ -51,7 +52,7 @@ except ImportError:
             raise RuntimeError("websockets package is required for live relay connections")
     websockets = _WebsocketsStub()
 
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -265,12 +266,23 @@ class HostService:
         self.frames_in_flight: int = 0
         self.ack_event: Optional[asyncio.Event] = None
         self._fps_wake_event: Optional[asyncio.Event] = None
+        self._new_frame_event: Optional[asyncio.Event] = None
         self._last_ack_rx_time: float = 0.0
         self._last_sent_frame_obj_id: Optional[int] = None
         self._last_mkr0_sent_time: float = 0.0
         self._force_full_frame: bool = True
         self._consecutive_high_rtt: int = 0
         self._consecutive_low_rtt: int = 0
+        self._inflight_frame_ts = deque(maxlen=32)
+        self._ewma_frame_rtt_ms: float = 0.0
+        self._congestion_window: int = 2
+        self._consecutive_frame_congested: int = 0
+        self._consecutive_frame_healthy: int = 0
+        self._last_keyframe_req_ts: float = 0.0
+        self._last_cursor_check_ts: float = 0.0
+        self._last_probe_send_ts: float = 0.0
+        self._preset_base_quality: int = quality
+        self._preset_base_max_width: Optional[int] = None
 
         # Host Configuration Dictionary (Basic & Admin-Required settings)
         self.host_config: Dict[str, Any] = {
@@ -818,10 +830,57 @@ class HostService:
             self.capture.bg_min_interval = 0.0002
 
         self.active_preset = preset
+        self._preset_base_quality = self.capture.quality
+        self._preset_base_max_width = self.capture.max_width
+        self._congestion_window = 2
+        self._consecutive_frame_congested = 0
+        self._consecutive_frame_healthy = 0
         self.capture.keepalive_interval = 0.0
         self.capture._last_encoded_frame = None
         self._force_full_frame = True
         return preset
+
+    def _record_frame_sent(self, ts: Optional[float] = None):
+        """Records send timestamp of a real JPEG frame for true end-to-end pipeline RTT tracking."""
+        self._inflight_frame_ts.append(time.perf_counter() if ts is None else float(ts))
+
+    def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False):
+        """Tightens congestion window to 1 (stop-and-wait) and adapts JPEG payload size to eliminate progressive bufferbloat."""
+        self._congestion_window = 1
+        self._consecutive_frame_healthy = 0
+        self._consecutive_frame_congested += 1
+        if relay_congested or self._consecutive_frame_congested >= 2 or frame_rtt_ms >= 220.0:
+            if self.capture.quality > 38:
+                step = 8 if (relay_congested or frame_rtt_ms >= 300.0) else 6
+                self.capture.quality = max(35, self.capture.quality - step)
+            if frame_rtt_ms >= 360.0 and self.active_preset not in ("native_1to1", "native_120_1to1"):
+                cur_w = self.capture.max_width or self.capture.resolution[0]
+                if cur_w > 1280:
+                    self.capture.max_width = 1280
+                elif cur_w > 960 and frame_rtt_ms >= 550.0:
+                    self.capture.max_width = 960
+            self._consecutive_frame_congested = 0
+
+    def _on_frame_ack_sample(self, frame_rtt_ms: float):
+        """Adapts congestion window and quality from real Host->Relay->Client->Decode->ACK round-trip time."""
+        if self._ewma_frame_rtt_ms <= 0.0:
+            self._ewma_frame_rtt_ms = frame_rtt_ms
+        else:
+            self._ewma_frame_rtt_ms = (self._ewma_frame_rtt_ms * 0.7) + (frame_rtt_ms * 0.3)
+
+        if frame_rtt_ms > 220.0 or self._ewma_frame_rtt_ms > 200.0:
+            self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms)
+        elif self._ewma_frame_rtt_ms < 110.0:
+            self._consecutive_frame_healthy += 1
+            self._consecutive_frame_congested = 0
+            if self._consecutive_frame_healthy >= 12:
+                self._congestion_window = 2
+                target_q = int(getattr(self, "_preset_base_quality", 70) or 70)
+                if self.capture.quality < target_q:
+                    self.capture.quality = min(target_q, self.capture.quality + 4)
+                elif self.capture.max_width != self._preset_base_max_width:
+                    self.capture.max_width = self._preset_base_max_width
+                self._consecutive_frame_healthy = 0
 
     def _update_congestion_control(self, rtt_ms: float):
         """Dynamic Congestion Control (DCC) adapting compression quality & FPS across Localhost/LAN and WAN/Cloudflare Tunnel."""
@@ -907,7 +966,18 @@ class HostService:
         loop = asyncio.get_running_loop()
         if self._fps_wake_event is None:
             self._fps_wake_event = asyncio.Event()
+        if self._new_frame_event is None:
+            self._new_frame_event = asyncio.Event()
+        def _on_bg_frame_ready():
+            try:
+                if self._new_frame_event is not None and not self._new_frame_event.is_set():
+                    loop.call_soon_threadsafe(self._new_frame_event.set)
+            except Exception:
+                pass
+        if hasattr(self.capture, "set_frame_ready_callback"):
+            self.capture.set_frame_ready_callback(_on_bg_frame_ready)
         next_deadline = time.perf_counter()
+        last_pushed_seq = -1
 
         while self.running:
             if not self.has_active_client:
@@ -921,6 +991,7 @@ class HostService:
                 else:
                     executor = getattr(self, "_capture_executor", None)
                     frame_bytes = await loop.run_in_executor(executor, self.capture.capture_frame, False)
+                cur_seq = getattr(self.capture, "_last_encoded_seq", 0)
                 if frame_bytes and self.frame_queue is not None:
                     if self.frame_queue.full():
                         try:
@@ -939,8 +1010,17 @@ class HostService:
 
             if getattr(self, "uncapped_fps", False) or self.frame_interval <= 0.0008:
                 next_deadline = time.perf_counter()
-                await asyncio.sleep(0)
+                if cur_seq == last_pushed_seq and cur_seq > 0:
+                    self._new_frame_event.clear()
+                    try:
+                        await asyncio.wait_for(self._new_frame_event.wait(), timeout=0.008)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    last_pushed_seq = cur_seq
+                    await asyncio.sleep(0)
                 continue
+            last_pushed_seq = cur_seq
 
             next_deadline += self.frame_interval
             now = time.perf_counter()
@@ -1028,7 +1108,8 @@ class HostService:
                             break
 
                     s_mode = getattr(self, "stream_mode", "adaptive_vfr")
-                    is_real_jpeg = len(frame) >= 512
+                    is_delta_pkt = (len(frame) >= 10 and frame[:4] == b"MKD1")
+                    is_real_jpeg = is_delta_pkt or (len(frame) >= 512)
                     now_pc = time.perf_counter()
                     cfr_need_keyframe = (
                         s_mode in ("continuous_cfr", "youtube_smooth")
@@ -1048,8 +1129,18 @@ class HostService:
                             and getattr(self.capture, "_input_dirty_until", 0.0) > 0.0
                             and (now_pc - getattr(self.capture, "_input_dirty_until", 0.0)) > 15.0
                         )
-                        if is_idle_eco and (now_pc - getattr(self, "_last_mkr0_sent_time", 0.0)) < 0.10:
+                        # Rate-limit static MKR0 ticks even when uncapped_fps=True so tiny frames never flood
+                        # the TCP/Cloudflare pipe or browser event loop (max ~30Hz VFR, ~60Hz CFR, ~10Hz idle eco).
+                        min_mkr0_iv = 0.10 if is_idle_eco else (0.0166 if s_mode in ("continuous_cfr", "youtube_smooth") else 0.033)
+                        if self.frames_in_flight > 0:
+                            await asyncio.sleep(0.008)
+                            continue
+                        if transport and hasattr(transport, "get_write_buffer_size") and transport.get_write_buffer_size() > (64 * 1024):
                             await asyncio.sleep(0.01)
+                            continue
+                        elapsed_mkr0 = now_pc - getattr(self, "_last_mkr0_sent_time", 0.0)
+                        if elapsed_mkr0 < min_mkr0_iv:
+                            await asyncio.sleep(min(0.015, max(0.003, min_mkr0_iv - elapsed_mkr0)))
                             continue
                         self._last_mkr0_sent_time = now_pc
                         await ws.send(MICRO_FRAME_REPEAT)
@@ -1062,32 +1153,62 @@ class HostService:
                         elif s_mode in ("continuous_cfr", "youtube_smooth"):
                             max_in_flight = 12
                         else:
-                            max_in_flight = 6
+                            max_in_flight = 2
 
-                        rtt_sec = max(0.03, float(getattr(self, "last_rtt_ms", 0.0) or 60.0) / 1000.0)
-                        ack_expiry = max(0.35, min(1.2, rtt_sec * 2.5))
+                        cwnd = int(getattr(self, "_congestion_window", 2) or 2)
+                        if s_mode in ("continuous_cfr", "youtube_smooth") and cwnd >= 2:
+                            effective_max_in_flight = min(max_in_flight, 4)
+                        else:
+                            effective_max_in_flight = max(1, min(max_in_flight, cwnd))
 
-                        if is_real_jpeg and self.frames_in_flight >= max_in_flight:
-                            if (now_pc - getattr(self, "_last_ack_rx_time", 0.0)) < ack_expiry and self.ack_event is not None:
+                        rtt_ms_est = max(
+                            float(getattr(self, "last_rtt_ms", 0.0) or 0.0),
+                            float(getattr(self, "_ewma_frame_rtt_ms", 0.0) or 0.0),
+                            40.0,
+                        )
+                        rtt_sec = max(0.04, rtt_ms_est / 1000.0)
+
+                        if is_real_jpeg and self.frames_in_flight >= effective_max_in_flight:
+                            if self.ack_event is not None:
                                 self.ack_event.clear()
-                                timeout = min(0.060, rtt_sec * 0.5)  # ponytail: non-blocking ACK wait, 0% idle CPU
+                                wait_timeout = max(0.18, min(0.75, rtt_sec * 2.5))
+                                ack_received = True
                                 try:
-                                    await asyncio.wait_for(self.ack_event.wait(), timeout=timeout)
+                                    await asyncio.wait_for(self.ack_event.wait(), timeout=wait_timeout)
                                 except asyncio.TimeoutError:
-                                    pass
-                                self.frames_in_flight = max(0, max_in_flight - 1)
+                                    ack_received = False
+
+                                if not ack_received and self.frames_in_flight >= effective_max_in_flight:
+                                    # Closed-loop backpressure: client/link did not ACK in time.
+                                    # Tighten window & quality, and allow at most 1 slow probe per cooldown
+                                    # instead of blindly blasting full JPEGs into TCP buffers.
+                                    self._on_pipeline_congestion(frame_rtt_ms=wait_timeout * 1000.0)
+                                    now_probe = time.perf_counter()
+                                    probe_cooldown = max(0.30, min(1.0, rtt_sec * 3.0))
+                                    if (now_probe - getattr(self, "_last_probe_send_ts", 0.0)) < probe_cooldown:
+                                        continue
+                                    self._last_probe_send_ts = now_probe
+                                    self.frames_in_flight = max(0, effective_max_in_flight - 1)
+                                    if self._inflight_frame_ts:
+                                        self._inflight_frame_ts.popleft()
+
                                 while not self.frame_queue.empty():
                                     try:
                                         frame = self.frame_queue.get_nowait()
                                     except asyncio.QueueEmpty:
                                         break
                             else:
-                                self.frames_in_flight = max(0, max_in_flight - 1)
+                                await asyncio.sleep(0.02)
+                                continue
 
+                        now_send = time.perf_counter()
                         self._last_sent_frame_obj_id = id(frame)
-                        self._last_cfr_full_send_time = now_pc
+                        self._last_cfr_full_send_time = now_send
                         self._force_full_frame = False
                         self.frames_in_flight = min(16, self.frames_in_flight + 1)
+                        self._record_frame_sent(now_send)
+                        if hasattr(self.capture, "commit_sent_frame"):
+                            self.capture.commit_sent_frame(frame)
                         await ws.send(frame)
 
                     # Maintain exact QPC frame budget across all modes (including Continuous CFR):
@@ -1202,6 +1323,17 @@ class HostService:
                     self._force_full_frame = True
                     self._last_sent_frame_obj_id = None
                     self.frames_in_flight = 0
+                    self._inflight_frame_ts.clear()
+                    self._ewma_frame_rtt_ms = 0.0
+                    self._congestion_window = 2
+                    self._consecutive_frame_congested = 0
+                    self._consecutive_frame_healthy = 0
+                    self._last_ack_rx_time = 0.0
+                    self._last_probe_send_ts = 0.0
+                    self.capture.delta_enabled = False
+                    self.capture.suppress_standard_cursor = False
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
                     # Default to preserving Native resolution (GỐC) on live client session connect unless locked otherwise
                     if self.custom_resolution_lock is None:
                         self.custom_resolution_lock = self.capture.resolution
@@ -1220,6 +1352,8 @@ class HostService:
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
+                        self.frames_in_flight = 1
+                        self._record_frame_sent()
                         await ws.send(initial_frame)
                     await ws.send(json.dumps({
                         "type": "monitors_list",
@@ -1308,6 +1442,10 @@ class HostService:
 
                     if client_count <= 0:
                         self.has_active_client = False
+                        self.capture.delta_enabled = False
+                        self.capture.suppress_standard_cursor = False
+                        if hasattr(self.capture, "invalidate_delta_reference"):
+                            self.capture.invalidate_delta_reference()
                         try:
                             InputInjector.unstick_all_inputs()
                         except Exception:
@@ -1318,6 +1456,9 @@ class HostService:
                             except Exception:
                                 pass
                         self.frames_in_flight = 0
+                        self._inflight_frame_ts.clear()
+                        self._ewma_frame_rtt_ms = 0.0
+                        self._congestion_window = 2
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
                         if self.frame_queue is not None:
@@ -1332,6 +1473,9 @@ class HostService:
                         InputInjector.set_block_input(False)
                         self.has_active_client = False
                         self.frames_in_flight = 0
+                        self._inflight_frame_ts.clear()
+                        self._ewma_frame_rtt_ms = 0.0
+                        self._congestion_window = 2
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
                         self.audio_capture.stop()
@@ -1353,7 +1497,27 @@ class HostService:
 
                 elif ev_type == "frame_ack":
                     self.frames_in_flight = max(0, self.frames_in_flight - 1)
-                    self._last_ack_rx_time = time.perf_counter()
+                    now_ack = time.perf_counter()
+                    self._last_ack_rx_time = now_ack
+                    is_dropped = bool(event.get("dropped", False))
+                    is_congested = bool(event.get("congested", False))
+                    if event.get("need_keyframe"):
+                        self._force_full_frame = True
+                        if hasattr(self.capture, "invalidate_delta_reference"):
+                            self.capture.invalidate_delta_reference()
+                    if is_congested:
+                        if self._inflight_frame_ts:
+                            self._inflight_frame_ts.popleft()
+                        self._on_pipeline_congestion(relay_congested=True)
+                    elif is_dropped:
+                        if self._inflight_frame_ts:
+                            self._inflight_frame_ts.popleft()
+                    else:
+                        if self._inflight_frame_ts:
+                            sent_ts = self._inflight_frame_ts.popleft()
+                            frame_rtt_ms = (now_ack - sent_ts) * 1000.0
+                            if 0.5 < frame_rtt_ms < 10000.0:
+                                self._on_frame_ack_sample(frame_rtt_ms)
                     if self.ack_event is not None and not self.ack_event.is_set():
                         self.ack_event.set()
                     host_ts = event.get("host_ts")
@@ -1364,25 +1528,36 @@ class HostService:
                     continue
 
                 elif ev_type == "request_keyframe":
-                    # Client requested an immediate fresh keyframe (e.g., after network lag/sync overlay):
-                    # flush any queued stale frames and push the latest screen state immediately
-                    self.frames_in_flight = 0
+                    # Rate-limit keyframe requests to prevent congestion amplification spirals:
+                    # flush stale frame_queue and mark _force_full_frame, only sending immediately when
+                    # cooldown has elapsed and socket write buffer is clean.
+                    now_kf = time.perf_counter()
                     self._force_full_frame = True
-                    self._last_sent_frame_obj_id = None
-                    if self.ack_event is not None:
-                        self.ack_event.set()
                     if self.frame_queue is not None:
                         while not self.frame_queue.empty():
                             try:
                                 self.frame_queue.get_nowait()
                             except (asyncio.QueueEmpty, ValueError):
                                 break
+                    if (now_kf - getattr(self, "_last_keyframe_req_ts", 0.0)) < 1.0:
+                        continue
+                    self._last_keyframe_req_ts = now_kf
+                    tr = getattr(ws, "transport", None)
+                    buf_sz = tr.get_write_buffer_size() if (tr and hasattr(tr, "get_write_buffer_size")) else 0
+                    if buf_sz > (64 * 1024):
+                        continue
+                    self._last_sent_frame_obj_id = None
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.5)
+                        self.capture.notify_input_activity(0.15, force_reencode=True)
                     fresh_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fresh_frame:
-                        self.frames_in_flight = 1
+                        self.frames_in_flight = min(16, max(1, self.frames_in_flight + 1))
+                        self._record_frame_sent(now_kf)
                         self._last_sent_frame_obj_id = id(fresh_frame)
+                        if hasattr(self.capture, "commit_sent_frame"):
+                            self.capture.commit_sent_frame(fresh_frame)
                         await ws.send(fresh_frame)
                     continue
 
@@ -1712,6 +1887,8 @@ class HostService:
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
+                        self.frames_in_flight = 1
+                        self._record_frame_sent()
                         await ws.send(initial_frame)
                     continue
 
@@ -1822,6 +1999,8 @@ class HostService:
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
+                        self.frames_in_flight = 1
+                        self._record_frame_sent()
                         await ws.send(initial_frame)
                     continue
 
@@ -1888,11 +2067,15 @@ class HostService:
                                 self.frame_queue.get_nowait()
                             except (asyncio.QueueEmpty, ValueError):
                                 break
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
                     self.capture._last_frame_hash = None
                     fresh_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fresh_frame:
                         self.frames_in_flight = 1
                         self._last_sent_frame_obj_id = id(fresh_frame)
+                        if hasattr(self.capture, "commit_sent_frame"):
+                            self.capture.commit_sent_frame(fresh_frame)
                         await ws.send(fresh_frame)
                     await ws.send(json.dumps({
                         "type": "quality_preset_applied",
@@ -1912,6 +2095,12 @@ class HostService:
                     c_w = int(event.get("client_w", 1920))
                     c_h = int(event.get("client_h", 1080))
                     c_fps = int(event.get("client_fps", 60))
+                    caps = event.get("capabilities") if isinstance(event.get("capabilities"), dict) else {}
+                    is_mobile = bool(event.get("is_mobile", False))
+                    self.capture.delta_enabled = bool(caps.get("delta_rects", False))
+                    self.capture.suppress_standard_cursor = bool(caps.get("native_cursor", False) and not is_mobile)
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
                     if "fps_limit" in event or "uncapped" in event:
                         fl = int(event.get("fps_limit") or 0)
                         is_unc = bool(event.get("uncapped", fl <= 0))
@@ -1923,8 +2112,12 @@ class HostService:
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
+                        self.frames_in_flight = 1
+                        self._record_frame_sent()
+                        if hasattr(self.capture, "commit_sent_frame"):
+                            self.capture.commit_sent_frame(initial_frame)
                         await ws.send(initial_frame)
-                    logger.info(f"Negotiated Display Profile: {res_payload['message']}")
+                    logger.info(f"Negotiated Display Profile: {res_payload['message']} (delta={self.capture.delta_enabled}, native_cursor={self.capture.suppress_standard_cursor})")
                     continue
 
                 # Terminal Input
@@ -2394,61 +2587,89 @@ class HostService:
                         mon_rect = self.capture.active_monitor_rect
                     InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.20)
-                    cur = self.cursor_manager.check_immediate()
-                    if cur:
-                        await ws.send(json.dumps({"type": "cursor_update", "cursor": cur}))
+                        self.capture.notify_input_activity(0.10)
+                    now_cur = time.perf_counter()
+                    if (now_cur - getattr(self, "_last_cursor_check_ts", 0.0)) >= 0.05:
+                        self._last_cursor_check_ts = now_cur
+                        cur = self.cursor_manager.check_immediate()
+                        if cur:
+                            await ws.send(json.dumps({"type": "cursor_update", "cursor": cur}))
                 elif ev_type == "mouse_down":
-                    mon_id = event.get("monitor_id")
-                    if mon_id is not None and "x" in event and "y" in event:
+                    if "x" in event and "y" in event:
                         mon_rect = None
-                        for m in self.capture.monitors:
-                            if m.get("id") == mon_id:
-                                mon_rect = m.get("rect")
-                                break
-                        if mon_rect:
-                            InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
+                        mon_id = event.get("monitor_id")
+                        if mon_id is not None:
+                            for m in self.capture.monitors:
+                                if m.get("id") == mon_id:
+                                    mon_rect = m.get("rect")
+                                    break
+                        if not mon_rect:
+                            mon_rect = self.capture.active_monitor_rect
+                        InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
                     InputInjector.mouse_down(event["button"])
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.45)
+                        self.capture.notify_input_activity(0.15)
                     cur = self.cursor_manager.check_immediate()
                     if cur:
                         await ws.send(json.dumps({"type": "cursor_update", "cursor": cur}))
                 elif ev_type == "mouse_up":
-                    mon_id = event.get("monitor_id")
-                    if mon_id is not None and "x" in event and "y" in event:
+                    if "x" in event and "y" in event:
                         mon_rect = None
-                        for m in self.capture.monitors:
-                            if m.get("id") == mon_id:
-                                mon_rect = m.get("rect")
-                                break
-                        if mon_rect:
-                            InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
+                        mon_id = event.get("monitor_id")
+                        if mon_id is not None:
+                            for m in self.capture.monitors:
+                                if m.get("id") == mon_id:
+                                    mon_rect = m.get("rect")
+                                    break
+                        if not mon_rect:
+                            mon_rect = self.capture.active_monitor_rect
+                        InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
                     InputInjector.mouse_up(event["button"])
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.45)
+                        self.capture.notify_input_activity(0.15)
                     cur = self.cursor_manager.check_immediate()
                     if cur:
                         await ws.send(json.dumps({"type": "cursor_update", "cursor": cur}))
                 elif ev_type == "mouse_wheel":
-                    InputInjector.mouse_wheel(event["delta_y"])
+                    if "x" in event and "y" in event:
+                        mon_rect = None
+                        mon_id = event.get("monitor_id")
+                        if mon_id is not None:
+                            for m in self.capture.monitors:
+                                if m.get("id") == mon_id:
+                                    mon_rect = m.get("rect")
+                                    break
+                        if not mon_rect:
+                            mon_rect = self.capture.active_monitor_rect
+                        InputInjector.mouse_move(event["x"], event["y"], monitor_rect=mon_rect)
+                    dy = event.get("delta_y", 0)
+                    dx = event.get("delta_x", 0)
+                    if dy:
+                        InputInjector.mouse_wheel(dy)
+                    if dx:
+                        InputInjector.mouse_hwheel(dx)
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.35)
+                        self.capture.notify_input_activity(0.15)
                 elif ev_type == "key_down":
-                    InputInjector.key_down(event["vk"])
-                    self.frames_in_flight = 0  # ponytail: interactive fast-track unblocks frame queue on keypress
+                    InputInjector.key_down(
+                        event["vk"],
+                        is_extended=bool(event.get("is_extended", False)),
+                        js_code=str(event.get("code") or ""),
+                    )
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.50)
+                        self.capture.notify_input_activity(0.15)
                 elif ev_type == "key_up":
-                    InputInjector.key_up(event["vk"])
-                    self.frames_in_flight = 0
+                    InputInjector.key_up(
+                        event["vk"],
+                        is_extended=bool(event.get("is_extended", False)),
+                        js_code=str(event.get("code") or ""),
+                    )
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.50)
+                        self.capture.notify_input_activity(0.15)
                 elif ev_type == "text_input":
                     InputInjector.type_unicode(event["text"])
-                    self.frames_in_flight = 0
                     if hasattr(self.capture, "notify_input_activity"):
-                        self.capture.notify_input_activity(0.50)
+                        self.capture.notify_input_activity(0.15)
                 elif ev_type == "block_input":
                     blocked = bool(event.get("blocked", False))
                     is_admin = is_current_user_admin()
@@ -2661,6 +2882,9 @@ class HostService:
                         InputInjector.set_block_input(False)
                         self.has_active_client = False
                         self.frames_in_flight = 0
+                        self._inflight_frame_ts.clear()
+                        self._ewma_frame_rtt_ms = 0.0
+                        self._congestion_window = 2
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
                     await self.tunnel_manager.close_all()

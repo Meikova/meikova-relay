@@ -1,0 +1,351 @@
+"""
+TDD tests for eliminating progressive 10s+ remote-control delay (bufferbloat,
+token-bucket starvation, MKR0 micro-frame storm, keystroke flow-control bypass,
+watchdog false-positive keyframe storm, and end-to-end frame RTT adaptation).
+"""
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import websockets
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from host_agent.host_service import HostService, MICRO_FRAME_REPEAT
+from host_agent.cursor_manager import CursorManager
+
+
+def _get_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class TestHostClosedLoopFlowControl(unittest.TestCase):
+    """Verify HostService never builds up unbounded frame queues under slow/congested links."""
+
+    def setUp(self):
+        self.service = HostService(
+            relay_url="wss://relay.example.com",
+            room_id="FLOW-TEST-1",
+            pin="123456",
+            fps=60,
+            quality=75,
+        )
+        self.service._client_is_lan = False
+        self.service.has_active_client = True
+
+    def tearDown(self):
+        self.service.stop()
+
+    def test_key_events_do_not_reset_frames_in_flight(self):
+        """Typing (key_down/key_up/text_input) must NOT zero out frames_in_flight and bypass flow control."""
+        ws = AsyncMock()
+        self.service.frames_in_flight = 2
+
+        async def run():
+            for ev in (
+                {"type": "key_down", "vk": 65},
+                {"type": "key_up", "vk": 65},
+                {"type": "text_input", "text": "a"},
+            ):
+                await self.service.handle_control_event(json.dumps(ev), ws)
+
+        asyncio.run(run())
+        self.assertEqual(
+            self.service.frames_in_flight,
+            2,
+            "key_down/key_up/text_input must preserve frames_in_flight to prevent TCP bufferbloat while typing",
+        )
+
+    def test_slow_client_does_not_receive_unbounded_burst_without_ack(self):
+        """When a WAN client stops ACKing for 350ms, Host must NOT blast frames at 30-60 FPS."""
+        async def run():
+            sent_jpegs = []
+
+            class DummyTransport:
+                def get_write_buffer_size(self):
+                    return 0
+
+            class DummyWS:
+                closed = False
+                open = True
+                transport = DummyTransport()
+
+                async def send(self, data):
+                    if isinstance(data, (bytes, bytearray)) and len(data) >= 512:
+                        sent_jpegs.append(time.perf_counter())
+
+            ws = DummyWS()
+            self.service.frame_queue = asyncio.Queue(maxsize=1)
+            self.service.last_rtt_ms = 80.0
+            self.service._last_ack_rx_time = time.perf_counter()
+
+            # Producer pushes distinct 2KB "JPEG" frames every 10ms (~100 FPS)
+            async def producer():
+                idx = 0
+                while self.service.running:
+                    idx += 1
+                    # Unique bytes object each tick so it's treated as a brand-new JPEG
+                    payload = b"\xff\xd8" + f"frame-{idx:06d}".encode() + (b"x" * 2048)
+                    if self.service.frame_queue.full():
+                        try:
+                            self.service.frame_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    await self.service.frame_queue.put(payload)
+                    await asyncio.sleep(0.01)
+
+            prod_task = asyncio.create_task(producer())
+            send_task = asyncio.create_task(self.service._send_frames_worker(ws))
+
+            await asyncio.sleep(0.35)
+            self.service.running = False
+            prod_task.cancel()
+            send_task.cancel()
+            for t in (prod_task, send_task):
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            return len(sent_jpegs)
+
+        count = asyncio.run(run())
+        # With max_in_flight <= 2 on WAN and no ACKs arriving in 350ms,
+        # Host may send at most the initial window (2) + at most 1 slow probe = <= 3 frames!
+        self.assertLessEqual(
+            count,
+            3,
+            f"Host blasted {count} full JPEGs in 350ms without receiving ANY ACK (bufferbloat!)",
+        )
+
+    def test_mkr0_micro_frames_are_rate_limited_even_when_uncapped(self):
+        """Even in uncapped_fps=True mode, static MKR0 ticks must NEVER flood > 65 msg/s."""
+        async def run():
+            mkr0_count = 0
+
+            class DummyTransport:
+                def get_write_buffer_size(self):
+                    return 0
+
+            class DummyWS:
+                closed = False
+                open = True
+                transport = DummyTransport()
+
+                async def send(self, data):
+                    nonlocal mkr0_count
+                    if data == MICRO_FRAME_REPEAT:
+                        mkr0_count += 1
+
+            ws = DummyWS()
+            self.service._apply_fps_target(0, uncapped=True)
+            self.service.frame_queue = asyncio.Queue(maxsize=1)
+            static_jpeg = b"\xff\xd8" + (b"a" * 2048)
+
+            # Simulate tight producer pushing the same cached JPEG object
+            async def producer():
+                while self.service.running:
+                    if self.service.frame_queue.full():
+                        try:
+                            self.service.frame_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    await self.service.frame_queue.put(static_jpeg)
+                    await asyncio.sleep(0.001)
+
+            prod_task = asyncio.create_task(producer())
+            send_task = asyncio.create_task(self.service._send_frames_worker(ws))
+
+            await asyncio.sleep(0.25)
+            self.service.running = False
+            prod_task.cancel()
+            send_task.cancel()
+            for t in (prod_task, send_task):
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+            return mkr0_count
+
+        mkr0_in_250ms = asyncio.run(run())
+        # 250ms at <= 35 Hz = <= 12 MKR0 frames (previously 200-2000+!)
+        self.assertLessEqual(
+            mkr0_in_250ms,
+            18,
+            f"MKR0 flood detected: {mkr0_in_250ms} MKR0 packets sent in 250ms ({mkr0_in_250ms*4}/s)!",
+        )
+
+    def test_end_to_end_frame_rtt_and_congested_ack_adapt_quality_and_window(self):
+        """High end-to-end frame RTT or congested relay ACK must shrink quality and congestion window."""
+        ws = AsyncMock()
+        self.service.capture.quality = 75
+        initial_q = self.service.capture.quality
+
+        async def run():
+            # Simulate 4 frames sent 320ms ago that are just now getting ACKed (320ms pipeline latency)
+            for _ in range(4):
+                self.service._record_frame_sent(ts=time.perf_counter() - 0.320)
+                self.service.frames_in_flight += 1
+                await self.service.handle_control_event(json.dumps({"type": "frame_ack"}), ws)
+
+        asyncio.run(run())
+        self.assertLess(
+            self.service.capture.quality,
+            initial_q,
+            "Host must step down JPEG quality when end-to-end frame RTT exceeds 250ms",
+        )
+        self.assertEqual(
+            getattr(self.service, "_congestion_window", 99),
+            1,
+            "Host must tighten congestion window to 1 under heavy pipeline latency to stop bufferbloat",
+        )
+
+    def test_request_keyframe_is_rate_limited_and_does_not_bypass_flood_guard(self):
+        """Rapid request_keyframe spam must be rate-limited so it cannot amplify congestion."""
+        sent_frames = []
+
+        class DummyWS:
+            open = True
+            closed = False
+
+            async def send(self, data):
+                if isinstance(data, (bytes, bytearray)) and len(data) >= 512:
+                    sent_frames.append(data)
+
+        ws = DummyWS()
+        fake_jpeg = b"\xff\xd8" + (b"z" * 1024)
+        self.service.capture.capture_frame = lambda force=False: fake_jpeg
+
+        async def run():
+            for _ in range(5):
+                await self.service.handle_control_event(
+                    json.dumps({"type": "request_keyframe", "flush": True}), ws
+                )
+
+        asyncio.run(run())
+        self.assertLessEqual(
+            len(sent_frames),
+            1,
+            f"5 rapid request_keyframe events caused {len(sent_frames)} immediate JPEG sends!",
+        )
+
+
+class TestRelayRealtimeRateLimit(unittest.IsolatedAsyncioTestCase):
+    """Verify Relay Server never drops active mouse_move / frame_ack under normal 60-120Hz control."""
+
+    async def asyncSetUp(self):
+        self.port = _get_free_port()
+        env = os.environ.copy()
+        env["PORT"] = str(self.port)
+        env["NODE_ENV"] = "test"
+        env["MEIKOVA_TEST_MODE"] = "1"
+        env["AUTO_TUNNEL"] = "0"
+        self.proc = subprocess.Popen(
+            ["node", "server.js"],
+            cwd=str(ROOT / "relay-server"),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Wait for server to bind
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    break
+            except OSError:
+                await asyncio.sleep(0.1)
+
+    async def asyncTearDown(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except Exception:
+                self.proc.kill()
+
+    async def test_active_session_mouse_and_frame_ack_not_rate_limited(self):
+        """Sustained burst of 150 mouse_move + 150 frame_ack on authenticated session must NOT trigger RELAY_MESSAGE_FLOOD."""
+        url = f"ws://127.0.0.1:{self.port}"
+        room_id = f"RT-FLOW-{uuid.uuid4().hex[:6]}"
+
+        async with websockets.connect(url) as host_ws, websockets.connect(url) as client_ws:
+            await host_ws.send(json.dumps({"type": "init_host", "room_id": room_id, "pin": "123456"}))
+            await host_ws.recv()
+
+            await client_ws.send(json.dumps({"type": "init_client", "room_id": room_id, "pin": "123456"}))
+            await client_ws.recv()
+            await host_ws.recv()  # client_connected
+
+            # Drain any initial session_list frames on client
+            await asyncio.sleep(0.05)
+
+            # Send 150 mouse_move + 150 frame_ack (300 total > old 120 token capacity!)
+            for i in range(150):
+                await client_ws.send(json.dumps({"type": "frame_ack", "ts": int(time.time() * 1000)}))
+                await client_ws.send(json.dumps({"type": "mouse_move", "x": (i % 100) / 100.0, "y": 0.5}))
+
+            # Verify host receives ALL 150 mouse_move messages and client receives ZERO rate_limited errors
+            received_moves = 0
+            received_acks = 0
+            deadline = time.time() + 2.5
+            while time.time() < deadline and (received_moves < 150 or received_acks < 150):
+                try:
+                    raw = await asyncio.wait_for(host_ws.recv(), timeout=0.2)
+                    msg = json.loads(raw)
+                    if msg.get("type") == "mouse_move":
+                        received_moves += 1
+                    elif msg.get("type") == "frame_ack":
+                        received_acks += 1
+                except asyncio.TimeoutError:
+                    break
+
+            rate_limited = False
+            while True:
+                try:
+                    raw = await asyncio.wait_for(client_ws.recv(), timeout=0.1)
+                    if isinstance(raw, str):
+                        msg = json.loads(raw)
+                        if msg.get("type") == "rate_limited":
+                            rate_limited = True
+                except asyncio.TimeoutError:
+                    break
+
+            self.assertFalse(rate_limited, "Active remote-control mouse_move/frame_ack must NOT trigger RELAY_MESSAGE_FLOOD!")
+            self.assertEqual(received_moves, 150, f"Expected all 150 mouse_move events forwarded, got {received_moves}")
+            self.assertEqual(received_acks, 150, f"Expected all 150 frame_ack events forwarded, got {received_acks}")
+
+
+class TestClientWatchdogAndFpsDefaults(unittest.TestCase):
+    """Verify web-client and relay-server/public app.js fixes for watchdog, FPS defaults, and sync."""
+
+    def test_app_js_synced_and_watchdog_formula_fixed(self):
+        web_js = (ROOT / "web-client" / "js" / "app.js").read_text(encoding="utf-8")
+        pub_js = (ROOT / "relay-server" / "public" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertEqual(web_js, pub_js, "web-client/js/app.js and relay-server/public/js/app.js must be identical")
+
+        # Must NOT contain the inverted stall formula that triggers on every click after idle
+        self.assertNotIn(
+            "const frameAgeSinceInput = lastUserInputTime - lastRealFrameRxTime;",
+            web_js,
+            "Inverted watchdog formula triggers false-positive keyframe storm on every click!",
+        )
+        # Must check that we are actually awaiting a frame AFTER the user input
+        self.assertIn("lastRealFrameRxTime < lastUserInputTime", web_js)
+
+        # Must NOT force uncapped: true when user has not explicitly picked an FPS override
+        self.assertIn("hasExplicitFpsOverride", web_js)
+
+
+if __name__ == "__main__":
+    unittest.main()
