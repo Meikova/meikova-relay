@@ -203,5 +203,22 @@ class TestDeploymentManager(unittest.TestCase):
             mock_os_exit.assert_called_once_with(0)
             self.assertEqual((temp_path / ".installed_version").read_text(encoding="utf-8").strip(), "1.6.2")
 
+    def test_verify_binary_integrity_rejects_truncated_pyinstaller_exe(self):
+        """Verifies verify_binary_integrity rejects truncated Ctrl+C EXEs lacking PyInstaller MEI cookie or Content-Length."""
+        from host_agent.auto_updater import verify_binary_integrity, PYINSTALLER_COOKIE
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_path = Path(tmp_dir)
+            truncated = temp_path / "truncated.exe"
+            truncated.write_bytes(b"MZ" + b"x" * 7_097_982)  # ~7MB truncated payload without MEI cookie
+            self.assertFalse(verify_binary_integrity(truncated, require_pyinstaller_cookie=True))
+            self.assertFalse(verify_binary_integrity(truncated, expected_size=84_137_322))
+
+            valid_exe = temp_path / "valid.exe"
+            valid_exe.write_bytes(b"MZ" + b"x" * 3_100_000 + PYINSTALLER_COOKIE + b"\x00" * 64)
+            self.assertTrue(
+                verify_binary_integrity(valid_exe, expected_size=valid_exe.stat().st_size, require_pyinstaller_cookie=True)
+            )
+
 if __name__ == "__main__":
     unittest.main()

@@ -94,6 +94,33 @@ def check_for_updates(relay_url: str, current_version: str, timeout: float = 5.0
     return _check_github_latest_release(current_version, timeout=timeout)
 
 
+PYINSTALLER_COOKIE = b"MEI\x0c\x0b\x0a\x0b\x0e"
+
+
+def verify_binary_integrity(
+    file_path: Path,
+    expected_size: Optional[int] = None,
+    require_pyinstaller_cookie: bool = False,
+) -> bool:
+    """Validates downloaded executable size, PE header (Windows), Content-Length, and PyInstaller PKG trailer."""
+    if not file_path.exists():
+        return False
+    file_size = file_path.stat().st_size
+    if file_size < 3_000_000:
+        return False
+    if expected_size and expected_size > 0 and file_size != expected_size:
+        return False
+    with open(str(file_path), "rb") as f:
+        if sys.platform == "win32" and f.read(2) != b"MZ":
+            return False
+        if require_pyinstaller_cookie:
+            tail_len = min(65536, file_size)
+            f.seek(file_size - tail_len)
+            if PYINSTALLER_COOKIE not in f.read(tail_len):
+                return False
+    return True
+
+
 def apply_update(
     download_url: str,
     target_exe: Optional[Path] = None,
@@ -112,26 +139,24 @@ def apply_update(
 
     try:
         # Download update with chunked stream (90s timeout for ~80MB GitHub asset over WAN)
+        expected_size: Optional[int] = None
         req = urllib.request.Request(download_url, headers={"User-Agent": "MeikovaRelayAutoUpdater"})
         with urllib.request.urlopen(req, timeout=90.0) as resp, open(str(temp_update), "wb") as out:
+            cl_header = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            if cl_header and str(cl_header).strip().isdigit():
+                expected_size = int(str(cl_header).strip())
             shutil.copyfileobj(resp, out, length=64 * 1024)
 
-        # Validate downloaded binary integrity
-        if not temp_update.exists():
-            return False
-        file_size = temp_update.stat().st_size
-        # Minimum threshold: 3MB
-        if file_size < 3_000_000:
+        # Validate downloaded binary integrity (size, Content-Length, PE MZ header, PyInstaller PKG cookie)
+        if not verify_binary_integrity(
+            temp_update,
+            expected_size=expected_size,
+            require_pyinstaller_cookie=bool(is_frozen),
+        ):
             temp_update.unlink(missing_ok=True)
             return False
 
-        if sys.platform == "win32":
-            with open(str(temp_update), "rb") as f:
-                header = f.read(2)
-                if header != b"MZ":
-                    temp_update.unlink(missing_ok=True)
-                    return False
-        else:
+        if sys.platform != "win32":
             temp_update.chmod(temp_update.stat().st_mode | 0o755)
 
         # Remove previous .old backup if present

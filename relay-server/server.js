@@ -1616,44 +1616,63 @@ powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost
 set "NEED_DL=1"
 set "CUR_VER="
 if exist "%TARGET_DIR%\\.installed_version" set /p CUR_VER=<"%TARGET_DIR%\\.installed_version"
-if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
-    for %%I in ("%TARGET_DIR%\\MeikovaRelayHost.exe") do (
-        if %%~zI GTR 5000000 if "%CUR_VER%"=="${APP_VERSION}" set "NEED_DL=0"
-    )
-)
+if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" goto :CHECK_EXISTING_DONE
+set "CHK_TARGET=%TARGET_DIR%\\MeikovaRelayHost.exe"
+call :CHECK_PYINSTALLER_EXE
+if not errorlevel 1 goto :EXISTING_EXE_OK
+echo [!] Phat hien file MeikovaRelayHost.exe hien tai bi hong hoac tai do. Se tai lai...
+del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+del /f /q "%TARGET_DIR%\\.installed_version" >nul 2>&1
+goto :CHECK_EXISTING_DONE
+
+:EXISTING_EXE_OK
+if "%CUR_VER%"=="${APP_VERSION}" set "NEED_DL=0"
+:CHECK_EXISTING_DONE
 
 if "%NEED_DL%"=="0" (
     echo [OK] Da co san phien ban moi nhat v${APP_VERSION} - Bo qua tai lai!
     goto :AFTER_EXE_DL
 )
 
-echo [*] Dang tai MeikovaRelayHost.exe v${APP_VERSION} (~85MB)... Vui long cho, KHONG nhan Ctrl+C!
+if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+echo [*] Dang tai MeikovaRelayHost.exe v${APP_VERSION} (~80MB)... Vui long cho tai xong 100%%, KHONG nhan Ctrl+C!
 where curl.exe >nul 2>&1
 if errorlevel 1 goto :PS_DL
-curl.exe -L --progress-bar --fail --connect-timeout 15 --retry 2 -A "MeikovaRelaySetup/${APP_VERSION}" "${cfg.origin}/api/download/MeikovaRelayHost.exe" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 2 -A "MeikovaRelaySetup/${APP_VERSION}" "${cfg.origin}/api/download/MeikovaRelayHost.exe" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+if errorlevel 1 (
+    echo [!] Qua trinh tai bi gian doan hoac that bai. Dang don dep file tam...
+    del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+    goto :AFTER_EXE_DL
+)
 goto :VERIFY_EXE_DL
 
 :PS_DL
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${APP_VERSION}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', '%TARGET_DIR%\\MeikovaRelayHost.exe.new') } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message) }"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${APP_VERSION}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', (Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')) } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message); exit 1 }"
+if errorlevel 1 (
+    del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+    goto :AFTER_EXE_DL
+)
 
 :VERIFY_EXE_DL
 if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" goto :AFTER_EXE_DL
-for %%I in ("%TARGET_DIR%\\MeikovaRelayHost.exe.new") do (
-    if %%~zI GTR 5000000 (
-        move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
-        >"%TARGET_DIR%\\.installed_version" echo ${APP_VERSION}
-        echo [OK] Da cap nhat thanh cong len phien ban v${APP_VERSION}!
-    ) else (
-        del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
-        echo [!] File tai ve khong hop le, giu lai ban hien tai.
-    )
+set "CHK_TARGET=%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+call :CHECK_PYINSTALLER_EXE
+if errorlevel 1 (
+    del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+    echo [!] File tai ve chua day du hoac bi hong, giu lai ban hien tai.
+    goto :AFTER_EXE_DL
 )
+move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+>"%TARGET_DIR%\\.installed_version" echo ${APP_VERSION}
+echo [OK] Da cap nhat thanh cong len phien ban v${APP_VERSION}!
 :AFTER_EXE_DL
 
 set "USE_STANDALONE=0"
-if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
-    for %%I in ("%TARGET_DIR%\\MeikovaRelayHost.exe") do if %%~zI GTR 5000000 set "USE_STANDALONE=1"
-)
+if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
+set "CHK_TARGET=%TARGET_DIR%\\MeikovaRelayHost.exe"
+call :CHECK_PYINSTALLER_EXE
+if not errorlevel 1 set "USE_STANDALONE=1"
+:CHECK_STANDALONE_DONE
 
 if "%USE_STANDALONE%"=="1" (
     echo [OK] Ban Standalone Desktop san sang hoat dong - Khong can Python
@@ -1765,6 +1784,10 @@ echo ==============================================================
 echo.
 timeout /t 2 /nobreak >nul 2>&1
 exit /b 0
+
+:CHECK_PYINSTALLER_EXE
+powershell -ExecutionPolicy Bypass -Command "$p=$env:CHK_TARGET; if(-not $p -or -not (Test-Path $p)){ exit 1 }; try { $fs=[IO.File]::OpenRead($p); $len=$fs.Length; if($len -lt 20000000){ $fs.Close(); exit 1 }; $hdr=New-Object byte[] 2; $fs.Read($hdr,0,2)|Out-Null; if($hdr[0]-ne 0x4D -or $hdr[1]-ne 0x5A){ $fs.Close(); exit 1 }; $tail=[Math]::Min(4096,$len); $fs.Seek($len-$tail,'Begin')|Out-Null; $b=New-Object byte[] $tail; $n=$fs.Read($b,0,$tail); $fs.Close(); $sig=[byte[]](0x4D,0x45,0x49,0x0C,0x0B,0x0A,0x0B,0x0E); for($i=0;$i -le $n-8;$i++){ $m=$true; for($j=0;$j -lt 8;$j++){ if($b[$i+$j] -ne $sig[$j]){ $m=$false; break } }; if($m){ exit 0 } }; exit 1 } catch { exit 1 }"
+exit /b %ERRORLEVEL%
 `;
 
       res.writeHead(200, {
@@ -1772,7 +1795,7 @@ exit /b 0
         'Content-Disposition': 'attachment; filename="Setup-MeikovaHost.bat"',
         'Cache-Control': 'no-cache'
       });
-      return res.end(batContent);
+      return res.end(batContent.replace(/\r?\n/g, '\r\n'));
     }
 
     // 7. Download: Agent Package Zip

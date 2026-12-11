@@ -96,6 +96,47 @@ class TestDownloadEndpoints(unittest.TestCase):
             self.assertIn("Tester", content)
             self.assertIn("MeikovaRelayHost.exe", content)
             self.assertIn("Dich vu chay ngam", content)
+            self.assertIn(":CHECK_PYINSTALLER_EXE", content)
+
+    def test_setup_bat_pyinstaller_cookie_check_in_cmd(self):
+        """On Windows, execute the :CHECK_PYINSTALLER_EXE batch routine against truncated vs valid files."""
+        import sys
+        if sys.platform != "win32":
+            raise unittest.SkipTest("cmd.exe batch test only runs on Windows")
+        url = f"http://127.0.0.1:{self.port}/api/download/setup.bat?account=Tester"
+        with urllib.request.urlopen(url) as resp:
+            bat_src = resp.read().decode("utf-8")
+        marker = "\r\n:CHECK_PYINSTALLER_EXE"
+        self.assertIn(":CHECK_PYINSTALLER_EXE", bat_src)
+        self.assertIn(marker, bat_src, "setup.bat must use CRLF line endings with :CHECK_PYINSTALLER_EXE label")
+        sub_body = bat_src[bat_src.rindex(marker) + 2:]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trunc = td_path / "trunc.exe"
+            trunc.write_bytes(b"MZ" + b"\x00" * 7_097_982)
+            valid = td_path / "valid.exe"
+            valid.write_bytes(b"MZ" + b"\x00" * 20_000_000 + b"MEI\x0c\x0b\x0a\x0b\x0e" + b"\x00" * 64)
+            harness = td_path / "test_chk.bat"
+            harness.write_text(
+                f"@echo off\r\n"
+                f'set "CHK_TARGET={trunc}"\r\n'
+                f"call :CHECK_PYINSTALLER_EXE\r\n"
+                f"if not errorlevel 1 exit /b 91\r\n"
+                f'set "CHK_TARGET={valid}"\r\n'
+                f"call :CHECK_PYINSTALLER_EXE\r\n"
+                f"if errorlevel 1 exit /b 92\r\n"
+                f"exit /b 0\r\n"
+                f"{sub_body}\r\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["cmd.exe", "/c", str(harness)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"cmd.exe check failed ({proc.returncode}): {proc.stdout} {proc.stderr}")
 
     def test_setup_linux_download_with_account_and_user_id(self):
         url = f"http://127.0.0.1:{self.port}/api/download/setup-linux.sh?account=LinuxUser&userId=usr_linux99"
