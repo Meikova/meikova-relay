@@ -17,7 +17,7 @@ import argparse
 import subprocess
 from pathlib import Path
 
-VERSION = "1.6.3"
+VERSION = "1.7.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
@@ -406,6 +406,21 @@ def run_pyinstaller(target_os: str, dist_dir: Path) -> Path:
         "--hidden-import", "host_agent.auto_updater",
         "--hidden-import", "host_agent.telemetry",
         "--hidden-import", "host_agent.deployment_manager",
+        "--hidden-import", "host_agent.video_encoder",
+        "--hidden-import", "host_agent.webrtc_bridge",
+        "--hidden-import", "av",
+        "--hidden-import", "aiortc",
+        "--hidden-import", "aioice",
+        "--hidden-import", "pylibsrtp",
+        "--hidden-import", "cryptography",
+        "--hidden-import", "OpenSSL",
+        "--hidden-import", "dns",
+        "--hidden-import", "ifaddr",
+        "--hidden-import", "google_crc32c",
+        "--hidden-import", "pyee",
+        "--collect-all", "av",
+        "--collect-all", "aiortc",
+        "--collect-all", "aioice",
     ]
     if target_os == "windows":
         tj_dll = REPO_ROOT / "host_agent" / "turbojpeg.dll"

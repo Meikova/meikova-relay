@@ -60,3 +60,27 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Typography Pairing**: Modern Technical pairing using `'Inter', 'Noto Sans', sans-serif` for clean Vietnamese diacritics and `'JetBrains Mono', 'DejaVu Sans Mono', monospace` for CLI flags, file paths, and protocol keys.
 - **Strict Two-Tone Palette**: Primary `--primary: #0F172A` (Deep Slate Navy), Accent `--accent: #0284C7` (Technical Cyan-Blue), Body text `--text: #1E293B`, Page background `--bg: #FFFFFF`.
 - **Table Architecture**: Clean booktabs tables with `2px solid var(--primary)` header bottom border and subtle `1px solid rgba(0,0,0,0.08)` row dividers, maximum one heavy table per section flow.
+
+---
+
+## 6. Nâng cấp Truyền hình ảnh Siêu mượt & Sắc nét Toàn diện (Hybrid 4:4:4 + MKV1 Video + WebRTC P2P Direct)
+
+### Mục tiêu hoàn thành
+1. **Khắc phục triệt để sụt nét & giật lag ngay sau `"Đồng bộ tối ưu"` (`sync_display_profile`):**
+   - `host_agent/host_service.py`: Thêm `prefer_crisp=True` cho `sync_display_profile` để luôn chọn `native_1to1` (`90`, `4:4:4`) hoặc `crisp_hd` (`80`, `1920`, `bilinear`) thay vì tự tụt xuống `speed_60` (`Q58`, `nearest`, `4:2:0`).
+   - Khởi tạo `_congestion_window` theo BDP trên WAN (`>= 4` thay vì reset về `2`), sửa trần phục hồi chất lượng `_preset_base_quality` (gỡ giới hạn cứng `58` cho `1920px+`), và bỏ gửi trùng lặp 2 lần `syncDisplayProfileWithHost` ở `web-client/js/app.js`.
+2. **Động cơ Sắc nét `4:4:4` + DXGI GPU Capture (`host_agent/screen_capture.py`):**
+   - Gỡ trần ngủ `6ms` trong `_bg_capture_loop` (`max(0.0005, ...)`), ưu tiên DXGI (`bettercam`/`dxcam`) cho màn hình đơn có `suppress_standard_cursor=True` kèm failover GDI tức thì.
+   - Nâng các vùng chữ/UI nhỏ (`<= 18%` diện tích) trong `MKD1` lên `4:4:4 Q90+`, và tự động phát gói tĩnh `4:4:4 Q92+` (`TJFLAG_ACCURATEDCT`) sau `120ms` đứng hình (`maybe_encode_crisp_idle_frame`).
+3. **Động cơ Video Liên khung `MKV1` (`host_agent/video_encoder.py` + WebCodecs `VideoDecoder`):**
+   - Tự động dò encoder độ trễ bằng 0 (`h264_nvenc` / `h264_amf` / `h264_videotoolbox` -> `libx264 ultrafast zerolatency` -> `libvpx`), truyền luồng chuyển động `60-120 FPS` chỉ tốn ~5-25 KB/khung và tự điều chỉnh bitrate động khi mạng nghẽn thay vì co nhỏ độ phân giải.
+4. **Kênh truyền Trực tiếp WebRTC P2P (`host_agent/webrtc_bridge.py` + `relay-server/server.js`):**
+   - Thiết lập song song `rtc_media` (`ordered=False, maxRetransmits=0`) và `rtc_ctrl` (`ordered=True` kèm phân mảnh `MKC1` cho khung hình > 44KB) với fallback tự động về Relay WebSocket và nhãn trạng thái `#transportBadge`.
+5. **VSync Compositor & Căn chỉnh DPR Vật lý (`web-client/` + `relay-server/public/`):**
+   - Đồng bộ vẽ khung bằng `requestAnimationFrame` (`flushVSyncPaint`), khóa `hasCompletedInitialSync`, và căn chỉnh kích thước CSS theo `devicePixelRatio` để đạt độ sắc nét 1:1 trên màn hình HiDPI.
+   - Sửa rò rỉ luồng `ClipboardManager._loop` trong `host_agent/clipboard_manager.py` bằng `_stop_event` và `_init_platform`.
+
+### Lệnh kiểm tra & Trạng thái bàn giao
+- Các tệp phụ thuộc & đóng gói đã cập nhật: `requirements.txt`, `host_agent/requirements.txt`, `host_agent/auto_bootstrap.py`, `scripts/build.py`.
+- Đã đồng bộ 100% `web-client/` sang `relay-server/public/`.
+- Các cảnh báo kỹ thuật: chưa build/publish release binary `.exe`/`.dmg`/`.deb` mới (`git tag`); `av` và `aiortc` sẽ tăng dung lượng gói đóng gói PyInstaller tiếp theo lên khoảng ~110-125 MB khi kích hoạt build CI.

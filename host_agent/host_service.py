@@ -52,7 +52,16 @@ except ImportError:
             raise RuntimeError("websockets package is required for live relay connections")
     websockets = _WebsocketsStub()
 
-APP_VERSION = "1.6.3"
+try:
+    from .webrtc_bridge import WebRTCP2PManager, AIORTC_AVAILABLE
+except ImportError:
+    try:
+        from webrtc_bridge import WebRTCP2PManager, AIORTC_AVAILABLE
+    except ImportError:
+        WebRTCP2PManager = None
+        AIORTC_AVAILABLE = False
+
+APP_VERSION = "1.7.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -349,6 +358,8 @@ class HostService:
         # Protocol Negotiation Matrix & TCP Tunnel Manager
         self.protocol_matrix = {}
         self.tunnel_manager = TcpTunnelManager(send_ws_fn=self._send_ws_tunnel_msg)
+        self.webrtc_manager: Optional[Any] = None
+        self._webrtc_tasks = set()
         self.curtain_active_sessions = set()
 
     @staticmethod
@@ -442,6 +453,14 @@ class HostService:
 
         ws = getattr(self, "ws", None)
         loop = getattr(self, "loop", None)
+        if getattr(self, "webrtc_manager", None) is not None:
+            mgr = self.webrtc_manager
+            self.webrtc_manager = None
+            if loop and loop.is_running():
+                try:
+                    asyncio.run_coroutine_threadsafe(mgr.close_all(), loop)
+                except Exception:
+                    pass
         if ws and loop and loop.is_running():
             async def _graceful_close():
                 try:
@@ -733,7 +752,8 @@ class HostService:
                 pass
 
     def apply_quality_preset(self, preset: str) -> str:
-        """Applies visual resolution and compression parameters while honoring any custom Resolution Lock or FPS Limit / Uncapped mode from the client session."""
+        """Applies visual resolution and compression parameters while preserving crisp UI text
+        and honoring any custom Resolution Lock or FPS Limit / Uncapped mode from the client session."""
         is_lan = self.is_local_or_lan()
         high_fps_interval = (1.0 / 120.0) if is_lan else (1.0 / 60.0)
         eco_fps_interval = (1.0 / 60.0) if is_lan else (1.0 / 30.0)
@@ -756,7 +776,7 @@ class HostService:
             self.capture.quality = 80
             self.capture.max_width = 1920
             self.capture.resample_filter = "bilinear"
-            self.capture.subsampling = 2  # 4:2:0
+            self.capture.subsampling = 2  # 4:2:0 during motion, 4:4:4 small deltas & idle refinement
             self.capture.grayscale = False
             self.frame_interval = high_fps_interval
         elif preset == "native_1to1":
@@ -770,7 +790,7 @@ class HostService:
             self.capture.quality = 40
             self.capture.max_width = 1280
             self.capture.resample_filter = "nearest"
-            self.capture.subsampling = 2  # 4:2:0
+            self.capture.subsampling = 2
             self.capture.grayscale = True
             self.frame_interval = eco_fps_interval
         elif preset == "ultra_120":
@@ -813,7 +833,7 @@ class HostService:
             self.capture.quality = 70
             self.capture.max_width = 1600
             self.capture.resample_filter = "bilinear"
-            self.capture.subsampling = 2  # 4:2:0
+            self.capture.subsampling = 2
             self.capture.grayscale = False
             self.frame_interval = high_fps_interval
 
@@ -834,11 +854,17 @@ class HostService:
         self.active_preset = preset
         self._preset_base_quality = self.capture.quality
         self._preset_base_max_width = self.capture.max_width
-        self._congestion_window = 2
+        self._congestion_window = 2 if is_lan else max(4, min(10, self._compute_bdp_target_window()))
         self._consecutive_frame_congested = 0
         self._consecutive_frame_healthy = 0
         self.capture.keepalive_interval = 0.0
         self.capture._last_encoded_frame = None
+        if hasattr(self.capture, "video_encoder") and self.capture.video_encoder is not None:
+            target_kbps = 9000 if preset in ("native_1to1", "native_120_1to1", "crisp_2k_4k") else (6500 if preset == "crisp_hd" else 4800)
+            if is_lan:
+                target_kbps = min(20000, int(target_kbps * 1.8))
+            self.capture.video_bitrate_kbps = target_kbps
+            self.capture.video_encoder.set_bitrate_kbps(target_kbps)
         self._force_full_frame = True
         return preset
 
@@ -869,7 +895,7 @@ class HostService:
         return max(2, min(10, bdp))
 
     def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
-        """Applies multiplicative decrease on congestion window and adapts payload size to drain true bufferbloat."""
+        """Applies multiplicative decrease on congestion window and adapts bitrate/quality without blurry downscaling."""
         severe = relay_congested or queue_delay_ms >= 200.0 or frame_rtt_ms >= 300.0
         if severe:
             self._congestion_window = 1
@@ -878,16 +904,29 @@ class HostService:
         self._consecutive_frame_healthy = 0
         self._consecutive_frame_congested += 1
         if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
-            if self.capture.quality > 38:
-                step = 8 if severe else 6
-                self.capture.quality = max(35, self.capture.quality - step)
-            if (queue_delay_ms >= 260.0 or frame_rtt_ms >= 420.0) and self.active_preset not in ("native_1to1", "native_120_1to1"):
+            if getattr(self.capture, "video_codec_enabled", False):
+                cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
+                next_kbps = max(1400, int(cur_kbps * (0.65 if severe else 0.80)))
+                self.capture.video_bitrate_kbps = next_kbps
+                if getattr(self.capture, "video_encoder", None) is not None:
+                    self.capture.video_encoder.set_bitrate_kbps(next_kbps)
+            elif self.capture.quality > 45:
+                step = 8 if severe else 5
+                self.capture.quality = max(42, self.capture.quality - step)
+            # Only downscale resolution when fallback MJPEG encounters extreme sustained bufferbloat
+            if (
+                not getattr(self.capture, "video_codec_enabled", False)
+                and self._consecutive_frame_congested >= 4
+                and (queue_delay_ms >= 320.0 or frame_rtt_ms >= 480.0)
+                and self.active_preset not in ("native_1to1", "native_120_1to1")
+            ):
                 cur_w = self.capture.max_width or self.capture.resolution[0]
                 if cur_w > 1280:
                     self.capture.max_width = 1280
-                elif cur_w > 960 and (queue_delay_ms >= 420.0 or frame_rtt_ms >= 600.0):
+                elif cur_w > 960 and (queue_delay_ms >= 450.0 or frame_rtt_ms >= 650.0):
                     self.capture.max_width = 960
-            self._consecutive_frame_congested = 0
+            if self._consecutive_frame_congested >= 4:
+                self._consecutive_frame_congested = 0
 
     def _on_frame_ack_sample(self, frame_rtt_ms: float):
         """BBR-style Queue-Delay congestion controller: separates propagation delay (base_rtt_ms, e.g. 200ms Render WAN)
@@ -961,37 +1000,58 @@ class HostService:
             self._consecutive_low_rtt += 1
             self._consecutive_high_rtt = 0
             if self._consecutive_low_rtt >= 10:
-                target_q = 70 if self.capture.max_width == 1600 else (90 if self.capture.max_width is None else 58)
+                target_q = int(getattr(self, "_preset_base_quality", 82) or 82)
                 if self.capture.quality < target_q:
                     self.capture.quality = min(target_q, self.capture.quality + 4)
+                if getattr(self.capture, "video_codec_enabled", False):
+                    cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
+                    target_kbps = 9000 if self.is_local_or_lan() else 6500
+                    if cur_kbps < target_kbps:
+                        next_kbps = min(target_kbps, cur_kbps + 800)
+                        self.capture.video_bitrate_kbps = next_kbps
+                        if getattr(self.capture, "video_encoder", None) is not None:
+                            self.capture.video_encoder.set_bitrate_kbps(next_kbps)
                 self._consecutive_low_rtt = 0
         else:
             self._client_is_lan = False
             if not has_custom_fps and self.active_preset not in ("ultra_120", "extreme_144", "native_120_1to1", "eco", "grayscale") and self.frame_interval < (1.0 / 60.0):
                 self.frame_interval = 1.0 / 60.0
 
-    def negotiate_optimal_display_profile(self, client_w: int, client_h: int, client_fps: int = 60) -> dict:
+    def negotiate_optimal_display_profile(self, client_w: int, client_h: int, client_fps: int = 60, client_dpr: float = 1.0, prefer_crisp: bool = False) -> dict:
         """
-        Negotiates highest optimal resolution & frame profile between host monitor and controller client.
+        Negotiates optimal resolution & frame profile between Host monitor and Client screen.
+        When prefer_crisp=True (live sync_display_profile sessions), never downgrades >=60Hz displays to blurry speed_60.
         """
         host_w, host_h = self.capture.resolution
+        is_lan = self.is_local_or_lan()
 
-        if client_fps >= 60:
-            recommended = "speed_60"
-            suggested_scale = "fit"
-        elif client_w >= host_w and client_h >= host_h:
-            recommended = "native_1to1"
-            suggested_scale = "1to1"
-        elif client_w >= 1920:
-            recommended = "crisp_hd"
-            suggested_scale = "fit"
+        if prefer_crisp:
+            if client_w >= host_w and client_h >= host_h:
+                recommended = "native_1to1"
+                suggested_scale = "1to1"
+            elif client_w >= 1280 or client_fps >= 60:
+                recommended = "crisp_hd"
+                suggested_scale = "fit"
+            else:
+                recommended = "balanced"
+                suggested_scale = "fit"
         else:
-            recommended = "balanced"
-            suggested_scale = "fit"
+            if client_fps >= 60:
+                recommended = "speed_60"
+                suggested_scale = "fit"
+            elif client_w >= host_w and client_h >= host_h:
+                recommended = "native_1to1"
+                suggested_scale = "1to1"
+            elif client_w >= 1920:
+                recommended = "crisp_hd"
+                suggested_scale = "fit"
+            else:
+                recommended = "balanced"
+                suggested_scale = "fit"
 
         applied = self.apply_quality_preset(recommended)
         if not ((getattr(self, "custom_fps_limit", 0) and self.custom_fps_limit > 0) or getattr(self, "uncapped_fps", False)):
-            if client_fps >= 120 or (client_fps >= 60 and self.is_local_or_lan()):
+            if client_fps >= 120 or (client_fps >= 60 and is_lan):
                 self.frame_interval = 1.0 / 120.0
             elif client_fps >= 60:
                 self.frame_interval = 1.0 / 60.0
@@ -1001,13 +1061,72 @@ class HostService:
             "host_res": [host_w, host_h],
             "client_res": [client_w, client_h],
             "client_fps": client_fps,
+            "client_dpr": client_dpr,
             "recommended_preset": applied,
             "applied_fps": 0 if self.uncapped_fps else int(round(1.0 / self.frame_interval)),
             "applied_quality": self.capture.quality,
             "suggested_scale": suggested_scale,
+            "video_codec": getattr(getattr(self.capture, "video_encoder", None), "codec_name", None) if getattr(self.capture, "video_codec_enabled", False) else None,
+            "webrtc_supported": bool(AIORTC_AVAILABLE),
             "monitors": self.capture.monitors,
             "message": f"Đồng bộ tối ưu: Trạm {host_w}x{host_h} ↔ Điều khiển {client_w}x{client_h} @ {client_fps}Hz -> {applied}"
         }
+
+    def _ensure_webrtc_manager(self, ws: Any):
+        """Lazily creates Host WebRTCP2PManager bound to active WebSocket signaling and control loop."""
+        if WebRTCP2PManager is None or not AIORTC_AVAILABLE:
+            return None
+        if self.webrtc_manager is None:
+            async def _send_signal(pkt: Dict[str, Any]):
+                target_ws = getattr(self, "ws", None) or ws
+                if target_ws is not None and not getattr(target_ws, "closed", False):
+                    await target_ws.send(json.dumps(pkt))
+
+            async def _on_p2p_ctrl(raw_msg: str):
+                target_ws = getattr(self, "ws", None) or ws
+                await self.handle_control_event(raw_msg, target_ws)
+
+            async def _on_p2p_state(sid: str, state: str):
+                target_ws = getattr(self, "ws", None) or ws
+                if target_ws is not None and not getattr(target_ws, "closed", False):
+                    try:
+                        await target_ws.send(json.dumps({
+                            "type": "p2p_status",
+                            "session_id": sid,
+                            "state": state,
+                            "mode": self.webrtc_manager.get_active_transport_mode() if self.webrtc_manager else "relay_ws",
+                        }))
+                    except Exception:
+                        pass
+
+            self.webrtc_manager = WebRTCP2PManager(
+                send_signal_cb=_send_signal,
+                on_ctrl_message_cb=_on_p2p_ctrl,
+                on_state_change_cb=_on_p2p_state,
+            )
+        return self.webrtc_manager
+
+    def _schedule_webrtc_offer(self, ws: Any, session_id: str = "default"):
+        """Starts non-blocking ICE/SDP offer generation in background so streaming starts with zero stall."""
+        mgr = self._ensure_webrtc_manager(ws)
+        if mgr is None:
+            return
+        try:
+            task = asyncio.create_task(mgr.initiate_peer(str(session_id or "default")))
+            self._webrtc_tasks.add(task)
+            task.add_done_callback(self._webrtc_tasks.discard)
+        except Exception:
+            pass
+
+    async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False):
+        """Prefers direct WebRTC UDP P2P DataChannel when open; falls back cleanly to Relay WebSocket."""
+        mgr = getattr(self, "webrtc_manager", None)
+        if mgr is not None and mgr.has_ready_media_peer:
+            is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
+            reliable = (not is_video_pkt) or is_video_kf or (len(frame_bytes) > 44000)
+            if mgr.send_frame_to_peers(frame_bytes, reliable=reliable):
+                return
+        await ws.send(frame_bytes)
 
     async def _stream_screen(self):
         """Streams encoded frames with hardware QPC (time.perf_counter) + pure asyncio.sleep(0) pacing.
@@ -1161,8 +1280,9 @@ class HostService:
                             break
 
                     s_mode = getattr(self, "stream_mode", "adaptive_vfr")
+                    is_video_pkt = (len(frame) >= 14 and frame[:4] == b"MKV1")
                     is_delta_pkt = (len(frame) >= 10 and frame[:4] == b"MKD1")
-                    is_real_jpeg = is_delta_pkt or (len(frame) >= 512)
+                    is_real_jpeg = is_video_pkt or is_delta_pkt or (len(frame) >= 512)
                     now_pc = time.perf_counter()
                     cfr_need_keyframe = (
                         s_mode in ("continuous_cfr", "youtube_smooth")
@@ -1262,7 +1382,7 @@ class HostService:
                         self._record_frame_sent(now_send, size_bytes=len(frame))
                         if hasattr(self.capture, "commit_sent_frame"):
                             self.capture.commit_sent_frame(frame)
-                        await ws.send(frame)
+                        await self._deliver_binary_frame(ws, frame, is_video_pkt=is_video_pkt)
 
                     # Maintain exact QPC frame budget across all modes (including Continuous CFR):
                     # if a heavy 1080p/2K/4K JPEG capture/write took >1 frame_interval,
@@ -1380,7 +1500,7 @@ class HostService:
                     self._bytes_in_flight = 0
                     self._base_rtt_ms = 0.0
                     self._ewma_frame_rtt_ms = 0.0
-                    self._congestion_window = 2
+                    self._congestion_window = 2 if self.is_local_or_lan() else max(4, min(10, self._compute_bdp_target_window()))
                     self._consecutive_frame_congested = 0
                     self._consecutive_frame_healthy = 0
                     self._last_ack_rx_time = 0.0
@@ -1476,6 +1596,8 @@ class HostService:
                     logger.info(f"[-] Client disconnected ({sess_id}). Remaining active clients: {client_count}")
                     if sess_id:
                         self.curtain_active_sessions.discard(sess_id)
+                        if getattr(self, "webrtc_manager", None) is not None:
+                            await self.webrtc_manager.close_peer(str(sess_id))
 
                     if client_count <= 0 or not self.curtain_active_sessions:
                         if privacy_curtain.is_active:
@@ -1501,6 +1623,10 @@ class HostService:
                         self.capture.suppress_standard_cursor = False
                         if hasattr(self.capture, "invalidate_delta_reference"):
                             self.capture.invalidate_delta_reference()
+                        if hasattr(self.capture, "set_video_codec_enabled"):
+                            self.capture.set_video_codec_enabled(False)
+                        if getattr(self, "webrtc_manager", None) is not None:
+                            await self.webrtc_manager.close_all()
                         try:
                             InputInjector.unstick_all_inputs()
                         except Exception:
@@ -1560,6 +1686,10 @@ class HostService:
                         self._force_full_frame = True
                         if hasattr(self.capture, "invalidate_delta_reference"):
                             self.capture.invalidate_delta_reference()
+                        if hasattr(self.capture, "set_video_codec_enabled"):
+                            self.capture.set_video_codec_enabled(False)
+                        if getattr(self, "webrtc_manager", None) is not None:
+                            await self.webrtc_manager.close_all()
                     if is_congested:
                         self._pop_inflight_frame()
                         self._on_pipeline_congestion(relay_congested=True)
@@ -2149,10 +2279,21 @@ class HostService:
                     c_w = int(event.get("client_w", 1920))
                     c_h = int(event.get("client_h", 1080))
                     c_fps = int(event.get("client_fps", 60))
+                    c_dpr = float(event.get("client_dpr", 1.0) or 1.0)
                     caps = event.get("capabilities") if isinstance(event.get("capabilities"), dict) else {}
                     is_mobile = bool(event.get("is_mobile", False))
                     self.capture.delta_enabled = bool(caps.get("delta_rects", False))
                     self.capture.suppress_standard_cursor = bool(caps.get("native_cursor", False) and not is_mobile)
+                    if hasattr(self.capture, "set_video_codec_enabled"):
+                        want_h264 = bool(caps.get("webcodecs_h264", False))
+                        want_vp8 = bool(caps.get("webcodecs_vp8", False))
+                        init_kbps = 9000 if self.is_local_or_lan() else 5500
+                        self.capture.set_video_codec_enabled(
+                            enabled=bool(want_h264 or want_vp8),
+                            prefer_h264=want_h264,
+                            prefer_vp8=want_vp8,
+                            bitrate_kbps=init_kbps,
+                        )
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
                     if "fps_limit" in event or "uncapped" in event:
@@ -2161,17 +2302,47 @@ class HostService:
                         self._apply_fps_target(fl, uncapped=is_unc)
                     if self.custom_resolution_lock is None:
                         self.custom_resolution_lock = self.capture.resolution
-                    res_payload = self.negotiate_optimal_display_profile(c_w, c_h, c_fps)
+                    res_payload = self.negotiate_optimal_display_profile(c_w, c_h, c_fps, client_dpr=c_dpr, prefer_crisp=True)
                     await ws.send(json.dumps(res_payload))
+                    if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
+                        sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
+                        self._schedule_webrtc_offer(ws, session_id=sess_id)
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
                         self.frames_in_flight = 1
-                        self._record_frame_sent()
+                        self._record_frame_sent(size_bytes=len(initial_frame))
                         if hasattr(self.capture, "commit_sent_frame"):
                             self.capture.commit_sent_frame(initial_frame)
-                        await ws.send(initial_frame)
-                    logger.info(f"Negotiated Display Profile: {res_payload['message']} (delta={self.capture.delta_enabled}, native_cursor={self.capture.suppress_standard_cursor})")
+                        is_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid)
+                    logger.info(
+                        "Negotiated Display Profile: %s (delta=%s, native_cursor=%s, video=%s, webrtc=%s)",
+                        res_payload["message"],
+                        self.capture.delta_enabled,
+                        self.capture.suppress_standard_cursor,
+                        getattr(self.capture, "video_codec_enabled", False),
+                        AIORTC_AVAILABLE and bool(caps.get("webrtc_p2p", False)),
+                    )
+                    continue
+
+                elif ev_type == "webrtc_request_offer":
+                    sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
+                    self._schedule_webrtc_offer(ws, session_id=sess_id)
+                    continue
+
+                elif ev_type == "webrtc_answer":
+                    mgr = self._ensure_webrtc_manager(ws)
+                    if mgr is not None:
+                        sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
+                        await mgr.handle_answer(sess_id, event.get("sdp", ""), event.get("sdpType", "answer"))
+                    continue
+
+                elif ev_type == "webrtc_ice":
+                    mgr = self._ensure_webrtc_manager(ws)
+                    if mgr is not None:
+                        sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
+                        await mgr.handle_remote_ice(sess_id, event.get("candidate"))
                     continue
 
                 # Terminal Input

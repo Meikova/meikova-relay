@@ -98,6 +98,16 @@ except ImportError:
     TJSAMP_420 = 2
     TJSAMP_GRAY = 3
     TJFLAG_FASTDCT = 2048
+TJFLAG_ACCURATEDCT = 4096
+
+try:
+    from .video_encoder import AdaptiveVideoEncoder, VIDEO_MAGIC
+except ImportError:
+    try:
+        from video_encoder import AdaptiveVideoEncoder, VIDEO_MAGIC
+    except ImportError:
+        AdaptiveVideoEncoder = None
+        VIDEO_MAGIC = b"MKV1"
 
 try:
     from host_agent.engines import get_active_os_engine, create_platform_engine, WindowsEngine, MacOSEngine, LinuxEngine
@@ -267,7 +277,7 @@ class _CtypesTurboJPEG:
             self._tls.handle = h
         return h
 
-    def encode_raw(self, raw_buf, width: int, height: int, pitch: int, pixel_format: int, quality: int, subsampling: int, grayscale: bool = False, byte_offset: int = 0) -> Optional[bytes]:
+    def encode_raw(self, raw_buf, width: int, height: int, pitch: int, pixel_format: int, quality: int, subsampling: int, grayscale: bool = False, byte_offset: int = 0, flags: int = TJFLAG_FASTDCT) -> Optional[bytes]:
         if not self._lib:
             return None
         handle = self._get_handle()
@@ -309,7 +319,7 @@ class _CtypesTurboJPEG:
             ctypes.byref(jpeg_size),
             int(subsamp),
             max(1, min(100, int(quality))),
-            TJFLAG_FASTDCT
+            int(flags)
         )
         if rc != 0 or not jpeg_buf.value or jpeg_size.value == 0:
             if jpeg_buf.value:
@@ -577,6 +587,19 @@ class ScreenCapture:
         self._last_encode_params: Optional[Tuple[Any, ...]] = None
         self.delta_enabled: bool = False
         self.suppress_standard_cursor: bool = False
+        self.video_codec_enabled: bool = False
+        self.prefer_h264: bool = True
+        self.prefer_vp8: bool = True
+        self.video_bitrate_kbps: int = 5500
+        self.video_encoder = None
+        self._force_video_keyframe: bool = True
+        self._last_frame_was_video: bool = False
+        self._last_frame_crisp_refined: bool = True
+        self._last_change_ts: float = 0.0
+        self._last_raw_frame_arr = None
+        self._last_raw_frame_dims: Optional[Tuple[int, int]] = None
+        self._dxgi_disabled_until: float = 0.0
+        self._last_dxcam_bgra = None
         self._prev_bgra_ref: Optional[Any] = None
         self._prev_bgra_shape: Optional[Tuple[int, int]] = None
         self._pending_ref_commit: Optional[Tuple[int, Any, Optional[List[Tuple[int, int, int, int]]]]] = None
@@ -823,13 +846,99 @@ class ScreenCapture:
         """Registers a fast thread-safe callback invoked immediately after a new frame is encoded."""
         self._on_frame_ready_cb = cb
 
+    def _get_video_encoder(self):
+        """Lazily initializes AdaptiveVideoEncoder (H.264/VP8) when negotiated with a WebCodecs client."""
+        if not getattr(self, "video_codec_enabled", False) or AdaptiveVideoEncoder is None:
+            return None
+        if self.video_encoder is None:
+            enc = AdaptiveVideoEncoder(
+                prefer_h264=bool(getattr(self, "prefer_h264", True)),
+                prefer_vp8=bool(getattr(self, "prefer_vp8", True)),
+                bitrate_kbps=int(getattr(self, "video_bitrate_kbps", 5500) or 5500),
+            )
+            if not enc.available:
+                return None
+            self.video_encoder = enc
+        return self.video_encoder
+
+    def set_video_codec_enabled(self, enabled: bool, prefer_h264: bool = True, prefer_vp8: bool = True, bitrate_kbps: int = 5500):
+        """Configures hybrid H.264/VP8 inter-frame streaming cleanly with fallback to MJPEG/MKD1."""
+        self.prefer_h264 = bool(prefer_h264)
+        self.prefer_vp8 = bool(prefer_vp8)
+        self.video_bitrate_kbps = max(800, min(30000, int(bitrate_kbps or 5500)))
+        want = bool(enabled) and (AdaptiveVideoEncoder is not None)
+        if not want:
+            self.video_codec_enabled = False
+            self._last_frame_was_video = False
+            if self.video_encoder is not None:
+                self.video_encoder.close()
+                self.video_encoder = None
+        else:
+            self.video_codec_enabled = True
+            self._force_video_keyframe = True
+            if self.video_encoder is not None:
+                self.video_encoder.prefer_h264 = self.prefer_h264
+                self.video_encoder.prefer_vp8 = self.prefer_vp8
+                self.video_encoder.set_bitrate_kbps(self.video_bitrate_kbps)
+                self.video_encoder.request_keyframe()
+
     def invalidate_delta_reference(self):
-        """Forces the next encoded frame to be a full JPEG keyframe (e.g. on client connect/preset change/drop)."""
+        """Forces the next encoded frame to be a full keyframe (e.g. on client connect/preset change/drop)."""
         with self._ref_lock:
             self._prev_bgra_ref = None
             self._prev_bgra_shape = None
             self._pending_ref_commit = None
         self._last_frame_hash = None
+        self._force_video_keyframe = True
+        self._last_frame_was_video = False
+        if self.video_encoder is not None:
+            self.video_encoder.request_keyframe()
+
+    def maybe_encode_crisp_idle_frame(self, idle_after_sec: float = 0.12) -> Optional[bytes]:
+        """Upgrades the latest stationary frame to lossless-clarity 4:4:4 Q92+ JPEG once motion pauses >= 120ms."""
+        if getattr(self, "_last_frame_crisp_refined", True) or getattr(self, "grayscale", False):
+            return None
+        now = time.perf_counter()
+        if (now - float(getattr(self, "_last_change_ts", 0.0) or 0.0)) < float(idle_after_sec):
+            return None
+        with self._ref_lock:
+            arr = self._prev_bgra_ref
+            dims = (self._prev_bgra_shape[1], self._prev_bgra_shape[0]) if (arr is not None and self._prev_bgra_shape) else None
+            if arr is None or dims is None:
+                arr = self._last_raw_frame_arr
+                dims = self._last_raw_frame_dims
+            snap = arr.copy() if arr is not None else None
+        if snap is None or not dims:
+            return None
+
+        w_out, h_out = int(dims[0]), int(dims[1])
+        crisp_q = max(92, min(96, int(getattr(self, "quality", 80) or 80)))
+        encoded = None
+        if _CTYPES_TJ.available and snap.flags["C_CONTIGUOUS"]:
+            encoded = _CTYPES_TJ.encode_raw(
+                snap, w_out, h_out, w_out * 4, TJPF_BGRX, crisp_q, 0, False, flags=TJFLAG_ACCURATEDCT
+            )
+        if not encoded:
+            orig_q, orig_sub = self.quality, self.subsampling
+            try:
+                self.quality = crisp_q
+                self.subsampling = 0
+                encoded = self._encode_bgra_fast(snap, w_out, h_out, None)
+            finally:
+                self.quality, self.subsampling = orig_q, orig_sub
+
+        if encoded:
+            self._last_encoded_frame = encoded
+            self._last_encoded_seq += 1
+            self._last_frame_crisp_refined = True
+            self._last_frame_was_video = False
+            self._last_frame_sent_time = now
+            with self._ref_lock:
+                self._prev_bgra_ref = snap
+                self._prev_bgra_shape = (h_out, w_out)
+                self._pending_ref_commit = None
+            return encoded
+        return None
 
     def commit_sent_frame(self, sent_frame_bytes: bytes):
         """Advances _prev_bgra_ref ONLY when the encoded frame is actually transmitted over WebSocket,
@@ -981,14 +1090,26 @@ class ScreenCapture:
                 pass
             elapsed = time.perf_counter() - t0
             frame_changed = (self._last_encoded_seq != prev_seq)
+            if not frame_changed and not getattr(self, "_last_frame_crisp_refined", True):
+                try:
+                    refined = self.maybe_encode_crisp_idle_frame(idle_after_sec=0.12)
+                    if refined:
+                        frame_changed = True
+                        cb = self._on_frame_ready_cb
+                        if cb is not None:
+                            try:
+                                cb()
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
             is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
-            # Physical monitors update at 60-144Hz (~7-16ms). Always yield GIL for at least 1.8ms (or 4ms when idle/static)
-            # so asyncio _stream_screen and _send_frames_worker achieve 1000+ FPS without GIL contention!
-            target_iv = max(0.006, float(getattr(self, "bg_min_interval", 0.006)))
+            # Yield GIL cleanly without artificial 6ms sleep ceiling when uncapped/high-FPS is active.
+            target_iv = max(0.0005, float(getattr(self, "bg_min_interval", 0.002)))
             if is_input_hot or frame_changed:
-                wait_sec = max(0.0018, target_iv - elapsed)
+                wait_sec = max(0.0008, target_iv - elapsed)
             else:
-                wait_sec = max(0.0040, target_iv - elapsed)
+                wait_sec = max(0.0035, min(0.008, target_iv - elapsed if target_iv > elapsed else 0.0035))
             self._bg_wake_event.clear()
             self._bg_wake_event.wait(timeout=wait_sec)
 
@@ -996,6 +1117,12 @@ class ScreenCapture:
         """Releases native capture contexts and stops background producer thread."""
         self._bg_stop_event.set()
         self._bg_wake_event.set()
+        if getattr(self, "video_encoder", None) is not None:
+            try:
+                self.video_encoder.close()
+            except Exception:
+                pass
+            self.video_encoder = None
         if self._native_cap is not None:
             try:
                 self._native_cap.close()
@@ -1050,6 +1177,18 @@ class ScreenCapture:
         self._last_encoded_seq = 0
         self._prev_bgra_ref = None
         self._prev_bgra_shape = None
+        self._pending_ref_commit = None
+        self._last_raw_frame_arr = None
+        self._last_raw_frame_dims = None
+        self._last_dxcam_bgra = None
+        self._last_frame_crisp_refined = True
+        self._last_frame_was_video = False
+        self._force_video_keyframe = True
+        if getattr(self, "video_encoder", None) is not None:
+            try:
+                self.video_encoder.reset()
+            except Exception:
+                pass
 
     @staticmethod
     def _compute_dirty_rects(curr_arr, prev_arr, tile_size: int = 64, max_dirty_ratio: float = 0.45) -> Tuple[str, List[Tuple[int, int, int, int]]]:
@@ -1184,8 +1323,12 @@ class ScreenCapture:
         return self._encode_pil_image(img, None)
 
     def _encode_bgra_with_delta(self, raw_bgra, width: int, height: int, effective_max_w: Optional[int], force_full: bool = False, auto_commit: bool = True) -> Optional[bytes]:
-        """Encodes BGRA frame as either a compact MKD1 dirty-tile delta packet (10x-50x smaller on UI/typing)
-        or a standard full JPEG frame when full-screen motion occurs or delta_enabled is False."""
+        """Adaptive Hybrid Encoder:
+        - Small dirty regions (<=18%): MKD1 packet encoded at 4:4:4 Q90+ so text & cursor edges stay razor-sharp.
+        - High-motion regions (>18%): Hardware/SIMD H.264/VP8 MKV1 stream when WebCodecs is enabled (60-120 FPS at 15-45 KB),
+          with automatic 4:4:4 Q92+ static refinement once motion pauses >= 120ms, or full TurboJPEG fallback.
+        """
+        video_enabled = bool(getattr(self, "video_codec_enabled", False) and not getattr(self, "grayscale", False))
         if not getattr(self, "delta_enabled", False) or np is None:
             with self._ref_lock:
                 self._prev_bgra_ref = None
@@ -1220,43 +1363,88 @@ class ScreenCapture:
             with self._ref_lock:
                 prev_ref = self._prev_bgra_ref
                 prev_shape = self._prev_bgra_shape
+                self._last_raw_frame_arr = curr_arr
+                self._last_raw_frame_dims = (out_w, out_h)
 
             can_delta = (
                 not force_full
                 and prev_ref is not None
                 and prev_shape == (out_h, out_w)
             )
+            mode_kind = "full"
+            rects: List[Tuple[int, int, int, int]] = []
+            dirty_ratio = 1.0
             if can_delta:
                 mode_kind, rects = self._compute_dirty_rects(curr_arr, prev_ref)
                 if mode_kind == "static":
                     return None
                 if mode_kind == "delta" and rects:
-                    chunks: List[bytes] = [struct.pack(">4sHHH", DELTA_MAGIC, out_w, out_h, len(rects))]
-                    valid = True
-                    for rx, ry, rw, rh in rects:
-                        jbytes = self._encode_subrect_bgra(curr_arr, out_w, rx, ry, rw, rh, quality, subsampling, grayscale)
-                        if not jbytes:
-                            valid = False
-                            break
-                        chunks.append(struct.pack(">HHHHI", rx, ry, rw, rh, len(jbytes)))
-                        chunks.append(jbytes)
-                    if valid:
-                        packet = b"".join(chunks)
+                    dirty_px = sum(rw * rh for _, _, rw, rh in rects)
+                    dirty_ratio = dirty_px / float(max(1, out_w * out_h))
+
+            # Crisp MKD1 sub-rect path for localized UI/text edits (<=18% screen change)
+            if can_delta and mode_kind == "delta" and rects and (dirty_ratio <= 0.18 or not video_enabled):
+                is_crisp_small = (dirty_ratio <= 0.18) and (not grayscale)
+                rect_sub = 0 if is_crisp_small else subsampling
+                rect_q = max(quality, 90) if is_crisp_small else quality
+                chunks: List[bytes] = [struct.pack(">4sHHH", DELTA_MAGIC, out_w, out_h, len(rects))]
+                valid = True
+                for rx, ry, rw, rh in rects:
+                    jbytes = self._encode_subrect_bgra(curr_arr, out_w, rx, ry, rw, rh, rect_q, rect_sub, grayscale)
+                    if not jbytes:
+                        valid = False
+                        break
+                    chunks.append(struct.pack(">HHHHI", rx, ry, rw, rh, len(jbytes)))
+                    chunks.append(jbytes)
+                if valid:
+                    packet = b"".join(chunks)
+                    self._last_change_ts = time.perf_counter()
+                    self._last_frame_crisp_refined = (rect_sub == 0 and rect_q >= 88 and not self._last_frame_was_video)
+                    if auto_commit:
+                        with self._ref_lock:
+                            if self._prev_bgra_ref is not None and self._prev_bgra_shape == (out_h, out_w):
+                                for rx, ry, rw, rh in rects:
+                                    self._prev_bgra_ref[ry : ry + rh, rx : rx + rw] = curr_arr[ry : ry + rh, rx : rx + rw]
+                    else:
+                        snap = curr_arr.copy()
+                        with self._ref_lock:
+                            self._pending_ref_commit = (id(packet), snap, rects)
+                    return packet
+
+            # Inter-frame H.264/VP8 MKV1 path for smooth 60-120 FPS motion (scroll, window drag, video)
+            if video_enabled and (not force_full or self._last_frame_was_video or dirty_ratio > 0.18):
+                v_enc = self._get_video_encoder()
+                if v_enc is not None:
+                    mkv_pkt = v_enc.encode_bgra(
+                        curr_arr,
+                        out_w,
+                        out_h,
+                        force_keyframe=bool(force_full or self._force_video_keyframe),
+                    )
+                    if mkv_pkt:
+                        self._force_video_keyframe = False
+                        self._last_frame_was_video = True
+                        self._last_frame_crisp_refined = False
+                        self._last_change_ts = time.perf_counter()
                         if auto_commit:
                             with self._ref_lock:
                                 if self._prev_bgra_ref is not None and self._prev_bgra_shape == (out_h, out_w):
-                                    for rx, ry, rw, rh in rects:
-                                        self._prev_bgra_ref[ry : ry + rh, rx : rx + rw] = curr_arr[ry : ry + rh, rx : rx + rw]
+                                    np.copyto(self._prev_bgra_ref, curr_arr)
+                                else:
+                                    self._prev_bgra_ref = curr_arr.copy()
+                                    self._prev_bgra_shape = (out_h, out_w)
                         else:
-                            # Snapshot ONLY if curr_arr aliases live GDI DIBSection buffer
                             snap = curr_arr.copy()
                             with self._ref_lock:
-                                self._pending_ref_commit = (id(packet), snap, rects)
-                        return packet
+                                self._pending_ref_commit = (id(mkv_pkt), snap, None)
+                        return mkv_pkt
 
-            # Full frame path: encode full JPEG and snapshot reference buffer
+            # Full JPEG frame path: encode full JPEG and snapshot reference buffer
             encoded_full = self._encode_bgra_fast(curr_arr, out_w, out_h, None)
             if encoded_full:
+                self._last_change_ts = time.perf_counter()
+                self._last_frame_was_video = False
+                self._last_frame_crisp_refined = (subsampling == 0 and quality >= 88)
                 if auto_commit:
                     with self._ref_lock:
                         if self._prev_bgra_ref is not None and self._prev_bgra_shape == (out_h, out_w):
@@ -1485,9 +1673,69 @@ class ScreenCapture:
             now = time.perf_counter()
             is_input_active = now < getattr(self, "_input_dirty_until", 0.0)
 
-            # Tier 1 (Windows Primary): Zero-allocation Win32 GDI DIBSection capture with pure SRCCOPY (~1.1ms, zero hybrid GPU stall)
+            # Tier 1A (Windows GPU DXGI Desktop Duplication via bettercam/dxcam when single-monitor + native cursor mode)
+            enc_mode = str(getattr(self, "encoder_mode", "auto") or "auto").lower()
+            try_dxgi = (
+                sys.platform == "win32"
+                and dxcam_lib is not None
+                and self.active_monitor_id in (0, 1)
+                and len(self.monitors) == 1
+                and enc_mode in ("auto", "dxcam", "dxgi")
+                and now >= float(getattr(self, "_dxgi_disabled_until", 0.0) or 0.0)
+                and (enc_mode in ("dxcam", "dxgi") or bool(getattr(self, "suppress_standard_cursor", False)))
+            )
+            if try_dxgi:
+                cam = self._get_thread_dxcam(0)
+                if cam is not None:
+                    try:
+                        frame_arr = cam.grab()
+                        if frame_arr is None:
+                            if not force and not params_changed and not is_input_active and self._last_encoded_frame is not None and self._last_dxcam_bgra is not None:
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
+                            frame_arr = self._last_dxcam_bgra
+                        else:
+                            self._last_dxcam_bgra = frame_arr
+                        if frame_arr is not None and hasattr(frame_arr, "shape") and len(frame_arr.shape) == 3:
+                            fh, fw = int(frame_arr.shape[0]), int(frame_arr.shape[1])
+                            curr_hash = _compute_frame_checksum(frame_arr)
+                            if (
+                                not force
+                                and not is_input_active
+                                and not params_changed
+                                and curr_hash == self._last_frame_hash
+                                and self._last_encoded_frame is not None
+                            ):
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
+                            encoded = self._encode_bgra_with_delta(
+                                frame_arr, fw, fh, effective_max_w, force_full=(force or params_changed), auto_commit=False
+                            )
+                            if encoded is None and self._last_encoded_frame is not None:
+                                self._last_frame_hash = curr_hash
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
+                            if encoded:
+                                self._last_frame_hash = curr_hash
+                                self._last_frame_sent_time = now
+                                self._last_encoded_frame = encoded
+                                self._last_encoded_seq += 1
+                                self._last_encode_params = current_params
+                                cb = self._on_frame_ready_cb
+                                if cb is not None:
+                                    try:
+                                        cb()
+                                    except Exception:
+                                        pass
+                                return encoded
+                        elif force:
+                            self._dxgi_disabled_until = now + 5.0
+                    except Exception:
+                        self._dxgi_disabled_until = now + 5.0
+
+            # Tier 1B (Windows Reliable Universal Primary): Zero-allocation Win32 GDI DIBSection capture with pure SRCCOPY (~1.1ms, UAC/Winlogon/Optimus safe)
             native_cap = self._get_thread_native_cap()
-            if native_cap is not None and str(getattr(self, "encoder_mode", "auto")).lower() != "dxcam":
+            if native_cap is not None and enc_mode != "dxcam":
                 try:
                     dims, raw_buf, cursor_changed = native_cap.grab(
                         left, top, w, h, suppress_standard_cursor=bool(getattr(self, "suppress_standard_cursor", False))
@@ -1530,47 +1778,6 @@ class ScreenCapture:
                         self._attach_window_station(force=True)
                 except Exception:
                     self._attach_window_station(force=True)
-
-            # Tier 1B (Windows DXGI Desktop Duplication via bettercam/dxcam when explicitly selected or GDI unavailable)
-            if sys.platform == "win32" and dxcam_lib is not None and self.active_monitor_id in (0, 1) and len(self.monitors) == 1:
-                cam = self._get_thread_dxcam(0)
-                if cam is not None:
-                    try:
-                        frame_arr = cam.grab()
-                        if frame_arr is not None and hasattr(frame_arr, "shape") and len(frame_arr.shape) == 3:
-                            fh, fw = int(frame_arr.shape[0]), int(frame_arr.shape[1])
-                            curr_hash = _compute_frame_checksum(frame_arr)
-                            if (
-                                not force
-                                and not is_input_active
-                                and not params_changed
-                                and curr_hash == self._last_frame_hash
-                                and self._last_encoded_frame is not None
-                            ):
-                                self._last_frame_sent_time = now
-                                return self._last_encoded_frame
-                            encoded = self._encode_bgra_with_delta(
-                                frame_arr, fw, fh, effective_max_w, force_full=(force or params_changed), auto_commit=False
-                            )
-                            if encoded is None and self._last_encoded_frame is not None:
-                                self._last_frame_hash = curr_hash
-                                self._last_frame_sent_time = now
-                                return self._last_encoded_frame
-                            if encoded:
-                                self._last_frame_hash = curr_hash
-                                self._last_frame_sent_time = now
-                                self._last_encoded_frame = encoded
-                                self._last_encoded_seq += 1
-                                self._last_encode_params = current_params
-                                cb = self._on_frame_ready_cb
-                                if cb is not None:
-                                    try:
-                                        cb()
-                                    except Exception:
-                                        pass
-                                return encoded
-                    except Exception:
-                        pass
 
             # Tier 2 (macOS Quartz / Linux X11 XShm / Windows Fallback): thread-safe mss direct grab
             sct = self._get_thread_sct()

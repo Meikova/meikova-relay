@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.6.3';
+    const PWA_VER = '1.7.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -3997,8 +3997,12 @@
 
     ws.onopen = () => {
       remoteOverlaysHiddenAfterFrame = false;
+      hasCompletedInitialSync = false;
       pendingDeltaQueue.length = 0;
       pendingFrameBlob = null;
+      resetVideoDecoderState();
+      closeWebRTCPeer();
+      updateTransportBadge('relay', activeVideoCodecLabel);
       roStatus.textContent = `${roomId} // ${t('ro.authenticating')}`;
       let prevSessId = mySessionId;
       if (!prevSessId) {
@@ -4128,7 +4132,10 @@
             }
           }
           startPingLoop();
-          syncDisplayProfileWithHost(true);
+          if (!hasCompletedInitialSync && msg.hostMeta) {
+            hasCompletedInitialSync = true;
+            syncDisplayProfileWithHost(true);
+          }
         } else if (msg.status === 'error') {
           if (isAwaitingRemoteRestart) {
             console.log('[MeikovaRelay] Host is restarting, waiting before retry:', msg.message);
@@ -4169,7 +4176,8 @@
             const hn = document.getElementById('chatHostName');
             if (hn) hn.textContent = msg.deviceName;
           }
-          if (!hasUserManuallySelectedQuality) {
+          if (!hasUserManuallySelectedQuality && !hasCompletedInitialSync) {
+            hasCompletedInitialSync = true;
             syncDisplayProfileWithHost(true);
           }
         } else if (msg.type === 'fps_limit_applied') {
@@ -4222,6 +4230,16 @@
           }
         } else if (msg.type === 'display_profile_matched') {
           handleDisplayProfileMatched(msg);
+        } else if (msg.type === 'webrtc_offer') {
+          handleWebRTCOffer(msg);
+        } else if (msg.type === 'webrtc_ice') {
+          handleWebRTCIce(msg);
+        } else if (msg.type === 'p2p_status') {
+          if (msg.mode === 'p2p_direct') {
+            updateTransportBadge('p2p', activeVideoCodecLabel);
+          } else if (msg.state === 'failed' || msg.state === 'closed') {
+            updateTransportBadge('relay', activeVideoCodecLabel);
+          }
         } else if (msg.type === 'monitors_list') {
           populateMonitors(msg.monitors, msg.active_id);
           if (vdDisplayBadge) {
@@ -4687,6 +4705,11 @@
       try { audioContext.suspend(); } catch {}
     }
     if (pingIntervalId) clearInterval(pingIntervalId);
+    hasCompletedInitialSync = false;
+    closeWebRTCPeer();
+    resetVideoDecoderState();
+    cancelPendingVSyncPaint();
+    updateTransportBadge('hidden', '');
     if (ws) {
       try { ws.close(); } catch {}
       ws = null;
@@ -4817,12 +4840,30 @@
     const containerH = Math.max(100, remoteSection.clientHeight);
     if (!containerW || !containerH || !hostResolution.width || !hostResolution.height) return;
 
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
     const scaleFactor = Math.min(containerW / hostResolution.width, containerH / hostResolution.height);
-    const displayW = Math.round(hostResolution.width * scaleFactor);
-    const displayH = Math.round(hostResolution.height * scaleFactor);
+    let displayW = Math.round(hostResolution.width * scaleFactor);
+    let displayH = Math.round(hostResolution.height * scaleFactor);
+
+    // Physical-DPR 1:1 snap on HiDPI desktops: when Host resolution matches CSS * DPR closely,
+    // snap CSS dimensions to exact hostW / dpr so 1 canvas pixel aligns 1:1 to 1 LCD pixel (zero blur!).
+    if (dpr > 1.05 && scaleFactor < 1.0) {
+      const exactCssW = hostResolution.width / dpr;
+      const exactCssH = hostResolution.height / dpr;
+      if (exactCssW <= containerW + 1 && exactCssH <= containerH + 1) {
+        displayW = Math.round(exactCssW);
+        displayH = Math.round(exactCssH);
+      }
+    }
 
     remoteCanvas.style.width = `${displayW}px`;
     remoteCanvas.style.height = `${displayH}px`;
+    if (ctx) {
+      const physRatio = (displayW * dpr) / Math.max(1, hostResolution.width);
+      const isPhysical1to1 = Math.abs(physRatio - 1.0) < 0.015;
+      ctx.imageSmoothingEnabled = !isPhysical1to1;
+      ctx.imageSmoothingQuality = isPhysical1to1 ? 'low' : 'high';
+    }
     if (laserCanvas) {
       laserCanvas.style.width = `${displayW}px`;
       laserCanvas.style.height = `${displayH}px`;
@@ -4914,17 +4955,64 @@
   }
 
   let remoteOverlaysHiddenAfterFrame = false;
+  let hasCompletedInitialSync = false;
+  let activeVideoCodecLabel = '';
+  let activeTransportMode = 'relay';
   let hasExplicitFpsOverride = false;
   try {
     hasExplicitFpsOverride = localStorage.getItem('meikova_fps_explicit') === '1';
   } catch (_) {}
+
+  let _cachedWebCodecsCaps = null;
+  async function detectWebCodecsCapabilities() {
+    if (_cachedWebCodecsCaps) return _cachedWebCodecsCaps;
+    const result = { h264: false, vp8: false };
+    if (typeof VideoDecoder !== 'function' || typeof VideoDecoder.isConfigSupported !== 'function') {
+      _cachedWebCodecsCaps = result;
+      return result;
+    }
+    try {
+      const h264Res = await VideoDecoder.isConfigSupported({
+        codec: 'avc1.42C028',
+        optimizeForLatency: true,
+      });
+      result.h264 = Boolean(h264Res && h264Res.supported);
+    } catch (_) {}
+    try {
+      const vp8Res = await VideoDecoder.isConfigSupported({
+        codec: 'vp8',
+        optimizeForLatency: true,
+      });
+      result.vp8 = Boolean(vp8Res && vp8Res.supported);
+    } catch (_) {}
+    _cachedWebCodecsCaps = result;
+    return result;
+  }
+
+  function updateTransportBadge(mode, codecLbl = '') {
+    activeTransportMode = mode || 'relay';
+    if (codecLbl !== undefined) activeVideoCodecLabel = codecLbl || '';
+    const el = document.getElementById('transportBadge');
+    if (!el) return;
+    if (mode === 'hidden') {
+      el.classList.add('hidden');
+      return;
+    }
+    el.classList.remove('hidden', 'transport-badge--p2p', 'transport-badge--relay');
+    el.classList.add(mode === 'p2p' ? 'transport-badge--p2p' : 'transport-badge--relay');
+    const baseTxt = mode === 'p2p' ? 'P2P DIRECT' : 'RELAY';
+    el.textContent = activeVideoCodecLabel ? `${baseTxt} · ${activeVideoCodecLabel}` : baseTxt;
+  }
 
   async function syncDisplayProfileWithHost(silent = false) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (!silent) showToast(t('toast.not_connected'), 'info');
       return;
     }
-    const cap = await detectClientDisplayCapabilities();
+    const [cap, wcCaps] = await Promise.all([
+      detectClientDisplayCapabilities(),
+      detectWebCodecsCapabilities(),
+    ]);
     if (!silent) {
       showToast(t('toast.screen_analyzing', { info: `${cap.screenW}x${cap.screenH} @ ${cap.estHz}Hz` }), 'info');
     }
@@ -4939,7 +5027,10 @@
       is_mobile: cap.isMobileDevice,
       capabilities: {
         delta_rects: true,
-        native_cursor: !cap.isMobileDevice
+        native_cursor: !cap.isMobileDevice,
+        webcodecs_h264: Boolean(wcCaps.h264),
+        webcodecs_vp8: Boolean(wcCaps.vp8),
+        webrtc_p2p: typeof RTCPeerConnection === 'function'
       }
     };
     if (hasExplicitFpsOverride) {
@@ -4951,7 +5042,7 @@
   }
 
   function handleDisplayProfileMatched(msg) {
-    const recommended = msg.recommended_preset || 'speed_60';
+    const recommended = msg.recommended_preset || 'crisp_hd';
     if (!hasUserManuallySelectedQuality || (qualitySelector && qualitySelector.value === 'auto_sync')) {
       if (qualitySelector) qualitySelector.value = recommended;
       updateQualityMenuUI(recommended);
@@ -4960,22 +5051,34 @@
     const isMobileDevice = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
                            (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
                            window.innerWidth <= 1024;
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const hostW = (msg.host_res && msg.host_res[0]) || hostResolution.width;
+    const hostH = (msg.host_res && msg.host_res[1]) || hostResolution.height;
+    const fitsViewportExactly = (hostW <= Math.round((window.innerWidth || 1920) * dpr)) &&
+                                (hostH <= Math.round((window.innerHeight || 1080) * dpr));
 
     if (isMobileDevice) {
       // Mobile touch screens must ALWAYS stay fitted to the viewport
       setDisplayScaleMode(true);
-    } else if (recommended === 'native_1to1') {
+    } else if (recommended === 'native_1to1' && msg.suggested_scale === '1to1' && fitsViewportExactly && dpr <= 1.05) {
       setDisplayScaleMode(false);
     } else {
       setDisplayScaleMode(true);
     }
 
+    if (msg.video_codec) {
+      const shortCodec = String(msg.video_codec).includes('vpx') ? 'VP8+4:4:4' : 'H.264+4:4:4';
+      updateTransportBadge(activeTransportMode, shortCodec);
+    } else {
+      updateTransportBadge(activeTransportMode, '4:4:4');
+    }
+
     const labelMap = {
-      'native_1to1': '1:1 Chuẩn gốc (Pixel-Perfect)',
+      'native_1to1': '1:1 Chuẩn gốc (4:4:4 Pixel-Perfect)',
       'ultra_120': '120 FPS Siêu mượt',
       'crisp_2k_4k': '2K/4K Cực nét',
       'speed_60': currentFpsLimit > 0 ? `${currentFpsLimit} FPS Mượt mà` : 'MAX FPS (Uncapped)',
-      'crisp_hd': 'HD Nét',
+      'crisp_hd': 'HD Siêu nét (60+ FPS)',
       'balanced': '30 FPS Cân bằng',
       'grayscale': 'Tiết kiệm băng thông'
     };
@@ -4993,6 +5096,478 @@
   let lastUserInputTime = 0;
   let lastKeyframeRequestTime = 0;
   let isNetworkSyncOverlayVisible = false;
+
+  // --- VSYNC COMPOSITOR, WEBCODECS (MKV1) & WEBRTC P2P (MKC1) STATE ---
+  let pendingVSyncSurface = null;   // ImageBitmap | VideoFrame awaiting next animation frame
+  let pendingVSyncDeltas = [];      // Decoded MKD1 rect groups awaiting next animation frame
+  let vsyncRafId = 0;
+  let vsyncPendingAckCount = 0;
+
+  let p2pPeerConnection = null;
+  let webrtcMediaChannel = null;
+  let webrtcCtrlChannel = null;
+  const p2pFragmentMap = new Map();
+
+  let videoDecoder = null;
+  let videoDecoderLastKey = '';
+  let videoDecoderAwaitingKf = true;
+  let videoDecoderBroken = false;
+  let lastVideoKfReqMs = 0;
+
+  function sendFastControl(payloadObj) {
+    if (!payloadObj) return false;
+    const raw = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
+    if (webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open') {
+      try {
+        webrtcCtrlChannel.send(raw);
+        return true;
+      } catch (_) {}
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(raw);
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  function closeSurfaceObject(surface) {
+    if (surface && typeof surface.close === 'function') {
+      try { surface.close(); } catch (_) {}
+    }
+  }
+
+  function cancelPendingVSyncPaint() {
+    if (vsyncRafId) {
+      cancelAnimationFrame(vsyncRafId);
+      vsyncRafId = 0;
+    }
+    closeSurfaceObject(pendingVSyncSurface);
+    pendingVSyncSurface = null;
+    for (const grp of pendingVSyncDeltas) {
+      if (grp && grp.decoded) {
+        grp.decoded.forEach(closeSurfaceObject);
+      }
+    }
+    pendingVSyncDeltas.length = 0;
+    vsyncPendingAckCount = 0;
+  }
+
+  function flushVSyncPaint() {
+    vsyncRafId = 0;
+    let paintedAny = false;
+
+    if (pendingVSyncSurface) {
+      const surface = pendingVSyncSurface;
+      pendingVSyncSurface = null;
+      const width = surface.displayWidth || surface.naturalWidth || surface.videoWidth || surface.width || 0;
+      const height = surface.displayHeight || surface.naturalHeight || surface.videoHeight || surface.height || 0;
+
+      if (width > 0 && height > 0) {
+        if (isGridMode && hostMonitors.length > 1 && monitorTileMap.size > 0) {
+          const vx = Math.min(...hostMonitors.map(m => m.rect[0]));
+          const vy = Math.min(...hostMonitors.map(m => m.rect[1]));
+          hostMonitors.forEach(m => {
+            const tileItem = monitorTileMap.get(m.id);
+            if (tileItem) {
+              const sx = Math.max(0, m.rect[0] - vx);
+              const sy = Math.max(0, m.rect[1] - vy);
+              const sw = Math.max(1, m.rect[2] - m.rect[0]);
+              const sh = Math.max(1, m.rect[3] - m.rect[1]);
+              if (tileItem.canvas.width !== sw || tileItem.canvas.height !== sh) {
+                tileItem.canvas.width = sw;
+                tileItem.canvas.height = sh;
+              }
+              tileItem.ctx.drawImage(surface, sx, sy, sw, sh, 0, 0, sw, sh);
+            }
+          });
+        } else {
+          if (remoteCanvas.width !== width || remoteCanvas.height !== height) {
+            updateHostResolution(width, height, true);
+          }
+          ctx.drawImage(surface, 0, 0);
+          if (!remoteOverlaysHiddenAfterFrame) {
+            remoteOverlaysHiddenAfterFrame = true;
+            syncRemoteStageOverlays();
+          }
+        }
+        paintedAny = true;
+      }
+
+      if (lastDecodedBitmap && lastDecodedBitmap !== surface) {
+        closeSurfaceObject(lastDecodedBitmap);
+      }
+      if (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame) {
+        closeSurfaceObject(surface);
+        lastDecodedBitmap = null;
+      } else {
+        lastDecodedBitmap = surface;
+      }
+    }
+
+    if (pendingVSyncDeltas.length > 0) {
+      const batches = pendingVSyncDeltas.splice(0, pendingVSyncDeltas.length);
+      for (const batch of batches) {
+        const { fullW, fullH, rects, decoded } = batch;
+        if (remoteCanvas.width !== fullW || remoteCanvas.height !== fullH) {
+          updateHostResolution(fullW, fullH, true);
+        }
+        if (isGridMode && hostMonitors.length > 1 && monitorTileMap.size > 0) {
+          const vx = Math.min(...hostMonitors.map(m => m.rect[0]));
+          const vy = Math.min(...hostMonitors.map(m => m.rect[1]));
+          for (let i = 0; i < rects.length; i++) {
+            const r = rects[i];
+            const bmp = decoded[i];
+            ctx.drawImage(bmp, r.x, r.y);
+            hostMonitors.forEach(m => {
+              const tileItem = monitorTileMap.get(m.id);
+              if (!tileItem) return;
+              const sx = Math.max(0, m.rect[0] - vx);
+              const sy = Math.max(0, m.rect[1] - vy);
+              const sw = Math.max(1, m.rect[2] - m.rect[0]);
+              const sh = Math.max(1, m.rect[3] - m.rect[1]);
+              const ix0 = Math.max(r.x, sx);
+              const iy0 = Math.max(r.y, sy);
+              const ix1 = Math.min(r.x + r.w, sx + sw);
+              const iy1 = Math.min(r.y + r.h, sy + sh);
+              if (ix1 > ix0 && iy1 > iy0) {
+                if (tileItem.canvas.width !== sw || tileItem.canvas.height !== sh) {
+                  tileItem.canvas.width = sw;
+                  tileItem.canvas.height = sh;
+                }
+                tileItem.ctx.drawImage(bmp, ix0 - r.x, iy0 - r.y, ix1 - ix0, iy1 - iy0, ix0 - sx, iy0 - sy, ix1 - ix0, iy1 - iy0);
+              }
+            });
+            closeSurfaceObject(bmp);
+          }
+        } else {
+          for (let i = 0; i < rects.length; i++) {
+            const r = rects[i];
+            const bmp = decoded[i];
+            ctx.drawImage(bmp, r.x, r.y);
+            closeSurfaceObject(bmp);
+          }
+          if (!remoteOverlaysHiddenAfterFrame) {
+            remoteOverlaysHiddenAfterFrame = true;
+            syncRemoteStageOverlays();
+          }
+        }
+        paintedAny = true;
+      }
+    }
+
+    if (paintedAny) {
+      lastAcceptedFrameTickTime = performance.now();
+      recordRenderedFrameTick();
+    }
+
+    const ackCount = Math.min(8, vsyncPendingAckCount);
+    vsyncPendingAckCount = 0;
+    for (let i = 0; i < ackCount; i++) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+    }
+  }
+
+  function scheduleVSyncPaint(incrementAck = true) {
+    if (incrementAck) vsyncPendingAckCount = Math.min(8, vsyncPendingAckCount + 1);
+    if (!vsyncRafId) {
+      vsyncRafId = requestAnimationFrame(flushVSyncPaint);
+    }
+  }
+
+  function enqueueReadyFullSurface(surface, incrementAck = true) {
+    if (pendingVSyncSurface && pendingVSyncSurface !== surface) {
+      closeSurfaceObject(pendingVSyncSurface);
+    }
+    pendingVSyncSurface = surface;
+    // A newer full frame supersedes any queued delta patches
+    if (pendingVSyncDeltas.length > 0) {
+      const oldBatches = pendingVSyncDeltas.splice(0, pendingVSyncDeltas.length);
+      for (const grp of oldBatches) {
+        if (grp && grp.decoded) grp.decoded.forEach(closeSurfaceObject);
+      }
+    }
+    scheduleVSyncPaint(incrementAck);
+  }
+
+  function resetVideoDecoderState() {
+    if (videoDecoder) {
+      try {
+        if (videoDecoder.state !== 'closed') videoDecoder.close();
+      } catch (_) {}
+      videoDecoder = null;
+    }
+    videoDecoderLastKey = '';
+    videoDecoderAwaitingKf = true;
+    videoDecoderBroken = false;
+  }
+
+  function parseAvcCodecFromAnnexB(bytes) {
+    for (let i = 0; i < Math.min(bytes.length - 6, 128); i++) {
+      let scLen = 0;
+      if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 0 && bytes[i + 3] === 1) {
+        scLen = 4;
+      } else if (bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1) {
+        scLen = 3;
+      }
+      if (scLen > 0) {
+        const nalType = bytes[i + scLen] & 0x1F;
+        if (nalType === 7 && i + scLen + 3 < bytes.length) {
+          const p = bytes[i + scLen + 1].toString(16).padStart(2, '0');
+          const c = bytes[i + scLen + 2].toString(16).padStart(2, '0');
+          const l = bytes[i + scLen + 3].toString(16).padStart(2, '0');
+          return `avc1.${p}${c}${l}`.toUpperCase();
+        }
+        i += scLen;
+      }
+    }
+    return 'avc1.42C028';
+  }
+
+  function handleMKV1VideoPacket(arrayBuf) {
+    if (videoDecoderBroken || typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+      const nowMs = performance.now();
+      if (nowMs - lastVideoKfReqMs > 800) {
+        lastVideoKfReqMs = nowMs;
+        sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+      }
+      return;
+    }
+
+    const dv = new DataView(arrayBuf);
+    const codecId = dv.getUint8(4);
+    const flags = dv.getUint8(5);
+    const w = dv.getUint16(6, false);
+    const h = dv.getUint16(8, false);
+    const seq = dv.getUint32(10, false);
+    const isKf = (flags & 0x01) !== 0;
+    const payload = new Uint8Array(arrayBuf, 14);
+    if (!payload.byteLength) return;
+
+    if (!isKf && (videoDecoderAwaitingKf || !videoDecoder || videoDecoder.state !== 'configured')) {
+      const nowMs = performance.now();
+      if (nowMs - lastVideoKfReqMs > 700) {
+        lastVideoKfReqMs = nowMs;
+        sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+      }
+      return;
+    }
+
+    const codecStr = codecId === 2 ? 'vp8' : (isKf ? parseAvcCodecFromAnnexB(payload) : (videoDecoderLastKey || 'avc1.42C028'));
+    const cfgKey = `${codecStr}|${w}x${h}`;
+
+    if (!videoDecoder || videoDecoder.state === 'closed') {
+      try {
+        videoDecoder = new VideoDecoder({
+          output: (vFrame) => {
+            enqueueReadyFullSurface(vFrame, true);
+          },
+          error: (err) => {
+            console.warn('[MeikovaRelay] WebCodecs VideoDecoder error:', err);
+            videoDecoderAwaitingKf = true;
+            const nowErr = performance.now();
+            if (nowErr - lastVideoKfReqMs > 600) {
+              lastVideoKfReqMs = nowErr;
+              sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+            }
+          }
+        });
+      } catch (err) {
+        console.warn('[MeikovaRelay] VideoDecoder init unsupported:', err);
+        videoDecoderBroken = true;
+        return;
+      }
+    }
+
+    if (videoDecoder.state === 'unconfigured' || (isKf && cfgKey !== videoDecoderLastKey)) {
+      try {
+        videoDecoder.configure({
+          codec: codecStr,
+          codedWidth: w,
+          codedHeight: h,
+          optimizeForLatency: true,
+          hardwareAcceleration: 'prefer-hardware',
+        });
+        videoDecoderLastKey = cfgKey;
+      } catch (_) {
+        try {
+          videoDecoder.configure({ codec: codecStr, optimizeForLatency: true });
+          videoDecoderLastKey = cfgKey;
+        } catch (cfgErr) {
+          console.warn('[MeikovaRelay] VideoDecoder configure failed:', cfgErr);
+          videoDecoderBroken = true;
+          return;
+        }
+      }
+    }
+
+    try {
+      if (isKf) videoDecoderAwaitingKf = false;
+      const chunk = new EncodedVideoChunk({
+        type: isKf ? 'key' : 'delta',
+        timestamp: seq * 16667,
+        data: payload,
+      });
+      videoDecoder.decode(chunk);
+    } catch (decErr) {
+      videoDecoderAwaitingKf = true;
+      const nowDec = performance.now();
+      if (nowDec - lastVideoKfReqMs > 600) {
+        lastVideoKfReqMs = nowDec;
+        sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+      }
+    }
+  }
+
+  function closeWebRTCPeer() {
+    p2pFragmentMap.clear();
+    if (webrtcMediaChannel) {
+      try { webrtcMediaChannel.close(); } catch (_) {}
+      webrtcMediaChannel = null;
+    }
+    if (webrtcCtrlChannel) {
+      try { webrtcCtrlChannel.close(); } catch (_) {}
+      webrtcCtrlChannel = null;
+    }
+    if (p2pPeerConnection) {
+      try { p2pPeerConnection.close(); } catch (_) {}
+      p2pPeerConnection = null;
+    }
+  }
+
+  function handleP2PDataMessage(data) {
+    if (typeof data === 'string') {
+      try {
+        const msg = JSON.parse(data);
+        if (msg.type === 'cursor_update') applyHostCursor(msg.cursor);
+      } catch (_) {}
+      return;
+    }
+    const handleBuf = (buf) => {
+      if (!(buf instanceof ArrayBuffer)) return;
+      if (buf.byteLength >= 14) {
+        const u8 = new Uint8Array(buf, 0, 4);
+        // Check MKC1 multi-chunk WebRTC frame reassembly header
+        if (u8[0] === 0x4D && u8[1] === 0x4B && u8[2] === 0x43 && u8[3] === 0x31) {
+          const dv = new DataView(buf);
+          const fid = dv.getUint32(4, false);
+          const cidx = dv.getUint16(8, false);
+          const totalChunks = dv.getUint16(10, false);
+          const totalLen = dv.getUint32(12, false);
+          if (totalChunks < 1 || cidx >= totalChunks) return;
+          let entry = p2pFragmentMap.get(fid);
+          if (!entry) {
+            if (p2pFragmentMap.size >= 6) {
+              const oldestKey = p2pFragmentMap.keys().next().value;
+              p2pFragmentMap.delete(oldestKey);
+            }
+            entry = { totalChunks, totalLen, parts: new Array(totalChunks), received: 0 };
+            p2pFragmentMap.set(fid, entry);
+          }
+          if (!entry.parts[cidx]) {
+            entry.parts[cidx] = new Uint8Array(buf, 14);
+            entry.received += 1;
+          }
+          if (entry.received === entry.totalChunks) {
+            p2pFragmentMap.delete(fid);
+            const assembled = new Uint8Array(entry.totalLen);
+            let writeOff = 0;
+            for (const part of entry.parts) {
+              if (!part) return;
+              const copyLen = Math.min(part.byteLength, assembled.byteLength - writeOff);
+              assembled.set(part.subarray(0, copyLen), writeOff);
+              writeOff += copyLen;
+            }
+            handleIncomingFrame(assembled.buffer);
+          }
+          return;
+        }
+      }
+      handleIncomingFrame(buf);
+    };
+
+    if (data instanceof ArrayBuffer) {
+      handleBuf(data);
+    } else if (data instanceof Blob && typeof data.arrayBuffer === 'function') {
+      data.arrayBuffer().then(handleBuf).catch(() => {});
+    }
+  }
+
+  async function handleWebRTCOffer(msg) {
+    if (typeof RTCPeerConnection !== 'function' || !msg || !msg.sdp) return;
+    closeWebRTCPeer();
+    try {
+      const iceServers = Array.isArray(msg.iceServers) && msg.iceServers.length > 0
+        ? msg.iceServers
+        : [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
+      const pc = new RTCPeerConnection({ iceServers });
+      p2pPeerConnection = pc;
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'webrtc_ice',
+            session_id: mySessionId || 'default',
+            candidate: {
+              candidate: ev.candidate.candidate,
+              sdpMid: ev.candidate.sdpMid,
+              sdpMLineIndex: ev.candidate.sdpMLineIndex
+            }
+          }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        const st = pc.connectionState;
+        if (st === 'connected') {
+          updateTransportBadge('p2p', activeVideoCodecLabel);
+        } else if (st === 'failed' || st === 'closed' || st === 'disconnected') {
+          updateTransportBadge('relay', activeVideoCodecLabel);
+          if (st === 'failed' || st === 'closed') closeWebRTCPeer();
+        }
+      };
+
+      pc.ondatachannel = (ev) => {
+        const ch = ev.channel;
+        ch.binaryType = 'arraybuffer';
+        if (ch.label === 'rtc_media') {
+          webrtcMediaChannel = ch;
+          ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
+          ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
+          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+        } else if (ch.label === 'rtc_ctrl') {
+          webrtcCtrlChannel = ch;
+          ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
+          ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
+          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+        }
+      };
+
+      await pc.setRemoteDescription({ type: msg.sdpType || 'offer', sdp: msg.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (ws && ws.readyState === WebSocket.OPEN && pc.localDescription) {
+        ws.send(JSON.stringify({
+          type: 'webrtc_answer',
+          session_id: mySessionId || 'default',
+          sdp: pc.localDescription.sdp,
+          sdpType: pc.localDescription.type
+        }));
+      }
+    } catch (err) {
+      console.warn('[MeikovaRelay] WebRTC handshake fallback to WS Relay:', err);
+      closeWebRTCPeer();
+      updateTransportBadge('relay', activeVideoCodecLabel);
+    }
+  }
+
+  async function handleWebRTCIce(msg) {
+    if (!p2pPeerConnection || !msg || !msg.candidate) return;
+    try {
+      await p2pPeerConnection.addIceCandidate(msg.candidate);
+    } catch (_) {}
+  }
 
   function setNetworkSyncOverlay(visible) {
     if (isNetworkSyncOverlayVisible === visible) return;
@@ -5101,7 +5676,24 @@
       setNetworkSyncOverlay(false);
     }
 
-    // Fast-Path for MKD1 Dirty-Tile Delta Packet (10x-50x smaller updates for typing/UI)
+    // Fast-Path for MKV1 Inter-Frame Video Stream (H.264/VP8 -> WebCodecs VideoDecoder + VSync)
+    if (data instanceof ArrayBuffer && frameSize >= 14) {
+      const hdr = new Uint8Array(data, 0, 4);
+      if (hdr[0] === 0x4D && hdr[1] === 0x4B && hdr[2] === 0x56 && hdr[3] === 0x31) {
+        if (pendingDeltaQueue.length > 0) {
+          const droppedDeltas = pendingDeltaQueue.length;
+          pendingDeltaQueue.length = 0;
+          for (let i = 0; i < droppedDeltas; i++) {
+            sendFastControl({ type: 'frame_ack', ts: Date.now() });
+          }
+        }
+        pendingFrameBlob = null;
+        handleMKV1VideoPacket(data);
+        return;
+      }
+    }
+
+    // Fast-Path for MKD1 Dirty-Tile Delta Packet (4:4:4 crisp text/UI updates)
     if (data instanceof ArrayBuffer && frameSize >= 10) {
       const hdr = new Uint8Array(data, 0, 4);
       if (hdr[0] === 0x4D && hdr[1] === 0x4B && hdr[2] === 0x44 && hdr[3] === 0x31) {
@@ -5109,12 +5701,10 @@
           // Extreme client decode stall: flush delta backlog & request 1 clean keyframe
           const dropped = pendingDeltaQueue.length;
           pendingDeltaQueue.length = 0;
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            for (let i = 0; i < dropped; i++) {
-              try { ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() })); } catch (_) {}
-            }
-            try { ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() })); } catch (_) {}
+          for (let i = 0; i < dropped; i++) {
+            sendFastControl({ type: 'frame_ack', ts: Date.now() });
           }
+          sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
           return;
         }
         pendingDeltaQueue.push(data);
@@ -5130,17 +5720,13 @@
     if (pendingDeltaQueue.length > 0) {
       const droppedDeltas = pendingDeltaQueue.length;
       pendingDeltaQueue.length = 0;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        for (let i = 0; i < droppedDeltas; i++) {
-          try { ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() })); } catch (_) {}
-        }
+      for (let i = 0; i < droppedDeltas; i++) {
+        sendFastControl({ type: 'frame_ack', ts: Date.now() });
       }
     }
     if (pendingFrameBlob !== null) {
       recordRenderedFrameTick();
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() })); } catch (_) {}
-      }
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
     }
     pendingFrameBlob = data instanceof ArrayBuffer ? new Blob([data], { type: 'image/jpeg' }) : data;
 
@@ -5198,56 +5784,8 @@
     if (rects.length === 0) return;
 
     const decoded = await Promise.all(rects.map(r => decodeBlob(r.blob)));
-    if (remoteCanvas.width !== fullW || remoteCanvas.height !== fullH) {
-      updateHostResolution(fullW, fullH, true);
-    }
-
-    if (isGridMode && hostMonitors.length > 1 && monitorTileMap.size > 0) {
-      const vx = Math.min(...hostMonitors.map(m => m.rect[0]));
-      const vy = Math.min(...hostMonitors.map(m => m.rect[1]));
-      for (let i = 0; i < rects.length; i++) {
-        const r = rects[i];
-        const bmp = decoded[i];
-        ctx.drawImage(bmp, r.x, r.y);
-        hostMonitors.forEach(m => {
-          const tileItem = monitorTileMap.get(m.id);
-          if (!tileItem) return;
-          const sx = Math.max(0, m.rect[0] - vx);
-          const sy = Math.max(0, m.rect[1] - vy);
-          const sw = Math.max(1, m.rect[2] - m.rect[0]);
-          const sh = Math.max(1, m.rect[3] - m.rect[1]);
-          const ix0 = Math.max(r.x, sx);
-          const iy0 = Math.max(r.y, sy);
-          const ix1 = Math.min(r.x + r.w, sx + sw);
-          const iy1 = Math.min(r.y + r.h, sy + sh);
-          if (ix1 > ix0 && iy1 > iy0) {
-            if (tileItem.canvas.width !== sw || tileItem.canvas.height !== sh) {
-              tileItem.canvas.width = sw;
-              tileItem.canvas.height = sh;
-            }
-            tileItem.ctx.drawImage(bmp, ix0 - r.x, iy0 - r.y, ix1 - ix0, iy1 - iy0, ix0 - sx, iy0 - sy, ix1 - ix0, iy1 - iy0);
-          }
-        });
-        if (bmp && typeof bmp.close === 'function') {
-          try { bmp.close(); } catch (_) {}
-        }
-      }
-    } else {
-      for (let i = 0; i < rects.length; i++) {
-        const r = rects[i];
-        const bmp = decoded[i];
-        ctx.drawImage(bmp, r.x, r.y);
-        if (bmp && typeof bmp.close === 'function') {
-          try { bmp.close(); } catch (_) {}
-        }
-      }
-      if (!remoteOverlaysHiddenAfterFrame) {
-        remoteOverlaysHiddenAfterFrame = true;
-        syncRemoteStageOverlays();
-      }
-    }
-    lastAcceptedFrameTickTime = performance.now();
-    recordRenderedFrameTick();
+    pendingVSyncDeltas.push({ fullW, fullH, rects, decoded });
+    scheduleVSyncPaint(true);
   }
 
   async function renderQueuedFrame() {
@@ -5262,9 +5800,7 @@
         await renderDeltaPacket(deltaBuf);
       } catch (err) {
         console.warn('[MeikovaRelay] Delta render fallback error:', err);
-      }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() }));
+        sendFastControl({ type: 'frame_ack', ts: Date.now() });
       }
       if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
         renderQueuedFrame();
@@ -5279,58 +5815,11 @@
 
     try {
       const imgObj = await decodeBlob(blobToRender);
-      const width = imgObj.naturalWidth || imgObj.width;
-      const height = imgObj.naturalHeight || imgObj.height;
-
-      if (isGridMode && hostMonitors.length > 1 && monitorTileMap.size > 0) {
-        // Multi-Monitor Grid Slice Mode: Extract each monitor sub-rectangle from virtual desktop frame
-        const vx = Math.min(...hostMonitors.map(m => m.rect[0]));
-        const vy = Math.min(...hostMonitors.map(m => m.rect[1]));
-
-        hostMonitors.forEach(m => {
-          const tileItem = monitorTileMap.get(m.id);
-          if (tileItem) {
-            const sx = Math.max(0, m.rect[0] - vx);
-            const sy = Math.max(0, m.rect[1] - vy);
-            const sw = Math.max(1, m.rect[2] - m.rect[0]);
-            const sh = Math.max(1, m.rect[3] - m.rect[1]);
-
-            if (tileItem.canvas.width !== sw || tileItem.canvas.height !== sh) {
-              tileItem.canvas.width = sw;
-              tileItem.canvas.height = sh;
-            }
-            tileItem.ctx.drawImage(imgObj, sx, sy, sw, sh, 0, 0, sw, sh);
-          }
-        });
-      } else {
-        if (remoteCanvas.width !== width || remoteCanvas.height !== height) {
-          updateHostResolution(width, height, true);
-        }
-        ctx.drawImage(imgObj, 0, 0);
-        if (!remoteOverlaysHiddenAfterFrame) {
-          remoteOverlaysHiddenAfterFrame = true;
-          syncRemoteStageOverlays();
-        }
-      }
-
-      if (lastDecodedBitmap && lastDecodedBitmap !== imgObj && typeof lastDecodedBitmap.close === 'function') {
-        try { lastDecodedBitmap.close(); } catch (_) {}
-      }
-      lastDecodedBitmap = imgObj;
       lastDecodedBlobSize = blobToRender.size;
-
-      lastAcceptedFrameTickTime = performance.now();
-      recordRenderedFrameTick();
-
-      // Flow Control: notify host that frame has rendered (Guacamole / WebRTC ACK model)
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() }));
-      }
+      enqueueReadyFullSurface(imgObj, true);
     } catch (err) {
       console.warn('[MeikovaRelay] Frame render fallback error:', err);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'frame_ack', ts: Date.now() }));
-      }
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
     }
 
     if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
@@ -6679,16 +7168,16 @@
   let panStartY = 0;
 
   function flushMouseMove(coords) {
-    if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN || !coords) return;
+    if (!isConnected || !coords) return;
     if (Math.abs(coords.x - lastSentMouseX) < 0.0004 && Math.abs(coords.y - lastSentMouseY) < 0.0004) return;
     lastSentMouseX = coords.x;
     lastSentMouseY = coords.y;
     lastMove = performance.now();
-    ws.send(JSON.stringify({
+    sendFastControl({
       type: 'mouse_move',
       x: coords.x,
       y: coords.y
-    }));
+    });
   }
 
   remoteCanvas.addEventListener('mousemove', (e) => {
@@ -6783,12 +7272,12 @@
     lastSentMouseY = coords.y;
     lastMove = performance.now();
     activeMouseButtons.add(e.button);
-    ws.send(JSON.stringify({
+    sendFastControl({
       type: 'mouse_down',
       button: e.button,
       x: coords.x,
       y: coords.y
-    }));
+    });
   });
 
   window.addEventListener('mousemove', (e) => {
@@ -6828,12 +7317,12 @@
       }
       lastSentMouseX = coords.x;
       lastSentMouseY = coords.y;
-      ws.send(JSON.stringify({
+      sendFastControl({
         type: 'mouse_up',
         button: e.button,
         x: coords.x,
         y: coords.y
-      }));
+      });
     }
   });
 
@@ -6845,12 +7334,12 @@
     const coords = getNormalizedCoords(e);
     lastSentMouseX = coords.x;
     lastSentMouseY = coords.y;
-    ws.send(JSON.stringify({
+    sendFastControl({
       type: 'mouse_up',
       button: e.button,
       x: coords.x,
       y: coords.y
-    }));
+    });
   });
 
   remoteCanvas.addEventListener('contextmenu', e => e.preventDefault());
@@ -6878,7 +7367,7 @@
         pkt.x = c.x;
         pkt.y = c.y;
       }
-      ws.send(JSON.stringify(pkt));
+      sendFastControl(pkt);
     }
   }
 
@@ -7618,12 +8107,12 @@
       e.preventDefault();
       markInteractiveInputSent();
       pressedRemoteVks.set(e.code || String(vk), vk);
-      ws.send(JSON.stringify({
+      sendFastControl({
         type: 'key_down',
         code: e.code,
         vk: vk,
         is_extended: EXTENDED_KEY_CODES.has(e.code)
-      }));
+      });
     }
   });
 
@@ -7647,12 +8136,12 @@
     if (vk > 0) {
       e.preventDefault();
       pressedRemoteVks.delete(e.code || String(vk));
-      ws.send(JSON.stringify({
+      sendFastControl({
         type: 'key_up',
         code: e.code,
         vk: vk,
         is_extended: EXTENDED_KEY_CODES.has(e.code)
-      }));
+      });
     }
   });
 

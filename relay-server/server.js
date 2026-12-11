@@ -38,7 +38,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.6.3';
+let APP_VERSION = '1.7.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2635,20 +2635,22 @@ wss.on('connection', (ws, req) => {
               const lowWaterMark = Math.max(64 * 1024, Math.floor(highWaterMark * 0.5));  // ponytail: reduced proportionally
               if (client.ws.bufferedAmount > highWaterMark) {
                 const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
-                if (isDeltaFrame) {
-                  // Dropping an MKD1 delta requires a clean full keyframe next so canvas never has stale patches
+                const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
+                const needsKeyframeOnDrop = isDeltaFrame || isVideoDeltaFrame;
+                if (needsKeyframeOnDrop) {
+                  // Dropping an MKD1 or inter-frame MKV1 requires a fresh keyframe to avoid visual corruption
                   client.latestPendingFrame = null;
                 } else {
                   client.latestPendingFrame = message;
                 }
-                if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (isDeltaFrame || (nowMs - (client._lastDropAckMs || 0) >= 60))) {
+                if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (needsKeyframeOnDrop || (nowMs - (client._lastDropAckMs || 0) >= 60))) {
                   client._lastDropAckMs = nowMs;
                   try {
                     room.hostWs.send(JSON.stringify({
                       type: 'frame_ack',
                       dropped: true,
                       congested: true,
-                      need_keyframe: isDeltaFrame,
+                      need_keyframe: needsKeyframeOnDrop,
                       buffered: client.ws.bufferedAmount,
                       ts: nowMs
                     }));
@@ -2725,7 +2727,12 @@ wss.on('connection', (ws, req) => {
       type === 'audio_chunk' ||
       type === 'client_mic_chunk' ||
       type === 'client_rtt' ||
-      type === 'request_keyframe'
+      type === 'request_keyframe' ||
+      type === 'webrtc_offer' ||
+      type === 'webrtc_answer' ||
+      type === 'webrtc_ice' ||
+      type === 'webrtc_request_offer' ||
+      type === 'p2p_status'
     );
 
     if (!(isAuthenticatedSession && type === 'frame_ack')) {
@@ -3661,6 +3668,14 @@ wss.on('connection', (ws, req) => {
           data.sessionId = ws.sessionId;
           data.username = ws.username;
           room.hostWs.send(JSON.stringify(data));
+        } else if (
+          type === 'sync_display_profile' ||
+          type === 'webrtc_answer' ||
+          type === 'webrtc_ice' ||
+          type === 'webrtc_request_offer'
+        ) {
+          if (ws.sessionId) data.sessionId = ws.sessionId;
+          room.hostWs.send(JSON.stringify(data));
         } else {
           room.hostWs.send(message.toString());
         }
@@ -3699,9 +3714,17 @@ wss.on('connection', (ws, req) => {
         }
 
         const msgStr = message.toString();
-        for (const client of room.clients.values()) {
-          if (client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(msgStr);
+        const targetSid = data.targetSessionId ? String(data.targetSessionId) : '';
+        if (targetSid && targetSid !== 'default' && room.clients.has(targetSid)) {
+          const targetClient = room.clients.get(targetSid);
+          if (targetClient && targetClient.ws && targetClient.ws.readyState === WebSocket.OPEN) {
+            targetClient.ws.send(msgStr);
+          }
+        } else {
+          for (const client of room.clients.values()) {
+            if (client.ws.readyState === WebSocket.OPEN) {
+              client.ws.send(msgStr);
+            }
           }
         }
       }

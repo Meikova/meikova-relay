@@ -97,6 +97,8 @@ class ClipboardManager:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._attached = False
+        self._init_platform = sys.platform
+        self._stop_event = threading.Event()
 
     def _attach_desktop(self):
         if sys.platform == "win32" and not self._attached:
@@ -356,25 +358,30 @@ class ClipboardManager:
             return False
 
     def start_listener(self):
+        self._stop_event.clear()
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def stop_listener(self):
         self._running = False
+        self._stop_event.set()
         if self._thread and self._thread.is_alive():
             try:
-                self._thread.join(timeout=0.3)
+                self._thread.join(timeout=0.5)
             except Exception:
                 pass
 
     def _loop(self):
         while self._running:
             try:
+                if sys.platform != self._init_platform:
+                    self._stop_event.wait(0.08)
+                    continue
                 if sys.platform == "win32":
                     seq = user32.GetClipboardSequenceNumber()
                     if seq == self._last_seq:
-                        time.sleep(0.08)
+                        self._stop_event.wait(0.08)
                         continue
                     self._last_seq = seq
 
@@ -428,4 +435,4 @@ class ClipboardManager:
 
             except Exception:
                 pass
-            time.sleep(0.08)
+            self._stop_event.wait(0.08)

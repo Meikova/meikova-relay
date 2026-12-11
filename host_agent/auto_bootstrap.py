@@ -45,6 +45,8 @@ COMMON_DEPENDENCIES: List[Tuple[str, str, str, str]] = [
     ("pyperclip", "pyperclip>=1.8.2", "core", "Clipboard synchronization"),
     ("pyautogui", "pyautogui>=0.9.54", "input", "Cross-platform mouse & keyboard injection fallback"),
     ("sounddevice", "sounddevice>=0.4.6", "audio", "Low-latency audio loopback & voice intercom"),
+    ("av", "av>=14.0.0", "high_fps", "Hardware/SIMD H.264 & VP8 video stream encoder"),
+    ("aiortc", "aiortc>=1.10.0", "core", "WebRTC P2P Direct DataChannel transport"),
 ]
 
 OS_SPECIFIC_DEPENDENCIES: Dict[str, List[Tuple[str, str, str, str]]] = {

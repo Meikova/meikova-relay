@@ -9891,8 +9891,9 @@ main.hidden {
 /* Smart Visual Filter & Text Sharpening Modes on Remote Canvas */
 #remoteCanvas.visual-filter--crisp_text,
 .monitor-tile canvas.visual-filter--crisp_text {
-  filter: contrast(1.08) saturate(1.06);
+  filter: contrast(1.06) saturate(1.04);
   image-rendering: -webkit-optimize-contrast;
+  image-rendering: crisp-edges;
 }
 #remoteCanvas.visual-filter--night_shield,
 .monitor-tile canvas.visual-filter--night_shield {
@@ -13168,4 +13169,33 @@ input[type="password"],
 .meta-group-option-sub {
   font-size: 0.72rem;
   color: rgba(148, 163, 184, 0.75);
+}
+
+/* Transport & Codec Telemetry Pill inside #ro-tr */
+.transport-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.65);
+  color: #94a3b8;
+  vertical-align: middle;
+}
+
+.transport-badge--p2p {
+  border-color: rgba(131, 232, 172, 0.55);
+  background: rgba(131, 232, 172, 0.14);
+  color: #83e8ac;
+  box-shadow: 0 0 10px -2px rgba(131, 232, 172, 0.45);
+}
+
+.transport-badge--relay {
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(30, 41, 59, 0.65);
+  color: #cbd5e1;
 }
