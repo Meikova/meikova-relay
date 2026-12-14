@@ -84,3 +84,29 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - Các tệp phụ thuộc & đóng gói đã cập nhật: `requirements.txt`, `host_agent/requirements.txt`, `host_agent/auto_bootstrap.py`, `scripts/build.py`.
 - Đã đồng bộ 100% `web-client/` sang `relay-server/public/`.
 - Các cảnh báo kỹ thuật: chưa build/publish release binary `.exe`/`.dmg`/`.deb` mới (`git tag`); `av` và `aiortc` sẽ tăng dung lượng gói đóng gói PyInstaller tiếp theo lên khoảng ~110-125 MB khi kích hoạt build CI.
+
+---
+
+## 7. Phiên Nâng Cấp Toàn Diện Ultra-Low-Latency Streaming, Render/Cloudflare Tunnel & OWASP Hardening
+
+### Mục tiêu hoàn thành
+1. **Wave 1A (Streaming thời gian thực & Tối ưu Render/Cloudflare Tunnel):**
+   - Di dời `websockets.py` gốc sang `host_agent/vendor_fallback/websockets_shim.py` để Host chạy bản `websockets 17.3` tăng tốc C.
+   - `host_agent/video_encoder.py` + `host_agent/screen_capture.py`: Hỗ trợ `CODEC_HEVC`, ma trận encoder phần cứng (`nvenc`/`qsv`/`amf`/`mf`/`vaapi`), ABR không mở lại context encoder, fast-path bỏ CPU tile-diff khi đang truyền video, mở khóa DXGI đa màn hình, giới hạn `max_bytes` cho làm nét tĩnh `4:4:4`.
+   - `host_agent/webrtc_bridge.py` + `relay-server/server.js` + `web-client/js/app.js`: Tách 3 kênh DataChannel (`rtc_media`, `rtc_media_rel`, `rtc_ctrl`), `RelayVideoStreamTrack` + `<video id="remoteVideo">`, Trickle ICE, ICE restart, `GET /api/ice-config` hỗ trợ Cloudflare Calls TURN & `coturn`, `render.yaml` (`region: singapore`), tùy chọn `quic` cho Cloudflare Tunnel.
+   - Giao thức nhị phân 14-byte `MKI1` (120Hz chuột), âm thanh nén `libopus` `MKA1` + `AudioWorkletNode` ring buffer nội tuyến, `cwnd >= 3` trên chế độ video, gửi `frame_ack` tức thì, server xả socket theo sự kiện `drain`, và đồng bộ con trỏ bitmap 32x32 thread-safe.
+2. **Wave 1B (Bảo mật OWASP & Ổn định):**
+   - Gỡ toàn bộ khóa riêng Ed25519 và OAuth Base64 hardcode; xác thực Google ID Token chuẩn mật mã `RSA-SHA256` JWKS; 5-Strike Lockout (`429` + `Retry-After`) + `scryptSync` timing equalizer + `timingSafeEqual`; `GET /api/auth/crl`; `relay-server/qr_svg.js` sinh QR SVG offline; OWASP A05 security headers; giới hạn `maxPayload` 32MB trên `ws_fallback.js`.
+   - Sửa lỗi đệ quy DoH, `resolve_config_path`, `_apply_fps_target`, guard `is_sensitive_path` trên `file_download_request`, sửa `unstick_all_inputs(0/1/2)` và `unlock_workstation` trong `input_injector.py`.
+3. **Wave 2 & Wave 3 (Đa nền tảng, Docker, Desktop Client & Frontend):**
+   - Âm thanh `sounddevice` macOS/Linux + giải phóng COM WASAPI; upload `.part` atomic & resume; `TerminalManager.resize()`; `desktop_client.py` GPU flags + persistent storage + SSOT `tray_icon.png` + `ClientLocalDB` `offline_sync_queue`; `Dockerfile` (`USER node`) + `.dockerignore` + `docker-compose.yml` dynamic healthcheck.
+   - Frontend: Sửa duplicate titlebar desktop, dọn dẹp rò rỉ trong `disconnect()`, chuẩn hóa màu active Mint `var(--accent)`, custom checkbox/chevron, vùng chạm 44x44px mobile, xử lý IME tiếng Việt, đồng bộ 100% SHA-256 (24/24 tệp) giữa `web-client/` và `relay-server/public/` và đóng gói lại `relay-server/agent-package.zip`.
+
+### Lệnh kiểm tra đã chạy & Exit Code
+- `node --check` trên 9 tệp JS (`relay-server/{server,db,universal_sso,security_shield,tunnel_manager,qr_svg,ws_fallback}.js`, `web-client/js/app.js`, `web-client/sw.js`) -> **Exit Code 0**.
+- `.\.venv\Scripts\python.exe -m unittest discover tests -v` -> **Ran 321 tests in 92.729s — OK (skipped=1)**, **Exit Code 0**.
+- Kiểm tra Zero-Emoji trên toàn bộ `git diff` -> **0 vi phạm**.
+
+### Các phần còn tồn đọng & Cảnh báo kỹ thuật
+- Các thay đổi hiện đang ở trạng thái working tree chưa commit/bump version/tạo tag phát hành (chờ lệnh commit `[build]` hoặc bump & release phiên bản `v1.8.0`/`v2.0.0` từ người dùng).
+- Khi deploy trên Render hoặc Docker, cần cấu hình `CF_TURN_TOKEN_ID` + `CF_TURN_API_TOKEN` (Cloudflare Calls TURN) để tối đa hóa tỷ lệ xuyên NAT CGNAT/4G độ trễ thấp tại Việt Nam.

@@ -47,7 +47,8 @@ class AudioPlayback:
     def __init__(self, sample_rate: int = 16000, channels: int = 1):
         self.sample_rate = sample_rate
         self.channels = channels
-        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=100)
+        # Keep tight 8-frame voice jitter cap (~160-400ms) instead of 100-frame multi-second bufferbloat
+        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=8)
         self.running = False
         self.thread: Optional[threading.Thread] = None
         self.is_available = (os.name == 'nt')
@@ -79,12 +80,28 @@ class AudioPlayback:
 
     def _worker_loop(self):
         if not self.is_available:
-            while self.running:
-                try:
-                    self.queue.get(timeout=0.05)
-                except queue.Empty:
-                    pass
-            return
+            try:
+                import sounddevice as sd
+                with sd.RawOutputStream(
+                    samplerate=self.sample_rate,
+                    channels=self.channels,
+                    dtype="int16",
+                ) as out_stream:
+                    while self.running:
+                        try:
+                            chunk = self.queue.get(timeout=0.05)
+                            if chunk:
+                                out_stream.write(chunk)
+                        except queue.Empty:
+                            pass
+                return
+            except Exception:
+                while self.running:
+                    try:
+                        self.queue.get(timeout=0.05)
+                    except queue.Empty:
+                        pass
+                return
 
         wfx = WAVEFORMATEX(
             1, # WAVE_FORMAT_PCM

@@ -2,9 +2,12 @@ import sys
 import time
 import threading
 import ctypes
+import hashlib
+import base64
+import io
 user32 = getattr(ctypes, 'windll', None).user32 if hasattr(ctypes, 'windll') else None
 gdi32 = getattr(ctypes, 'windll', None).gdi32 if hasattr(ctypes, 'windll') else None
-from typing import Callable, Optional
+from typing import Callable, Optional, Dict, Any
 
 class CursorManager:
     """Detects and synchronizes mouse cursor shapes between host and remote client."""
@@ -33,7 +36,10 @@ class CursorManager:
         self.last_cursor: str = "default"
         self._running = False
         self._thread: Optional[threading.Thread] = None
-        self._handle_to_css = {}
+        self._lock = threading.Lock()
+        self._handle_to_css: Dict[int, str] = {}
+        self._bitmap_cache: Dict[int, Dict[str, Any]] = {}
+        self._last_bitmap_hash: str = ""
         self._current_desktop_handle = None
         self._consecutive_cursor_fails = 0
 
@@ -51,10 +57,10 @@ class CursorManager:
         except Exception:
             pass
 
-    def get_cursor(self) -> str:
+    def get_cursor(self, allow_desktop_attach: bool = False) -> str:
         """Returns the current active CSS cursor name ('default', 'pointer', 'text', etc.) across Windows, macOS, and Linux."""
         if sys.platform == "win32":
-            return self._get_windows_cursor()
+            return self._get_windows_cursor(allow_desktop_attach=allow_desktop_attach)
         try:
             from host_agent.engines import get_active_os_engine
             eng = get_active_os_engine()
@@ -64,7 +70,7 @@ class CursorManager:
             pass
         return "default"
 
-    def _get_windows_cursor(self) -> str:
+    def _get_windows_cursor(self, allow_desktop_attach: bool = False) -> str:
         try:
             from ctypes import wintypes
 
@@ -100,21 +106,22 @@ class CursorManager:
 
             if not user32.GetCursorInfo(ctypes.byref(ci)):
                 self._consecutive_cursor_fails += 1
-                old_h = self._current_desktop_handle
-                hDesk = user32.OpenInputDesktop(0, False, 0x01FF)
-                if hDesk:
-                    if user32.SetThreadDesktop(hDesk):
-                        if old_h and old_h != hDesk:
+                if allow_desktop_attach:
+                    old_h = self._current_desktop_handle
+                    hDesk = user32.OpenInputDesktop(0, False, 0x01FF)
+                    if hDesk:
+                        if user32.SetThreadDesktop(hDesk):
+                            if old_h and old_h != hDesk:
+                                try:
+                                    user32.CloseDesktop(old_h)
+                                except Exception:
+                                    pass
+                            self._current_desktop_handle = hDesk
+                        else:
                             try:
-                                user32.CloseDesktop(old_h)
+                                user32.CloseDesktop(hDesk)
                             except Exception:
                                 pass
-                        self._current_desktop_handle = hDesk
-                    else:
-                        try:
-                            user32.CloseDesktop(hDesk)
-                        except Exception:
-                            pass
                 if not user32.GetCursorInfo(ctypes.byref(ci)):
                     return "default"
             else:
@@ -166,12 +173,98 @@ class CursorManager:
         except Exception:
             return "default"
 
+    def get_cursor_bitmap_payload(self) -> Optional[Dict[str, Any]]:
+        """Extracts a cached 32x32 PNG + hotspot for custom non-standard Windows cursors so the client renders at 0ms."""
+        if sys.platform != "win32" or not user32 or not gdi32:
+            return None
+        try:
+            from ctypes import wintypes
+            from PIL import Image
+
+            class POINT(ctypes.Structure):
+                _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+            class CURSORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD), ("hCursor", wintypes.HANDLE), ("ptScreenPos", POINT)]
+
+            class ICONINFO(ctypes.Structure):
+                _fields_ = [("fIcon", wintypes.BOOL), ("xHotspot", wintypes.DWORD), ("yHotspot", wintypes.DWORD), ("hbmMask", wintypes.HBITMAP), ("hbmColor", wintypes.HBITMAP)]
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG), ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG), ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD),
+                ]
+
+            ci = CURSORINFO()
+            ci.cbSize = ctypes.sizeof(CURSORINFO)
+            if not user32.GetCursorInfo(ctypes.byref(ci)) or not (ci.flags & 1) or not ci.hCursor:
+                return None
+            h = int(ci.hCursor)
+            with self._lock:
+                if h in self._handle_to_css and self._handle_to_css[h] in set(self.RES_TO_CSS.values()):
+                    return None
+                if h in self._bitmap_cache:
+                    return self._bitmap_cache[h]
+
+            ii = ICONINFO()
+            if not user32.GetIconInfo(ci.hCursor, ctypes.byref(ii)):
+                return None
+            try:
+                if not ii.hbmColor:
+                    return None
+                w, h_px = 32, 32
+                hdc = user32.GetDC(None)
+                mem_dc = gdi32.CreateCompatibleDC(hdc)
+                bmi = BITMAPINFOHEADER()
+                bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+                bmi.biWidth = w
+                bmi.biHeight = -h_px
+                bmi.biPlanes = 1
+                bmi.biBitCount = 32
+                buf = (ctypes.c_ubyte * (w * h_px * 4))()
+                try:
+                    gdi32.GetDIBits(mem_dc, ii.hbmColor, 0, h_px, buf, ctypes.byref(bmi), 0)
+                finally:
+                    gdi32.DeleteDC(mem_dc)
+                    user32.ReleaseDC(None, hdc)
+                img = Image.frombuffer("RGBA", (w, h_px), bytes(buf), "raw", "BGRA", 0, 1)
+                if img.getbbox() is None:
+                    return None
+                out = io.BytesIO()
+                img.save(out, format="PNG", optimize=True)
+                raw_png = out.getvalue()
+                digest = hashlib.sha1(raw_png).hexdigest()[:16]
+                payload = {
+                    "hash": digest,
+                    "png_b64": base64.b64encode(raw_png).decode("ascii"),
+                    "hot_x": int(ii.xHotspot),
+                    "hot_y": int(ii.yHotspot),
+                    "w": w,
+                    "h": h_px,
+                }
+                with self._lock:
+                    if len(self._bitmap_cache) >= 64:
+                        self._bitmap_cache.clear()
+                    self._bitmap_cache[h] = payload
+                return payload
+            finally:
+                if ii.hbmMask:
+                    gdi32.DeleteObject(ii.hbmMask)
+                if ii.hbmColor:
+                    gdi32.DeleteObject(ii.hbmColor)
+        except Exception:
+            return None
+
     def check_immediate(self) -> Optional[str]:
-        """Polls immediately and returns new cursor if changed, updating last_cursor."""
-        curr = self.get_cursor()
-        if curr != self.last_cursor:
-            self.last_cursor = curr
-            return curr
+        """Polls immediately on caller thread (without mutating caller's thread desktop) and returns new cursor if changed."""
+        curr = self.get_cursor(allow_desktop_attach=False)
+        with self._lock:
+            if curr != self.last_cursor:
+                self.last_cursor = curr
+                return curr
         return None
 
     def start_listener(self):
@@ -196,11 +289,14 @@ class CursorManager:
     def _loop(self):
         while self._running:
             try:
-                curr = self.get_cursor()
-                if curr != self.last_cursor:
-                    self.last_cursor = curr
-                    if self.on_cursor_change:
-                        self.on_cursor_change(curr)
+                curr = self.get_cursor(allow_desktop_attach=True)
+                changed = False
+                with self._lock:
+                    if curr != self.last_cursor:
+                        self.last_cursor = curr
+                        changed = True
+                if changed and self.on_cursor_change:
+                    self.on_cursor_change(curr)
             except Exception:
                 pass
             # Adaptive backoff: if cursor query is failing (screen locked/off), back off to 500ms

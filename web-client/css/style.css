@@ -8687,8 +8687,8 @@ body.is-desktop-app .desktop-titlebar {
   animation: pulse-tunnel 1.2s infinite;
 }
 .tunnel-dot--running {
-  background: #22c55e;
-  box-shadow: 0 0 10px #22c55e;
+  background: var(--accent);
+  box-shadow: 0 0 10px var(--accent);
 }
 .tunnel-dot--failed {
   background: #ef4444;
@@ -8710,6 +8710,91 @@ body.is-desktop-app .desktop-titlebar {
   flex-shrink: 0;
   border: 1px solid oklch(var(--acc) / 0.25);
 }
+.remote-rtp-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 1;
+  background: #000;
+}
+.remote-rtp-video.hidden {
+  display: none !important;
+}
+
+/* Prevent duplicate desktop titlebars in PyWebView */
+body.is-desktop-shell #desktopWinControls {
+  display: none !important;
+}
+
+/* Zero-Native-Inputs: Custom Ambient Checkboxes for Download Adv & Online Editor */
+.dl-adv-check input[type="checkbox"],
+.editor-wrap-toggle input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(15, 23, 36, 0.78);
+  cursor: pointer;
+  position: relative;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+.dl-adv-check input[type="checkbox"]:checked,
+.editor-wrap-toggle input[type="checkbox"]:checked {
+  border-color: var(--accent);
+  background: oklch(var(--acc) / 0.22);
+  box-shadow: 0 0 0 1px var(--accent), 0 0 10px -2px oklch(var(--acc) / 0.55);
+}
+.dl-adv-check input[type="checkbox"]:checked::after,
+.editor-wrap-toggle input[type="checkbox"]:checked::after {
+  content: "";
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid var(--accent);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+/* Custom Dropdown Chevron for standalone select.instrument-input */
+#auditActionFilter,
+#dlAdvQuality,
+#dlAdvStreamMode {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2383E8AC' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  padding-right: 30px;
+}
+
+/* Mobile 44x44px Touch Target Expanders (Apple HIG & WCAG 2.5.5) */
+@media (max-width: 900px), (pointer: coarse) {
+  .tile-btn-action,
+  .session-tab-close,
+  .session-tab-btn,
+  .btn-edit-device-meta,
+  .btn-manage-sessions {
+    position: relative;
+  }
+  .tile-btn-action::after,
+  .session-tab-close::after,
+  .session-tab-btn::after,
+  .btn-edit-device-meta::after,
+  .btn-manage-sessions::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
 /* Cloudflare Quick Tunnel Ambient Modal (SSOT Law 1, 2, 21) */
 #modalTunnel .modal-card,
 #tunnelCard {

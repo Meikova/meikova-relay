@@ -57,10 +57,11 @@ function encodeMaskedFrame(data, opcode = 0x01) {
 }
 
 class WebSocket extends EventEmitter {
-  constructor(urlOrSocket, isServer = false) {
+  constructor(urlOrSocket, isServer = false, maxPayload = 32 * 1024 * 1024) {
     super();
     this.readyState = isServer ? WebSocket.OPEN : WebSocket.CONNECTING;
     this._isServer = isServer;
+    this._maxPayload = maxPayload;
     this._buffer = Buffer.alloc(0);
     this._fragments = [];
     this._fragOpcode = 0;
@@ -78,6 +79,11 @@ class WebSocket extends EventEmitter {
     try { socket.setNoDelay(true); } catch (_) {}
 
     socket.on('data', (chunk) => {
+      if ((this._buffer.length + chunk.length) > this._maxPayload) {
+        try { this.close(1009, 'Payload Too Large'); } catch (_) {}
+        try { socket.destroy(); } catch (_) {}
+        return;
+      }
       this._buffer = Buffer.concat([this._buffer, chunk]);
       this._parseFrames();
     });

@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.7.0';
+    const PWA_VER = '1.8.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -4704,6 +4704,23 @@
     if (audioContext && audioContext.state !== 'closed') {
       try { audioContext.suspend(); } catch {}
     }
+    nextAudioScheduledTime = 0;
+    if (audioWorkletNode && audioWorkletNode.port) {
+      try { audioWorkletNode.port.postMessage({ type: 'reset' }); } catch (_) {}
+    }
+    if (opusAudioDecoder) {
+      try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
+      opusAudioDecoder = null;
+    }
+    const rvEl = document.getElementById('remoteVideo');
+    if (rvEl) {
+      try { rvEl.srcObject = null; } catch (_) {}
+      rvEl.classList.add('hidden');
+    }
+    if (lastDecodedBitmap) {
+      closeSurfaceObject(lastDecodedBitmap);
+      lastDecodedBitmap = null;
+    }
     if (pingIntervalId) clearInterval(pingIntervalId);
     hasCompletedInitialSync = false;
     closeWebRTCPeer();
@@ -4964,27 +4981,45 @@
   } catch (_) {}
 
   let _cachedWebCodecsCaps = null;
+  let _cachedServerIceServers = null;
+  async function fetchServerIceServers() {
+    if (_cachedServerIceServers) return _cachedServerIceServers;
+    try {
+      const resp = await fetch('/api/ice-config', { credentials: 'same-origin' });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          _cachedServerIceServers = data.iceServers;
+          return _cachedServerIceServers;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
   async function detectWebCodecsCapabilities() {
     if (_cachedWebCodecsCaps) return _cachedWebCodecsCaps;
-    const result = { h264: false, vp8: false };
-    if (typeof VideoDecoder !== 'function' || typeof VideoDecoder.isConfigSupported !== 'function') {
-      _cachedWebCodecsCaps = result;
-      return result;
+    const result = { h264: false, vp8: false, hevc: false, audioOpus: false };
+    if (typeof VideoDecoder === 'function' && typeof VideoDecoder.isConfigSupported === 'function') {
+      try {
+        const h264Res = await VideoDecoder.isConfigSupported({ codec: 'avc1.42C028', optimizeForLatency: true });
+        result.h264 = Boolean(h264Res && h264Res.supported);
+      } catch (_) {}
+      try {
+        const vp8Res = await VideoDecoder.isConfigSupported({ codec: 'vp8', optimizeForLatency: true });
+        result.vp8 = Boolean(vp8Res && vp8Res.supported);
+      } catch (_) {}
+      try {
+        const hevcRes = await VideoDecoder.isConfigSupported({ codec: 'hev1.1.6.L120.90', optimizeForLatency: true });
+        result.hevc = Boolean(hevcRes && hevcRes.supported);
+      } catch (_) {}
     }
-    try {
-      const h264Res = await VideoDecoder.isConfigSupported({
-        codec: 'avc1.42C028',
-        optimizeForLatency: true,
-      });
-      result.h264 = Boolean(h264Res && h264Res.supported);
-    } catch (_) {}
-    try {
-      const vp8Res = await VideoDecoder.isConfigSupported({
-        codec: 'vp8',
-        optimizeForLatency: true,
-      });
-      result.vp8 = Boolean(vp8Res && vp8Res.supported);
-    } catch (_) {}
+    if (typeof AudioDecoder === 'function' && typeof AudioDecoder.isConfigSupported === 'function') {
+      try {
+        const opusRes = await AudioDecoder.isConfigSupported({ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 });
+        result.audioOpus = Boolean(opusRes && opusRes.supported);
+      } catch (_) {}
+    }
     _cachedWebCodecsCaps = result;
     return result;
   }
@@ -5009,9 +5044,10 @@
       if (!silent) showToast(t('toast.not_connected'), 'info');
       return;
     }
-    const [cap, wcCaps] = await Promise.all([
+    const [cap, wcCaps, serverIce] = await Promise.all([
       detectClientDisplayCapabilities(),
       detectWebCodecsCapabilities(),
+      fetchServerIceServers(),
     ]);
     if (!silent) {
       showToast(t('toast.screen_analyzing', { info: `${cap.screenW}x${cap.screenH} @ ${cap.estHz}Hz` }), 'info');
@@ -5025,12 +5061,17 @@
       viewport_w: cap.viewW,
       viewport_h: cap.viewH,
       is_mobile: cap.isMobileDevice,
+      ice_servers: serverIce || undefined,
       capabilities: {
         delta_rects: true,
         native_cursor: !cap.isMobileDevice,
         webcodecs_h264: Boolean(wcCaps.h264),
         webcodecs_vp8: Boolean(wcCaps.vp8),
-        webrtc_p2p: typeof RTCPeerConnection === 'function'
+        webcodecs_hevc: Boolean(wcCaps.hevc),
+        webrtc_p2p: typeof RTCPeerConnection === 'function',
+        webrtc_rtp: typeof RTCPeerConnection === 'function' && Boolean(document.getElementById('remoteVideo')),
+        audio_opus: Boolean(wcCaps.audioOpus),
+        binary_input: true
       }
     };
     if (hasExplicitFpsOverride) {
@@ -5105,6 +5146,7 @@
 
   let p2pPeerConnection = null;
   let webrtcMediaChannel = null;
+  let webrtcRelMediaChannel = null;
   let webrtcCtrlChannel = null;
   const p2pFragmentMap = new Map();
 
@@ -5113,6 +5155,36 @@
   let videoDecoderAwaitingKf = true;
   let videoDecoderBroken = false;
   let lastVideoKfReqMs = 0;
+
+  const _mki1Scratch = new ArrayBuffer(14);
+  const _mki1View = new DataView(_mki1Scratch);
+  _mki1View.setUint8(0, 0x4D); // M
+  _mki1View.setUint8(1, 0x4B); // K
+  _mki1View.setUint8(2, 0x49); // I
+  _mki1View.setUint8(3, 0x31); // 1
+
+  function sendBinaryInput(evCode, flagsBtn, nx = 0, ny = 0, dx = 0, dy = 0) {
+    _mki1View.setUint8(4, evCode & 0xFF);
+    _mki1View.setUint8(5, flagsBtn & 0xFF);
+    _mki1View.setUint16(6, Math.max(0, Math.min(65535, Math.round(nx * 65535))), false);
+    _mki1View.setUint16(8, Math.max(0, Math.min(65535, Math.round(ny * 65535))), false);
+    _mki1View.setInt16(10, Math.max(-32768, Math.min(32767, Math.round(dx))), false);
+    _mki1View.setInt16(12, Math.max(-32768, Math.min(32767, Math.round(dy))), false);
+    const packet = _mki1Scratch.slice(0);
+    if (webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open') {
+      try {
+        webrtcCtrlChannel.send(packet);
+        return true;
+      } catch (_) {}
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(packet);
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
 
   function sendFastControl(payloadObj) {
     if (!payloadObj) return false;
@@ -5288,7 +5360,11 @@
         if (grp && grp.decoded) grp.decoded.forEach(closeSurfaceObject);
       }
     }
-    scheduleVSyncPaint(incrementAck);
+    // Send frame_ack immediately on decode completion (decoupled from 16.6ms rAF wait!)
+    if (incrementAck) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+    }
+    scheduleVSyncPaint(false);
   }
 
   function resetVideoDecoderState() {
@@ -5426,6 +5502,10 @@
       try { webrtcMediaChannel.close(); } catch (_) {}
       webrtcMediaChannel = null;
     }
+    if (webrtcRelMediaChannel) {
+      try { webrtcRelMediaChannel.close(); } catch (_) {}
+      webrtcRelMediaChannel = null;
+    }
     if (webrtcCtrlChannel) {
       try { webrtcCtrlChannel.close(); } catch (_) {}
       webrtcCtrlChannel = null;
@@ -5433,6 +5513,11 @@
     if (p2pPeerConnection) {
       try { p2pPeerConnection.close(); } catch (_) {}
       p2pPeerConnection = null;
+    }
+    const rvEl = document.getElementById('remoteVideo');
+    if (rvEl) {
+      try { rvEl.srcObject = null; } catch (_) {}
+      rvEl.classList.add('hidden');
     }
   }
 
@@ -5518,13 +5603,32 @@
         }
       };
 
+      pc.ontrack = (ev) => {
+        const rvEl = document.getElementById('remoteVideo');
+        if (rvEl && ev.streams && ev.streams[0]) {
+          rvEl.srcObject = ev.streams[0];
+          rvEl.classList.remove('hidden');
+          rvEl.play().catch(() => {});
+          updateTransportBadge('p2p', 'RTP');
+          if (!remoteOverlaysHiddenAfterFrame) {
+            remoteOverlaysHiddenAfterFrame = true;
+            syncRemoteStageOverlays();
+          }
+        }
+      };
+
       pc.onconnectionstatechange = () => {
         const st = pc.connectionState;
         if (st === 'connected') {
           updateTransportBadge('p2p', activeVideoCodecLabel);
         } else if (st === 'failed' || st === 'closed' || st === 'disconnected') {
           updateTransportBadge('relay', activeVideoCodecLabel);
-          if (st === 'failed' || st === 'closed') closeWebRTCPeer();
+          if (st === 'failed' || st === 'closed') {
+            closeWebRTCPeer();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              try { ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() })); } catch (_) {}
+            }
+          }
         }
       };
 
@@ -5535,6 +5639,9 @@
           webrtcMediaChannel = ch;
           ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
           ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
+          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+        } else if (ch.label === 'rtc_media_rel') {
+          webrtcRelMediaChannel = ch;
           ch.onmessage = (e) => handleP2PDataMessage(e.data);
         } else if (ch.label === 'rtc_ctrl') {
           webrtcCtrlChannel = ch;
@@ -5676,7 +5783,18 @@
       setNetworkSyncOverlay(false);
     }
 
-    // Fast-Path for MKV1 Inter-Frame Video Stream (H.264/VP8 -> WebCodecs VideoDecoder + VSync)
+    // Fast-Path for MKA1 Binary Opus Audio Stream (32-48 kbps -> WebCodecs AudioDecoder -> AudioWorklet ring buffer)
+    if (data instanceof ArrayBuffer && frameSize >= 8) {
+      const hdrA = new Uint8Array(data, 0, 4);
+      if (hdrA[0] === 0x4D && hdrA[1] === 0x4B && hdrA[2] === 0x41 && hdrA[3] === 0x31) {
+        if (typeof handleMKA1OpusPacket === 'function') {
+          handleMKA1OpusPacket(data);
+        }
+        return;
+      }
+    }
+
+    // Fast-Path for MKV1 Inter-Frame Video Stream (H.264/HEVC/VP8 -> WebCodecs VideoDecoder + VSync)
     if (data instanceof ArrayBuffer && frameSize >= 14) {
       const hdr = new Uint8Array(data, 0, 4);
       if (hdr[0] === 0x4D && hdr[1] === 0x4B && hdr[2] === 0x56 && hdr[3] === 0x31) {
@@ -7173,11 +7291,8 @@
     lastSentMouseX = coords.x;
     lastSentMouseY = coords.y;
     lastMove = performance.now();
-    sendFastControl({
-      type: 'mouse_move',
-      x: coords.x,
-      y: coords.y
-    });
+    // 14-byte MKI1 compact binary mouse move (5x smaller than JSON, zero JSON parse overhead)
+    sendBinaryInput(1, 0, coords.x, coords.y, 0, 0);
   }
 
   remoteCanvas.addEventListener('mousemove', (e) => {
@@ -7190,7 +7305,8 @@
     }
 
     const now = performance.now();
-    const minInterval = (ws && ws.bufferedAmount > 64 * 1024) ? 33 : 16; // ~62Hz normal, ~30Hz if outbound WS buffered
+    const isP2POpen = Boolean(webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open');
+    const minInterval = isP2POpen ? 8 : ((ws && ws.bufferedAmount > 64 * 1024) ? 28 : 12); // 120Hz P2P, ~83Hz clean WS, ~35Hz congested
     if (now - lastMove >= minInterval) {
       pendingMouseMoveCoords = null;
       if (mouseMoveTrailingTimer) {
@@ -7637,11 +7753,15 @@
     URL.revokeObjectURL(url);
   }
 
-  // --- LIVE AUDIO STREAMING ENGINE (WASAPI LOOPBACK -> WEB AUDIO) ---
+  // --- LIVE AUDIO STREAMING ENGINE (WASAPI/OPUS -> AUDIOWORKLET RING BUFFER) ---
   let isAudioStreaming = false;
   let hostHasAudioOutput = true;
   let hasAutoEnabledAudio = false;
   let audioContext = null;
+  let audioWorkletNode = null;
+  let audioWorkletLoading = false;
+  let opusAudioDecoder = null;
+  let opusDecodeTimestamp = 0;
   let nextAudioScheduledTime = 0;
 
   function initAudioContext() {
@@ -7651,7 +7771,153 @@
     if (audioContext.state === 'suspended') {
       audioContext.resume().catch(() => {});
     }
+    if (!audioWorkletNode && !audioWorkletLoading && audioContext.audioWorklet) {
+      audioWorkletLoading = true;
+      const workletSrc = `
+class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.capacity = 48000;
+    this.left = new Float32Array(this.capacity);
+    this.right = new Float32Array(this.capacity);
+    this.writePos = 0;
+    this.readPos = 0;
+    this.available = 0;
+    this.maxTargetFrames = Math.floor(48000 * 0.14);
+    this.lastL = 0;
+    this.lastR = 0;
+    this.port.onmessage = (ev) => {
+      const msg = ev.data;
+      if (!msg) return;
+      if (msg.type === 'reset') {
+        this.writePos = this.readPos = this.available = 0;
+        this.lastL = this.lastR = 0;
+        return;
+      }
+      if (msg.type === 'pcm_f32' && msg.left) {
+        const l = msg.left;
+        const r = msg.right || msg.left;
+        const n = l.length;
+        if (this.available + n > this.maxTargetFrames) {
+          const drop = Math.min(this.available, (this.available + n) - Math.floor(48000 * 0.045));
+          this.readPos = (this.readPos + drop) % this.capacity;
+          this.available -= drop;
+        }
+        for (let i = 0; i < n; i++) {
+          this.left[this.writePos] = l[i];
+          this.right[this.writePos] = r[i];
+          this.writePos = (this.writePos + 1) % this.capacity;
+        }
+        this.available = Math.min(this.capacity, this.available + n);
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0];
+    if (!out || out.length === 0) return true;
+    const outL = out[0];
+    const outR = out[1] || out[0];
+    const n = outL.length;
+    if (this.available >= n) {
+      for (let i = 0; i < n; i++) {
+        const l = this.left[this.readPos];
+        const r = this.right[this.readPos];
+        outL[i] = l;
+        if (outR !== outL) outR[i] = r;
+        this.readPos = (this.readPos + 1) % this.capacity;
+        this.lastL = l;
+        this.lastR = r;
+      }
+      this.available -= n;
+    } else {
+      let i = 0;
+      for (; i < this.available; i++) {
+        const l = this.left[this.readPos];
+        const r = this.right[this.readPos];
+        outL[i] = l;
+        if (outR !== outL) outR[i] = r;
+        this.readPos = (this.readPos + 1) % this.capacity;
+        this.lastL = l;
+        this.lastR = r;
+      }
+      this.available = 0;
+      for (; i < n; i++) {
+        this.lastL *= 0.92;
+        this.lastR *= 0.92;
+        outL[i] = this.lastL;
+        if (outR !== outL) outR[i] = this.lastR;
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
+`;
+      const workletBlobUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+      audioContext.audioWorklet.addModule(workletBlobUrl).then(() => {
+        if (!audioContext || audioContext.state === 'closed') return;
+        audioWorkletNode = new AudioWorkletNode(audioContext, 'meikova-audio-ring', {
+          outputChannelCount: [2]
+        });
+        audioWorkletNode.connect(audioContext.destination);
+      }).catch(() => {
+        audioWorkletNode = null;
+      }).finally(() => {
+        try { URL.revokeObjectURL(workletBlobUrl); } catch (_) { }
+        audioWorkletLoading = false;
+      });
+    }
     return audioContext;
+  }
+
+  function pushFloatAudioToWorklet(leftF32, rightF32) {
+    if (audioWorkletNode && audioWorkletNode.port) {
+      audioWorkletNode.port.postMessage({ type: 'pcm_f32', left: leftF32, right: rightF32 || leftF32 });
+      return true;
+    }
+    return false;
+  }
+
+  function handleMKA1OpusPacket(arrayBuf) {
+    if (!isAudioStreaming || typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') return;
+    const dv = new DataView(arrayBuf);
+    const rate = dv.getUint16(4, false) || 48000;
+    const ch = dv.getUint8(6) || 2;
+    const payload = new Uint8Array(arrayBuf, 7);
+    if (!payload.byteLength) return;
+    initAudioContext();
+    if (!opusAudioDecoder || opusAudioDecoder.state === 'closed') {
+      try {
+        opusAudioDecoder = new AudioDecoder({
+          output: (audioData) => {
+            try {
+              const frames = audioData.numberOfFrames;
+              const left = new Float32Array(frames);
+              const right = new Float32Array(frames);
+              audioData.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
+              if (audioData.numberOfChannels > 1) {
+                audioData.copyTo(right, { planeIndex: 1, format: 'f32-planar' });
+              } else {
+                right.set(left);
+              }
+              pushFloatAudioToWorklet(left, right);
+            } catch (_) {}
+            try { audioData.close(); } catch (_) {}
+          },
+          error: () => {
+            opusAudioDecoder = null;
+          }
+        });
+        opusAudioDecoder.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: ch });
+      } catch (_) {
+        opusAudioDecoder = null;
+        return;
+      }
+    }
+    try {
+      opusDecodeTimestamp += 20000;
+      opusAudioDecoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: opusDecodeTimestamp, data: payload }));
+    } catch (_) {}
   }
 
   function playPcmAudioChunk(pcm16Bytes, sampleRate = 48000, channels = 2) {
@@ -7661,16 +7927,27 @@
       ctx.resume().catch(() => {});
     }
 
+    const byteOffset = (pcm16Bytes instanceof ArrayBuffer) ? 0 : (pcm16Bytes.byteOffset || 0);
     const byteLen = pcm16Bytes.byteLength || (pcm16Bytes.buffer ? pcm16Bytes.buffer.byteLength : 0);
     const safeLen = byteLen - (byteLen % 2);
     if (safeLen <= 0) return;
     const buffer = (pcm16Bytes instanceof ArrayBuffer) ? pcm16Bytes : pcm16Bytes.buffer;
-    const int16Array = new Int16Array(buffer, 0, safeLen / 2);
+    const int16Array = new Int16Array(buffer, byteOffset, safeLen / 2);
     const numFrames = Math.floor(int16Array.length / channels);
     if (numFrames <= 0) return;
 
-    const audioBuf = ctx.createBuffer(channels, numFrames, sampleRate);
+    if (audioWorkletNode && audioWorkletNode.port) {
+      const left = new Float32Array(numFrames);
+      const right = new Float32Array(numFrames);
+      for (let i = 0; i < numFrames; i++) {
+        left[i] = int16Array[i * channels] / 32768.0;
+        right[i] = int16Array[i * channels + (channels > 1 ? 1 : 0)] / 32768.0;
+      }
+      pushFloatAudioToWorklet(left, right);
+      return;
+    }
 
+    const audioBuf = ctx.createBuffer(channels, numFrames, sampleRate);
     for (let ch = 0; ch < channels; ch++) {
       const channelData = audioBuf.getChannelData(ch);
       for (let i = 0; i < numFrames; i++) {
@@ -7683,8 +7960,8 @@
     source.connect(ctx.destination);
 
     const now = ctx.currentTime;
-    if (nextAudioScheduledTime < now || nextAudioScheduledTime > now + 0.3) {
-      nextAudioScheduledTime = now + 0.025; // 25ms jitter buffer
+    if (nextAudioScheduledTime < now || nextAudioScheduledTime > now + 0.18) {
+      nextAudioScheduledTime = now + 0.025;
     }
 
     source.start(nextAudioScheduledTime);
@@ -8083,19 +8360,22 @@
       return;
     }
 
+    // Guard against duplicate raw keys during OS IME composition (macOS Telex, Windows IME, Linux IBus/Fcitx)
+    if (e.isComposing || e.keyCode === 229) {
+      return;
+    }
+
     // Intercept printable Unicode diacritics & synthetic IME/Unikey replacement keys:
-    // Unikey synthesizes Backspaces then injects replacement characters like â, đ, ê, ơ, ư, etc.
-    // In browser, these synthetic keys have charCode > 127 or unmapped/empty e.code ('', 'Unidentified', 'Process')
     if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key && e.key.length === 1) {
       const charCode = e.key.charCodeAt(0);
       const isUnicodeDiacritic = charCode > 127;
       const isSyntheticIME = (!e.code || e.code === 'Unidentified' || e.code === 'Process');
       if (isUnicodeDiacritic || isSyntheticIME) {
         markInteractiveInputSent();
-        ws.send(JSON.stringify({
+        sendFastControl({
           type: 'text_input',
           text: e.key
-        }));
+        });
         return;
       }
     }
@@ -8122,6 +8402,10 @@
     const activeEl = document.activeElement;
     const tag = activeEl ? activeEl.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (activeEl && activeEl.isContentEditable)) {
+      return;
+    }
+
+    if (e.isComposing || e.keyCode === 229) {
       return;
     }
 
@@ -8153,8 +8437,9 @@
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (activeEl && activeEl.isContentEditable)) {
       return;
     }
-    if (e.data && ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'text_input', text: e.data }));
+    if (e.data) {
+      markInteractiveInputSent();
+      sendFastControl({ type: 'text_input', text: e.data });
     }
   });
 
@@ -11739,10 +12024,9 @@
     }
 
     if (relayClientQr) {
+      // Zero external QR dependency (OWASP A10 / Air-gapped): server /api/qr renders offline SVG locally
       relayClientQr.src = `/api/qr?data=${encodeURIComponent(displayUrl)}`;
-      relayClientQr.onerror = () => {
-        relayClientQr.src = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(displayUrl)}`;
-      };
+      relayClientQr.onerror = null;
     }
 
     const setupBatUrl = buildHostDownloadUrl('setup.bat', { baseUrl: displayUrl, account: accountName, userId, relay: relayWs });
@@ -12018,7 +12302,7 @@
             tunnelLatencyText.textContent = `${st.latencyMs} ms`;
             if (tunnelLatencyDot) {
               if (st.latencyMs < 60) {
-                tunnelLatencyDot.style.background = '#22C55E';
+                tunnelLatencyDot.style.background = 'var(--accent)';
               } else if (st.latencyMs < 120) {
                 tunnelLatencyDot.style.background = '#F59E0B';
               } else {
@@ -12939,10 +13223,8 @@
 function initDesktopTitlebar() {
   const isDesktopEnv = () => {
     try {
-      const params = new URLSearchParams(window.location.search);
       return (
         typeof window.pywebview !== 'undefined' ||
-        params.get('platform') === 'desktop' ||
         window.isDesktopShell === true
       );
     } catch (_) {
@@ -13007,8 +13289,12 @@ function initDesktopTitlebar() {
       };
       titlebar.onmousedown = (e) => {
         if (e.target.closest('.desktop-titlebar__controls')) return;
-        if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.start_drag === 'function') {
-          window.pywebview.api.start_drag();
+        if (window.pywebview && window.pywebview.api) {
+          if (typeof window.pywebview.api.start_drag === 'function') {
+            window.pywebview.api.start_drag();
+          } else if (typeof window.pywebview.api.drag_window === 'function') {
+            window.pywebview.api.drag_window();
+          }
         }
       };
     }

@@ -2,6 +2,7 @@
   "name": "Meikova Relay",
   "short_name": "Meikova Relay",
   "description": "High-performance ambient instrument remote desktop platform",
+  "id": "/",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -87,8 +87,20 @@ class SecurityShield {
       await new Promise((resolve) => setTimeout(resolve, 5));
       return;
     }
-    const delay = minMs + Math.floor(Math.random() * maxJitter);
+    const delay = minMs + crypto.randomInt(0, Math.max(1, maxJitter));
     await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+
+  async progressiveDelay(strikeCount = 1) {
+    if (process.env.NODE_ENV === 'test' || process.env.MEIKOVA_TEST_MODE === '1') {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return;
+    }
+    const table = [0, 0, 100, 250, 500];
+    const ms = table[Math.min(table.length - 1, Math.max(0, strikeCount))] || 0;
+    if (ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
   }
 
   // --- 3. CRYPTOGRAPHIC HOST SECRET PROOF ---

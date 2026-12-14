@@ -36,6 +36,8 @@ for _p in [str(_root_dir), str(_current_dir)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+APP_VERSION = "1.8.0"
+
 # Configure logging
 logging.basicConfig(
     level=logging.INFO,
@@ -707,7 +709,7 @@ class ClientTray:
         item_pad = Padding(4, 5, 4, 5)
 
         # 1. Header (Branding, Disabled)
-        header = ToolStripMenuItem("MEIKOVA RELAY // v1.7.0")
+        header = ToolStripMenuItem("MEIKOVA RELAY // v1.8.0")
         header.Enabled = False
         header.Font = font_bold
         header.Padding = Padding(4, 6, 4, 6)
@@ -849,7 +851,7 @@ class ClientTray:
 
             auto_on = is_autostart_enabled()
             menu = pystray.Menu(
-                pystray.MenuItem("MEIKOVA RELAY // v1.7.0", None, enabled=False),
+                pystray.MenuItem("MEIKOVA RELAY // v1.8.0", None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Mở Meikova Relay", on_show, default=True),
                 pystray.MenuItem("Mở trên trình duyệt Web", on_web),
@@ -1168,9 +1170,24 @@ def main(argv=None):
 
     window.events.closing += on_closing
 
-    # Start Edge WebView2
+    # Start Edge WebView2 with GPU Hardware Acceleration & persistent profile storage
+    if sys.platform == "win32":
+        os.environ.setdefault(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-accelerated-video-decode "
+            "--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling",
+        )
+    webview_profile_dir = str(get_client_data_dir() / "webview_profile")
     try:
-        webview.start(debug=args.debug, icon=icon_str)
+        try:
+            webview.start(
+                debug=args.debug,
+                icon=icon_str,
+                private_mode=False,
+                storage_path=webview_profile_dir,
+            )
+        except TypeError:
+            webview.start(debug=args.debug, icon=icon_str)
     finally:
         embedded_server.stop_local_relay()
         tray.stop()

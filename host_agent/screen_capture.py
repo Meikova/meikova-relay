@@ -598,6 +598,8 @@ class ScreenCapture:
         self._last_change_ts: float = 0.0
         self._last_raw_frame_arr = None
         self._last_raw_frame_dims: Optional[Tuple[int, int]] = None
+        self.wan_congested: bool = False
+        self.idle_refinement_max_bytes: Optional[int] = None
         self._dxgi_disabled_until: float = 0.0
         self._last_dxcam_bgra = None
         self._prev_bgra_ref: Optional[Any] = None
@@ -855,16 +857,25 @@ class ScreenCapture:
                 prefer_h264=bool(getattr(self, "prefer_h264", True)),
                 prefer_vp8=bool(getattr(self, "prefer_vp8", True)),
                 bitrate_kbps=int(getattr(self, "video_bitrate_kbps", 5500) or 5500),
+                prefer_hevc=bool(getattr(self, "prefer_hevc", False)),
             )
             if not enc.available:
                 return None
             self.video_encoder = enc
         return self.video_encoder
 
-    def set_video_codec_enabled(self, enabled: bool, prefer_h264: bool = True, prefer_vp8: bool = True, bitrate_kbps: int = 5500):
-        """Configures hybrid H.264/VP8 inter-frame streaming cleanly with fallback to MJPEG/MKD1."""
+    def set_video_codec_enabled(
+        self,
+        enabled: bool,
+        prefer_h264: bool = True,
+        prefer_vp8: bool = True,
+        bitrate_kbps: int = 5500,
+        prefer_hevc: bool = False,
+    ):
+        """Configures hybrid H.264/HEVC/VP8 inter-frame streaming cleanly with fallback to MJPEG/MKD1."""
         self.prefer_h264 = bool(prefer_h264)
         self.prefer_vp8 = bool(prefer_vp8)
+        self.prefer_hevc = bool(prefer_hevc)
         self.video_bitrate_kbps = max(800, min(30000, int(bitrate_kbps or 5500)))
         want = bool(enabled) and (AdaptiveVideoEncoder is not None)
         if not want:
@@ -879,6 +890,7 @@ class ScreenCapture:
             if self.video_encoder is not None:
                 self.video_encoder.prefer_h264 = self.prefer_h264
                 self.video_encoder.prefer_vp8 = self.prefer_vp8
+                self.video_encoder.prefer_hevc = self.prefer_hevc
                 self.video_encoder.set_bitrate_kbps(self.video_bitrate_kbps)
                 self.video_encoder.request_keyframe()
 
@@ -894,9 +906,17 @@ class ScreenCapture:
         if self.video_encoder is not None:
             self.video_encoder.request_keyframe()
 
-    def maybe_encode_crisp_idle_frame(self, idle_after_sec: float = 0.12) -> Optional[bytes]:
-        """Upgrades the latest stationary frame to lossless-clarity 4:4:4 Q92+ JPEG once motion pauses >= 120ms."""
+    def get_latest_raw_frame(self):
+        """Returns latest captured BGRA numpy array & (width, height) for zero-copy WebRTC RTP VideoStreamTrack."""
+        with self._ref_lock:
+            return self._last_raw_frame_arr, self._last_raw_frame_dims
+
+    def maybe_encode_crisp_idle_frame(self, idle_after_sec: float = 0.12, max_bytes: Optional[int] = None) -> Optional[bytes]:
+        """When video/4:2:0 motion pauses for >= idle_after_sec, emits ONE crisp 4:4:4 Q92+ frame
+        so text, IDE fonts, and vector graphics lock to lossless-like clarity without blocking WAN links."""
         if getattr(self, "_last_frame_crisp_refined", True) or getattr(self, "grayscale", False):
+            return None
+        if max_bytes is not None and getattr(self, "wan_congested", False):
             return None
         now = time.perf_counter()
         if (now - float(getattr(self, "_last_change_ts", 0.0) or 0.0)) < float(idle_after_sec):
@@ -928,6 +948,10 @@ class ScreenCapture:
                 self.quality, self.subsampling = orig_q, orig_sub
 
         if encoded:
+            if max_bytes is not None and len(encoded) > max_bytes:
+                # Avoid stalling WAN/Cloudflare HTTP/2 links with huge 500KB-1.2MB full-screen JPEGs
+                self._last_frame_crisp_refined = True
+                return None
             self._last_encoded_frame = encoded
             self._last_encoded_seq += 1
             self._last_frame_crisp_refined = True
@@ -1093,7 +1117,10 @@ class ScreenCapture:
                 frame_changed = (self._last_encoded_seq != prev_seq)
                 if not frame_changed and not getattr(self, "_last_frame_crisp_refined", True):
                     try:
-                        refined = self.maybe_encode_crisp_idle_frame(idle_after_sec=0.12)
+                        refined = self.maybe_encode_crisp_idle_frame(
+                            idle_after_sec=0.35,
+                            max_bytes=getattr(self, "idle_refinement_max_bytes", None),
+                        )
                         if refined:
                             frame_changed = True
                             cb = self._on_frame_ready_cb
@@ -1410,6 +1437,24 @@ class ScreenCapture:
                 self._last_raw_frame_arr = curr_arr
                 self._last_raw_frame_dims = (out_w, out_h)
 
+            # Continuous Video Fast-Path: when already streaming smooth MKV1 H.264/VP8/HEVC motion,
+            # bypass expensive 14.7MB CPU tile diffing & full-frame .copy() per frame!
+            if video_enabled and self._last_frame_was_video and not force_full:
+                v_enc = self._get_video_encoder()
+                if v_enc is not None:
+                    mkv_pkt = v_enc.encode_bgra(
+                        curr_arr,
+                        out_w,
+                        out_h,
+                        force_keyframe=bool(self._force_video_keyframe),
+                    )
+                    if mkv_pkt:
+                        self._force_video_keyframe = False
+                        self._last_frame_was_video = True
+                        self._last_frame_crisp_refined = False
+                        self._last_change_ts = time.perf_counter()
+                        return mkv_pkt
+
             can_delta = (
                 not force_full
                 and prev_ref is not None
@@ -1725,19 +1770,20 @@ class ScreenCapture:
             now = time.perf_counter()
             is_input_active = now < getattr(self, "_input_dirty_until", 0.0)
 
-            # Tier 1A (Windows GPU DXGI Desktop Duplication via bettercam/dxcam when single-monitor + native cursor mode)
+            # Tier 1A (Windows GPU DXGI Desktop Duplication via bettercam/dxcam on single-monitor OR selected monitor in multi-monitor setups)
             enc_mode = str(getattr(self, "encoder_mode", "auto") or "auto").lower()
+            dxgi_single_target = (len(self.monitors) == 1) or (self.active_monitor_id >= 1)
             try_dxgi = (
                 sys.platform == "win32"
                 and dxcam_lib is not None
-                and self.active_monitor_id in (0, 1)
-                and len(self.monitors) == 1
+                and dxgi_single_target
                 and enc_mode in ("auto", "dxcam", "dxgi")
                 and now >= float(getattr(self, "_dxgi_disabled_until", 0.0) or 0.0)
                 and (enc_mode in ("dxcam", "dxgi") or bool(getattr(self, "suppress_standard_cursor", False)))
             )
             if try_dxgi:
-                cam = self._get_thread_dxcam(0)
+                dxgi_idx = max(0, self.active_monitor_id - 1) if self.active_monitor_id >= 1 else 0
+                cam = self._get_thread_dxcam(dxgi_idx)
                 if cam is not None:
                     try:
                         frame_arr = cam.grab()

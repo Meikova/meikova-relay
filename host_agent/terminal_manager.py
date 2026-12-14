@@ -132,9 +132,29 @@ class TerminalManager:
             except Exception:
                 break
 
+    def resize(self, cols: int = 120, rows: int = 36):
+        """Resizes active PTY terminal window when POSIX PTY is attached."""
+        pty_fd = getattr(self, "_pty_master_fd", None)
+        if pty_fd is not None and sys.platform != "win32":
+            try:
+                import fcntl
+                import struct
+                import termios
+                winsize = struct.pack("HHHH", max(10, int(rows)), max(20, int(cols)), 0, 0)
+                fcntl.ioctl(pty_fd, termios.TIOCSWINSZ, winsize)
+            except Exception:
+                pass
+
     def send_input(self, text: str):
         if not self._running or not self.process:
             self.start()
+        if text == "\x03" and self.process:
+            try:
+                import signal
+                self.process.send_signal(signal.CTRL_C_EVENT if os.name == "nt" else signal.SIGINT)
+                return
+            except Exception:
+                pass
         if self.process and self.process.stdin:
             try:
                 cmd = text.strip()

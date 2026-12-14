@@ -24,6 +24,7 @@ import logging
 import struct
 import sys
 import threading
+import time
 from fractions import Fraction
 from typing import Dict, List, Optional, Tuple
 
@@ -47,6 +48,7 @@ logger = logging.getLogger("MeikovaVideoEncoder")
 VIDEO_MAGIC = b"MKV1"
 CODEC_H264 = 1
 CODEC_VP8 = 2
+CODEC_HEVC = 3
 FLAG_KEYFRAME = 0x01
 HEADER_STRUCT = struct.Struct(">4sBBHHI")
 
@@ -162,24 +164,33 @@ class AdaptiveVideoEncoder:
     with automatic 4:4:4 static refinement frames so stationary text stays lossless-crisp.
     """
 
-    def __init__(self, prefer_h264: bool = True, prefer_vp8: bool = True, bitrate_kbps: int = 5000):
+    def __init__(
+        self,
+        prefer_h264: bool = True,
+        prefer_vp8: bool = True,
+        bitrate_kbps: int = 5000,
+        prefer_hevc: bool = False,
+    ):
         self.prefer_h264 = bool(prefer_h264)
         self.prefer_vp8 = bool(prefer_vp8)
+        self.prefer_hevc = bool(prefer_hevc)
         self.bitrate_kbps = max(500, min(30000, int(bitrate_kbps or 5000)))
         self._lock = threading.Lock()
         self._ctx = None
         self._codec_name: str = ""
         self._codec_id: int = 0
+        self._pix_fmt: str = "yuv420p"
         self._width: int = 0
         self._height: int = 0
         self._seq: int = 0
         self._force_keyframe: bool = True
         self._annexb_header: bytes = b""
-        self._disabled_codecs: set[str] = set()
+        self._disabled_codecs: Dict[str, float] = {}
+        self._last_bitrate_reopen_ts: float = 0.0
 
     @property
     def available(self) -> bool:
-        return av is not None and np is not None and (self.prefer_h264 or self.prefer_vp8)
+        return av is not None and np is not None and (self.prefer_h264 or self.prefer_vp8 or self.prefer_hevc)
 
     @property
     def codec_name(self) -> str:
@@ -196,11 +207,16 @@ class AdaptiveVideoEncoder:
     def set_bitrate_kbps(self, bitrate_kbps: int):
         target = max(500, min(30000, int(bitrate_kbps or 5000)))
         with self._lock:
-            if abs(target - self.bitrate_kbps) > max(400, int(self.bitrate_kbps * 0.35)):
-                self.bitrate_kbps = target
+            prev = self.bitrate_kbps
+            self.bitrate_kbps = target
+            if self._ctx is None:
+                return
+            now = time.perf_counter()
+            # Avoid destroying/reopening codec context on every small congestion tick (prevents 150-300ms freezes).
+            if abs(target - prev) > max(800, int(prev * 0.50)) and (now - self._last_bitrate_reopen_ts) >= 2.0:
+                self._last_bitrate_reopen_ts = now
                 self._close_ctx_locked()
-            else:
-                self.bitrate_kbps = target
+                self._force_keyframe = True
 
     def reset(self):
         with self._lock:
@@ -211,19 +227,42 @@ class AdaptiveVideoEncoder:
         self.reset()
 
     def _close_ctx_locked(self):
+        if self._ctx is not None:
+            try:
+                self._ctx.encode(None)
+            except Exception:
+                pass
         # PyAV VideoCodecContext releases resources on GC/destruction (no public .close() method)
         self._ctx = None
         self._width = 0
         self._height = 0
         self._annexb_header = b""
 
-    def _candidate_specs(self) -> List[Tuple[int, str, Dict[str, str]]]:
+    def _candidate_specs(self) -> List[Tuple[int, str, str, Dict[str, str]]]:
         avail = getattr(av, "codecs_available", set()) if av is not None else set()
-        specs: List[Tuple[int, str, Dict[str, str]]] = []
+        specs: List[Tuple[int, str, str, Dict[str, str]]] = []
+        if self.prefer_hevc:
+            if sys.platform == "win32":
+                if "hevc_nvenc" in avail:
+                    specs.append((CODEC_HEVC, "hevc_nvenc", "yuv420p", {
+                        "preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr",
+                    }))
+                if "hevc_qsv" in avail:
+                    specs.append((CODEC_HEVC, "hevc_qsv", "nv12", {
+                        "preset": "veryfast", "look_ahead": "0",
+                    }))
+                if "hevc_amf" in avail:
+                    specs.append((CODEC_HEVC, "hevc_amf", "yuv420p", {
+                        "usage": "ultralowlatency", "rc": "cbr",
+                    }))
+            elif sys.platform == "darwin" and "hevc_videotoolbox" in avail:
+                specs.append((CODEC_HEVC, "hevc_videotoolbox", "yuv420p", {
+                    "realtime": "1", "allow_sw": "0",
+                }))
         if self.prefer_h264:
             if sys.platform == "win32":
                 if "h264_nvenc" in avail:
-                    specs.append((CODEC_H264, "h264_nvenc", {
+                    specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
                         "preset": "p1",
                         "tune": "ull",
                         "zerolatency": "1",
@@ -232,32 +271,58 @@ class AdaptiveVideoEncoder:
                         "rc": "cbr",
                         "profile": "baseline",
                     }))
+                if "h264_qsv" in avail:
+                    specs.append((CODEC_H264, "h264_qsv", "nv12", {
+                        "preset": "veryfast",
+                        "look_ahead": "0",
+                        "profile": "baseline",
+                    }))
                 if "h264_amf" in avail:
-                    specs.append((CODEC_H264, "h264_amf", {
+                    specs.append((CODEC_H264, "h264_amf", "yuv420p", {
                         "usage": "ultralowlatency",
                         "rc": "cbr",
                         "profile": "constrained_baseline",
                         "header_insertion_mode": "idr",
                     }))
+                if "h264_mf" in avail:
+                    specs.append((CODEC_H264, "h264_mf", "nv12", {
+                        "rate_control": "cbr",
+                        "scenario": "low_latency",
+                    }))
             elif sys.platform == "darwin":
                 if "h264_videotoolbox" in avail:
-                    specs.append((CODEC_H264, "h264_videotoolbox", {
+                    specs.append((CODEC_H264, "h264_videotoolbox", "yuv420p", {
                         "realtime": "1",
                         "allow_sw": "0",
                         "profile": "baseline",
                     }))
+            else:
+                if "h264_nvenc" in avail:
+                    specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
+                        "preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "forced-idr": "1", "rc": "cbr",
+                    }))
+                if "h264_qsv" in avail:
+                    specs.append((CODEC_H264, "h264_qsv", "nv12", {
+                        "preset": "veryfast", "look_ahead": "0",
+                    }))
+                if "h264_vaapi" in avail:
+                    specs.append((CODEC_H264, "h264_vaapi", "nv12", {
+                        "rc_mode": "CBR",
+                    }))
             if "libx264" in avail:
-                specs.append((CODEC_H264, "libx264", {
+                # True ABR zero-latency (no fixed CRF overriding bit_rate)
+                specs.append((CODEC_H264, "libx264", "yuv420p", {
                     "preset": "ultrafast",
                     "tune": "zerolatency",
                     "profile": "baseline",
                     "sliced-threads": "1",
-                    "crf": "22",
+                    "rc-lookahead": "0",
+                    "intra-refresh": "1",
                     "maxrate": f"{self.bitrate_kbps}k",
                     "bufsize": f"{max(1000, self.bitrate_kbps // 2)}k",
                 }))
         if self.prefer_vp8 and "libvpx" in avail:
-            specs.append((CODEC_VP8, "libvpx", {
+            specs.append((CODEC_VP8, "libvpx", "yuv420p", {
                 "deadline": "realtime",
                 "cpu-used": "8",
                 "lag-in-frames": "0",
@@ -271,15 +336,17 @@ class AdaptiveVideoEncoder:
         w_even = max(16, int(w) & ~1)
         h_even = max(16, int(h) & ~1)
         self._close_ctx_locked()
+        now = time.perf_counter()
 
-        for codec_id, cname, opts in self._candidate_specs():
-            if cname in self._disabled_codecs:
+        for codec_id, cname, pix_fmt, opts in self._candidate_specs():
+            disabled_until = self._disabled_codecs.get(cname, 0.0)
+            if disabled_until > now:
                 continue
             try:
                 ctx = av.CodecContext.create(cname, "w")
                 ctx.width = w_even
                 ctx.height = h_even
-                ctx.pix_fmt = "yuv420p"
+                ctx.pix_fmt = pix_fmt
                 ctx.bit_rate = self.bitrate_kbps * 1000
                 ctx.gop_size = 180
                 ctx.max_b_frames = 0
@@ -295,19 +362,20 @@ class AdaptiveVideoEncoder:
                 # Zero-delay probe: verify encoder emits bitstream immediately on first frame
                 # without internal lookahead buffering stalls (some HW/MFT drivers buffer frames).
                 probe_arr = np.zeros((h_even, w_even, 4), dtype=np.uint8)
-                probe_frame = self._bgra_to_yuv_frame(probe_arr, w_even, h_even)
+                probe_frame = self._bgra_to_yuv_frame(probe_arr, w_even, h_even, pix_fmt=pix_fmt)
                 probe_frame.pict_type = av.video.frame.PictureType.I
                 pkts = ctx.encode(probe_frame)
                 payload = b"".join(bytes(p) for p in pkts)
                 if not payload:
                     ctx = None
-                    self._disabled_codecs.add(cname)
+                    self._disabled_codecs[cname] = now + 30.0
                     logger.info("Skipping video encoder %s due to zero-output buffering delay", cname)
                     continue
 
                 self._ctx = ctx
                 self._codec_name = cname
                 self._codec_id = codec_id
+                self._pix_fmt = pix_fmt
                 self._width = w_even
                 self._height = h_even
                 extra_hdr = _avcc_extradata_to_annexb(bytes(ctx.extradata)) if ctx.extradata else b""
@@ -315,21 +383,19 @@ class AdaptiveVideoEncoder:
                     extra_hdr = _extract_sps_pps_annexb(_nal_stream_to_annexb(payload))
                 self._annexb_header = extra_hdr
                 self._force_keyframe = True
-                logger.info("Initialized MKV1 video encoder: %s (%dx%d @ %d kbps)", cname, w_even, h_even, self.bitrate_kbps)
+                logger.info("Initialized MKV1 video encoder: %s (%s %dx%d @ %d kbps)", cname, pix_fmt, w_even, h_even, self.bitrate_kbps)
                 return True
             except Exception as err:
-                self._disabled_codecs.add(cname)
+                self._disabled_codecs[cname] = now + 30.0
                 logger.debug("Probe failed for encoder %s: %s", cname, err)
                 continue
         return False
 
     @staticmethod
-    def _bgra_to_yuv_frame(bgra_arr, w: int, h: int):
-        """Converts BGRA (H, W, 4) array to YUV420p av.VideoFrame via fast SIMD OpenCV or libswscale."""
-        if cv2 is not None:
+    def _bgra_to_yuv_frame(bgra_arr, w: int, h: int, pix_fmt: str = "yuv420p"):
+        """Converts BGRA (H, W, 4) array to YUV420p or NV12 av.VideoFrame via fast SIMD OpenCV or libswscale."""
+        if cv2 is not None and pix_fmt in ("yuv420p", "nv12"):
             i420 = cv2.cvtColor(bgra_arr[:h, :w], cv2.COLOR_BGRA2YUV_I420)
-            frame = av.VideoFrame(w, h, "yuv420p")
-            y_bytes = w * h
             uv_h = h // 2
             uv_w = w // 2
             flat_y = i420[:h, :w]
@@ -338,7 +404,20 @@ class AdaptiveVideoEncoder:
             u_plane = uv_plane[:u_size].reshape(uv_h, uv_w)
             v_plane = uv_plane[u_size : u_size * 2].reshape(uv_h, uv_w)
 
-            # Copy respecting each PyAV plane's stride
+            if pix_fmt == "nv12":
+                frame = av.VideoFrame(w, h, "nv12")
+                p_y = frame.planes[0]
+                dst_y = np.frombuffer(p_y, dtype=np.uint8).reshape(p_y.height, p_y.line_size)
+                dst_y[:h, :w] = flat_y
+                p_uv = frame.planes[1]
+                dst_uv = np.frombuffer(p_uv, dtype=np.uint8).reshape(p_uv.height, p_uv.line_size)
+                uv_interleaved = np.empty((uv_h, uv_w * 2), dtype=np.uint8)
+                uv_interleaved[:, 0::2] = u_plane
+                uv_interleaved[:, 1::2] = v_plane
+                dst_uv[:uv_h, : uv_w * 2] = uv_interleaved
+                return frame
+
+            frame = av.VideoFrame(w, h, "yuv420p")
             for plane_idx, src_2d in enumerate((flat_y, u_plane, v_plane)):
                 p = frame.planes[plane_idx]
                 dst = np.frombuffer(p, dtype=np.uint8).reshape(p.height, p.line_size)
@@ -346,7 +425,7 @@ class AdaptiveVideoEncoder:
             return frame
 
         frame = av.VideoFrame.from_ndarray(bgra_arr[:h, :w], format="bgra")
-        return frame.reformat(format="yuv420p")
+        return frame.reformat(format=pix_fmt)
 
     def encode_bgra(
         self,
@@ -370,7 +449,7 @@ class AdaptiveVideoEncoder:
                     return None
 
             try:
-                yuv_frame = self._bgra_to_yuv_frame(bgra_arr, w_even, h_even)
+                yuv_frame = self._bgra_to_yuv_frame(bgra_arr, w_even, h_even, pix_fmt=self._pix_fmt)
                 self._seq = (self._seq + 1) & 0xFFFFFFFF
                 yuv_frame.pts = self._seq
                 want_kf = bool(force_keyframe or self._force_keyframe)

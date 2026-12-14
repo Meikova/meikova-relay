@@ -195,10 +195,10 @@ class TestFlappingAndSuperseded(unittest.IsolatedAsyncioTestCase):
 
         # Wait until host is connected
         for _ in range(30):
-            if host.ws and not host.ws.closed:
+            if host.ws and not getattr(host.ws, "closed", getattr(getattr(host.ws, "state", None), "name", "") == "CLOSED"):
                 break
             await asyncio.sleep(0.05)
-        self.assertTrue(host.ws and not host.ws.closed)
+        self.assertTrue(host.ws and not getattr(host.ws, "closed", getattr(getattr(host.ws, "state", None), "name", "") == "CLOSED"))
 
         # Connect a second host on same room_id to supersede it
         ws2 = await websockets.connect(uri)

@@ -6,8 +6,7 @@
     <string>com.meikova.relay</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/bin/python3</string>
-        <string>/Applications/MeikovaRelay/host_agent/host_service.py</string>
+        <string>/usr/local/bin/meikova-relay-host</string>
         <string>--service</string>
     </array>
     <key>RunAtLoad</key>

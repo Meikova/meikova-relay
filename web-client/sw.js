@@ -1,5 +1,5 @@
-// Meikova Relay PWA Service Worker (v1.7.0)
-const CACHE_NAME = 'meikova-relay-cache-v1.4.1-p3';
+// Meikova Relay PWA Service Worker (v1.8.0)
+const CACHE_NAME = 'meikova-relay-cache-v1.8.0';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -62,7 +62,7 @@ self.addEventListener('fetch', (event) => {
         return networkResponse;
       })
       .catch(() => {
-        return caches.match(event.request);
+        return caches.match(event.request, { ignoreSearch: true });
       })
   );
 });

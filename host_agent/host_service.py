@@ -61,17 +61,29 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
+import struct as _struct
+import threading as _threading
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
+_DOH_LOCAL = _threading.local()
+_DOH_SKIP_HOSTS = {"dns.google", "cloudflare-dns.com", "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "localhost", "127.0.0.1", "::1"}
+
+MKI1_MAGIC = b"MKI1"
+MKI1_STRUCT = _struct.Struct(">4sBBHHhh")  # magic, ev_type, flags/btn, x_u16, y_u16, dx_i16, dy_i16
+MKA1_MAGIC = b"MKA1"
+MKA1_HEADER = _struct.Struct(">4sHB")      # magic, sample_rate_u16, channels_u8
 
 @lru_cache(maxsize=1024)
 def _resolve_doh(domain: str) -> Optional[str]:
     """Resolves IP via DNS-over-HTTPS (DoH) if local system/corporate DNS fails or is censored."""
+    if not domain or domain in _DOH_SKIP_HOSTS:
+        return None
     endpoints = [
         f"https://dns.google/resolve?name={domain}&type=A",
-        f"https://cloudflare-dns.com/dns-query?name={domain}&type=A"
+        f"https://1.1.1.1/dns-query?name={domain}&type=A",
+        f"https://8.8.8.8/resolve?name={domain}&type=A",
     ]
     for ep in endpoints:
         try:
@@ -89,7 +101,13 @@ def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     try:
         return _ORIGINAL_GETADDRINFO(host, port, family, type, proto, flags)
     except socket.gaierror:
-        ip = _resolve_doh(host)
+        if getattr(_DOH_LOCAL, "active", False) or not host or str(host) in _DOH_SKIP_HOSTS:
+            raise
+        _DOH_LOCAL.active = True
+        try:
+            ip = _resolve_doh(str(host))
+        finally:
+            _DOH_LOCAL.active = False
         if ip:
             return _ORIGINAL_GETADDRINFO(ip, port, family, type, proto, flags)
         raise
@@ -437,6 +455,7 @@ class HostService:
             ("cursor_manager", lambda: self.cursor_manager.stop_listener() if getattr(self, "cursor_manager", None) else None),
             ("clipboard", lambda: self.clipboard.stop_listener() if getattr(self, "clipboard", None) else None),
             ("terminal", lambda: self.terminal.stop() if getattr(self, "terminal", None) else None),
+            ("file_manager", lambda: self.file_manager.close_all_transfers() if getattr(self, "file_manager", None) and hasattr(self.file_manager, "close_all_transfers") else None),
         )
         for name, fn in cleanup_ops:
             try:
@@ -502,10 +521,55 @@ class HostService:
             except Exception:
                 pass
 
+    def _encode_opus_packet(self, pcm16_bytes: bytes, rate: int, channels: int) -> Optional[bytes]:
+        """Encodes raw PCM16 stereo/mono audio into compact ~48kbps Opus MKA1 binary packet via bundled PyAV."""
+        try:
+            import av
+            import numpy as _np
+        except ImportError:
+            return None
+        try:
+            enc = getattr(self, "_opus_ctx", None)
+            if enc is None or getattr(self, "_opus_rate", 0) != rate or getattr(self, "_opus_ch", 0) != channels:
+                enc = av.CodecContext.create("libopus", "w")
+                enc.sample_rate = 48000
+                enc.layout = "stereo" if channels >= 2 else "mono"
+                enc.format = "s16"
+                enc.bit_rate = 48000
+                enc.open()
+                self._opus_ctx = enc
+                self._opus_rate = rate
+                self._opus_ch = channels
+                self._opus_pts = 0
+            samples = _np.frombuffer(pcm16_bytes, dtype=_np.int16)
+            ch = 2 if channels >= 2 else 1
+            n_frames = len(samples) // ch
+            if n_frames <= 0:
+                return None
+            arr = samples[: n_frames * ch].reshape(1, n_frames * ch)
+            aframe = av.AudioFrame.from_ndarray(arr, format="s16", layout="stereo" if ch == 2 else "mono")
+            aframe.sample_rate = 48000
+            aframe.pts = self._opus_pts
+            self._opus_pts += n_frames
+            pkts = enc.encode(aframe)
+            if not pkts:
+                return None
+            payload = b"".join(bytes(p) for p in pkts)
+            if not payload:
+                return None
+            return MKA1_HEADER.pack(MKA1_MAGIC, min(65535, int(rate)), ch) + payload
+        except Exception:
+            return None
+
     def _on_audio_chunk(self, chunk: bytes, rate: int, channels: int):
         if not self.audio_enabled or not self.has_active_client or not self.audio_queue or not self.loop or not self.loop.is_running():
             return
         try:
+            if getattr(self, "_audio_opus_enabled", False):
+                opus_pkt = self._encode_opus_packet(chunk, rate, channels)
+                if opus_pkt:
+                    self.loop.call_soon_threadsafe(self._enqueue_audio, opus_pkt)
+                    return
             b64 = base64.b64encode(chunk).decode("ascii")
             msg = json.dumps({
                 "type": "audio_chunk",
@@ -517,7 +581,7 @@ class HostService:
         except Exception:
             pass
 
-    def _enqueue_audio(self, msg: str):
+    def _enqueue_audio(self, msg: Any):
         if self.audio_queue:
             try:
                 if self.audio_queue.full():
@@ -561,14 +625,16 @@ class HostService:
             )
 
     def _on_local_cursor_change(self, cursor: str):
-        if self.ws and self.has_active_client and self.loop and self.loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self.ws.send(json.dumps({
-                    "type": "cursor_update",
-                    "cursor": cursor
-                })),
-                self.loop
-            )
+        if self.has_active_client and self.loop and self.loop.is_running():
+            pkt = {"type": "cursor_update", "cursor": cursor}
+            mgr = getattr(self, "webrtc_manager", None)
+            if mgr is not None and mgr.send_json_to_peers(pkt):
+                return
+            if self.ws:
+                asyncio.run_coroutine_threadsafe(
+                    self.ws.send(json.dumps(pkt)),
+                    self.loop
+                )
 
     def _on_terminal_output(self, output_text: str):
         if self.ws and self.has_active_client and self.loop and self.loop.is_running():
@@ -605,7 +671,7 @@ class HostService:
     def save_host_config(self, updates: Dict[str, Any]):
         """Persists updated host configuration to active config.json on disk."""
         try:
-            cfg_path = getattr(self, "config_path", None) or find_config_file()
+            cfg_path = getattr(self, "config_path", None) or resolve_config_path()
             if not cfg_path:
                 if sys.platform == "win32":
                     local_app_data = os.environ.get("LOCALAPPDATA")
@@ -894,18 +960,24 @@ class HostService:
         return max(2, min(10, bdp))
 
     def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
-        """Applies multiplicative decrease on congestion window and adapts bitrate/quality without blurry downscaling."""
+        """Applies smooth bitrate shedding on video streams (never cwnd=1 death spiral) and tightens JPEG window on congestion."""
         severe = relay_congested or queue_delay_ms >= 200.0 or frame_rtt_ms >= 300.0
-        if severe:
+        is_video_mode = bool(getattr(self.capture, "video_codec_enabled", False))
+        if hasattr(self.capture, "wan_congested"):
+            self.capture.wan_congested = bool(severe)
+        if is_video_mode:
+            # Keep video pipeline flowing (>=3 frames in flight) and shed bandwidth cleanly via bitrate instead of 5 FPS stop-and-wait
+            self._congestion_window = max(3, self._congestion_window - (2 if severe else 1))
+        elif severe:
             self._congestion_window = 1
         else:
             self._congestion_window = max(1, self._congestion_window // 2)
         self._consecutive_frame_healthy = 0
         self._consecutive_frame_congested += 1
         if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
-            if getattr(self.capture, "video_codec_enabled", False):
+            if is_video_mode:
                 cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
-                next_kbps = max(1400, int(cur_kbps * (0.65 if severe else 0.80)))
+                next_kbps = max(1200, int(cur_kbps * (0.72 if severe else 0.84)))
                 self.capture.video_bitrate_kbps = next_kbps
                 if getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.set_bitrate_kbps(next_kbps)
@@ -914,7 +986,7 @@ class HostService:
                 self.capture.quality = max(42, self.capture.quality - step)
             # Only downscale resolution when fallback MJPEG encounters extreme sustained bufferbloat
             if (
-                not getattr(self.capture, "video_codec_enabled", False)
+                not is_video_mode
                 and self._consecutive_frame_congested >= 4
                 and (queue_delay_ms >= 320.0 or frame_rtt_ms >= 480.0)
                 and self.active_preset not in ("native_1to1", "native_120_1to1")
@@ -957,6 +1029,8 @@ class HostService:
         if is_congested:
             self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms, queue_delay_ms=max(queue_delay_ms, ewma_queue_delay))
         elif ewma_queue_delay < 75.0:
+            if hasattr(self.capture, "wan_congested"):
+                self.capture.wan_congested = False
             self._consecutive_frame_healthy += 1
             self._consecutive_frame_congested = 0
             if self._consecutive_frame_healthy >= 4:
@@ -1102,28 +1176,86 @@ class HostService:
                 send_signal_cb=_send_signal,
                 on_ctrl_message_cb=_on_p2p_ctrl,
                 on_state_change_cb=_on_p2p_state,
+                on_binary_input_cb=self.handle_binary_input,
+                frame_provider=getattr(self.capture, "get_latest_raw_frame", None),
             )
         return self.webrtc_manager
 
-    def _schedule_webrtc_offer(self, ws: Any, session_id: str = "default"):
+    async def handle_binary_input(self, data: bytes):
+        """Zero-JSON 14-byte MKI1 binary fast input handler (120Hz mouse, wheel, relative pointer-lock & keys)."""
+        if not data or len(data) < MKI1_STRUCT.size or data[:4] != MKI1_MAGIC:
+            return
+        _, ev_code, flags_btn, x_u16, y_u16, dx_i16, dy_i16 = MKI1_STRUCT.unpack_from(data, 0)
+        mon_rect = self.capture.active_monitor_rect
+        nx = x_u16 / 65535.0
+        ny = y_u16 / 65535.0
+        if ev_code == 1:  # mouse_move
+            InputInjector.mouse_move(nx, ny, monitor_rect=mon_rect)
+            self.capture.notify_input_activity(0.10)
+        elif ev_code == 2:  # mouse_down
+            InputInjector.mouse_move(nx, ny, monitor_rect=mon_rect)
+            InputInjector.mouse_down(flags_btn)
+            self.capture.notify_input_activity(0.15)
+        elif ev_code == 3:  # mouse_up
+            InputInjector.mouse_move(nx, ny, monitor_rect=mon_rect)
+            InputInjector.mouse_up(flags_btn)
+            self.capture.notify_input_activity(0.15)
+        elif ev_code == 4:  # mouse_wheel
+            if dy_i16:
+                InputInjector.mouse_wheel(dy_i16)
+            if dx_i16:
+                InputInjector.mouse_hwheel(dx_i16)
+            self.capture.notify_input_activity(0.15)
+        elif ev_code == 5:  # mouse_move_rel (Pointer Lock relative delta)
+            if hasattr(InputInjector, "mouse_move_relative"):
+                InputInjector.mouse_move_relative(dx_i16, dy_i16)
+            self.capture.notify_input_activity(0.10)
+        elif ev_code == 6:  # key_down (x_u16 = vk, flags_btn & 1 = is_extended)
+            InputInjector.key_down(x_u16, is_extended=bool(flags_btn & 1))
+            self.capture.notify_input_activity(0.15)
+        elif ev_code == 7:  # key_up
+            InputInjector.key_up(x_u16, is_extended=bool(flags_btn & 1))
+            self.capture.notify_input_activity(0.15)
+
+    def _schedule_webrtc_offer(
+        self,
+        ws: Any,
+        session_id: str = "default",
+        ice_servers: Optional[list] = None,
+        enable_rtp_video: bool = False,
+    ):
         """Starts non-blocking ICE/SDP offer generation in background so streaming starts with zero stall."""
         mgr = self._ensure_webrtc_manager(ws)
         if mgr is None:
             return
+        if ice_servers:
+            mgr.set_ice_servers(ice_servers)
         try:
-            task = asyncio.create_task(mgr.initiate_peer(str(session_id or "default")))
+            target_fps = 60 if self.uncapped_fps else int(round(1.0 / max(0.008, self.frame_interval)))
+            task = asyncio.create_task(
+                mgr.initiate_peer(
+                    str(session_id or "default"),
+                    enable_rtp_video=bool(enable_rtp_video),
+                    target_fps=target_fps,
+                )
+            )
             self._webrtc_tasks.add(task)
             task.add_done_callback(self._webrtc_tasks.discard)
         except Exception:
             pass
 
     async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False):
-        """Prefers direct WebRTC UDP P2P DataChannel when open; falls back cleanly to Relay WebSocket."""
+        """Prefers direct WebRTC UDP P2P DataChannel when open; never mixes P-frames across UDP/TCP mid-GOP."""
         mgr = getattr(self, "webrtc_manager", None)
         if mgr is not None and mgr.has_ready_media_peer:
             is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
             reliable = (not is_video_pkt) or is_video_kf or (len(frame_bytes) > 44000)
             if mgr.send_frame_to_peers(frame_bytes, reliable=reliable):
+                return
+            # On P2P backpressure for an inter-frame MKV1 P-frame, drop cleanly & request IDR instead of scrambling over TCP WS
+            if is_video_pkt and not is_video_kf:
+                if getattr(self.capture, "video_encoder", None) is not None:
+                    self.capture.video_encoder.request_keyframe()
                 return
         await ws.send(frame_bytes)
 
@@ -1319,7 +1451,7 @@ class HostService:
                     else:
                         is_input_burst = now_pc < getattr(self.capture, "_input_dirty_until", 0.0)
                         if is_lan:
-                            max_in_flight = 2  # ponytail: was 16, reduced to prevent bufferbloat on LAN
+                            max_in_flight = 2
                         elif s_mode in ("low_latency_drop", "zero_replay"):
                             max_in_flight = 4
                         elif s_mode in ("continuous_cfr", "youtube_smooth"):
@@ -1329,6 +1461,9 @@ class HostService:
 
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
                         effective_max_in_flight = max(1, min(max_in_flight, cwnd))
+                        if is_video_pkt:
+                            # Tiny 5-25KB H.264/HEVC/VP8 frames pipeline safely without JPEG bufferbloat
+                            effective_max_in_flight = max(effective_max_in_flight, 4 if is_lan else min(6, max(3, cwnd)))
                         max_inflight_bytes = (768 * 1024) if is_lan else ((220 * 1024) if cwnd <= 1 else (480 * 1024))
 
                         rtt_ms_est = max(
@@ -1460,6 +1595,12 @@ class HostService:
     async def _receive_events_loop(self, ws: Any):
         logger.info("Event listener started")
         async for raw_msg in ws:
+            if isinstance(raw_msg, (bytes, bytearray)):
+                try:
+                    await self.handle_binary_input(bytes(raw_msg))
+                except Exception:
+                    pass
+                continue
             if isinstance(raw_msg, str):
                 try:
                     event = json.loads(raw_msg)
@@ -1648,16 +1789,10 @@ class HostService:
                                 except Exception:
                                     break
                         self.audio_enabled = False
+                        self._audio_opus_enabled = False
                         self.curtain_active_sessions.clear()
                         privacy_curtain.disable()
                         InputInjector.set_block_input(False)
-                        self.has_active_client = False
-                        self.frames_in_flight = 0
-                        self._inflight_frame_ts.clear()
-                        self._ewma_frame_rtt_ms = 0.0
-                        self._congestion_window = 2
-                        if self.ack_event is not None and not self.ack_event.is_set():
-                            self.ack_event.set()
                         self.audio_capture.stop()
                         self.audio_playback.stop()
                         await self.tunnel_manager.close_all()
@@ -2283,15 +2418,20 @@ class HostService:
                     is_mobile = bool(event.get("is_mobile", False))
                     self.capture.delta_enabled = bool(caps.get("delta_rects", False))
                     self.capture.suppress_standard_cursor = bool(caps.get("native_cursor", False) and not is_mobile)
+                    self._audio_opus_enabled = bool(caps.get("audio_opus", False))
+                    if hasattr(self.capture, "idle_refinement_max_bytes"):
+                        self.capture.idle_refinement_max_bytes = (180 * 1024) if self.is_local_or_lan() else (64 * 1024)
                     if hasattr(self.capture, "set_video_codec_enabled"):
                         want_h264 = bool(caps.get("webcodecs_h264", False))
                         want_vp8 = bool(caps.get("webcodecs_vp8", False))
-                        init_kbps = 9000 if self.is_local_or_lan() else 5500
+                        want_hevc = bool(caps.get("webcodecs_hevc", False))
+                        init_kbps = 10000 if self.is_local_or_lan() else 5500
                         self.capture.set_video_codec_enabled(
-                            enabled=bool(want_h264 or want_vp8),
+                            enabled=bool(want_h264 or want_vp8 or want_hevc),
                             prefer_h264=want_h264,
                             prefer_vp8=want_vp8,
                             bitrate_kbps=init_kbps,
+                            prefer_hevc=want_hevc,
                         )
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
@@ -2305,7 +2445,9 @@ class HostService:
                     await ws.send(json.dumps(res_payload))
                     if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
                         sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
-                        self._schedule_webrtc_offer(ws, session_id=sess_id)
+                        ice_srv = event.get("ice_servers") if isinstance(event.get("ice_servers"), list) else None
+                        want_rtp = bool(caps.get("webrtc_rtp", False))
+                        self._schedule_webrtc_offer(ws, session_id=sess_id, ice_servers=ice_srv, enable_rtp_video=want_rtp)
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
@@ -2348,6 +2490,13 @@ class HostService:
                 elif ev_type == "terminal_input":
                     cmd = event.get("command") or event.get("data", "")
                     self.terminal.send_input(cmd)
+                    continue
+
+                elif ev_type == "terminal_resize":
+                    cols = int(event.get("cols", 120) or 120)
+                    rows = int(event.get("rows", 36) or 36)
+                    if hasattr(self.terminal, "resize"):
+                        self.terminal.resize(cols, rows)
                     continue
 
                 # Quick Macro Execution (GUI window on remote desktop + Terminal sync)
@@ -2496,7 +2645,7 @@ class HostService:
                     if "fps" in cfg or "fps_limit" in cfg:
                         try:
                             fps_val = int(cfg.get("fps", cfg.get("fps_limit", 60)))
-                            self.set_target_fps(fps_val)
+                            self._apply_fps_target(fps_val, uncapped=(fps_val <= 0))
                         except Exception:
                             pass
                     if "preset" in cfg:
@@ -2629,6 +2778,14 @@ class HostService:
                 elif ev_type == "file_download_request":
                     filepath = unicodedata.normalize('NFC', event.get("filepath", ""))
                     transfer_id = event.get("transfer_id", f"dl_{int(time.time()*1000)}")
+                    if hasattr(self.file_manager, "is_sensitive_path") and self.file_manager.is_sensitive_path(filepath):
+                        await ws.send(json.dumps({
+                            "type": "file_download_error",
+                            "transfer_id": transfer_id,
+                            "code": "ACCESS_DENIED_SENSITIVE_PATH",
+                            "message": "Truy cập tệp hệ thống nhạy cảm bị từ chối bởi lá chắn bảo mật."
+                        }))
+                        continue
                     if os.path.isfile(filepath):
                         fname = os.path.basename(filepath)
                         fsize = os.path.getsize(filepath)
@@ -2642,7 +2799,7 @@ class HostService:
                         try:
                             with open(filepath, "rb") as f:
                                 while True:
-                                    chunk = f.read(chunk_size)
+                                    chunk = await asyncio.to_thread(f.read, chunk_size)
                                     if not chunk:
                                         break
                                     await ws.send(json.dumps({
@@ -2650,6 +2807,7 @@ class HostService:
                                         "transfer_id": transfer_id,
                                         "data": base64.b64encode(chunk).decode("ascii")
                                     }))
+                                    await asyncio.sleep(0)
                             await ws.send(json.dumps({
                                 "type": "file_download_finish",
                                 "transfer_id": transfer_id,
@@ -3090,7 +3248,7 @@ class HostService:
                                 pass
 
                         self.frame_queue = asyncio.Queue(maxsize=1)
-                        self.audio_queue = asyncio.Queue(maxsize=50)
+                        self.audio_queue = asyncio.Queue(maxsize=6)
                         capture_task = asyncio.create_task(self._stream_screen())
                         send_task = asyncio.create_task(self._send_frames_worker(ws))
                         audio_task = asyncio.create_task(self._send_audio_loop(ws))

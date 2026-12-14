@@ -203,7 +203,8 @@ class TestSecurityPenetration(unittest.IsolatedAsyncioTestCase):
         await attacker_host.close()
 
         # Legitimate host must STILL be alive and unharmed
-        self.assertFalse(legit_host.closed)
+        is_closed = getattr(legit_host, "closed", getattr(getattr(legit_host, "state", None), "name", "") == "CLOSED")
+        self.assertFalse(is_closed)
 
         # Legitimate host reconnects sending its valid host_secret -> MUST succeed!
         reconnect_host = await websockets.connect(url)

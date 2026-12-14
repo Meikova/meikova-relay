@@ -340,11 +340,15 @@ const DB = {
     });
     const user = res.rows[0];
     if (!user) {
+      // Uniform timing equalizer (OWASP A07): perform dummy scrypt hash to prevent username enumeration
+      hashPassword(String(password || ''), 'meikova_dummy_salt_equalizer_v1');
       return null;
     }
 
-    const hash = hashPassword(password, user.salt);
-    if (hash !== user.password_hash) {
+    const hash = hashPassword(String(password || ''), user.salt);
+    const hashBuf = Buffer.from(String(hash), 'utf8');
+    const storedBuf = Buffer.from(String(user.password_hash || ''), 'utf8');
+    if (hashBuf.length !== storedBuf.length || !crypto.timingSafeEqual(hashBuf, storedBuf)) {
       return null;
     }
 
@@ -468,11 +472,12 @@ const DB = {
     });
     if (res.rows[0]) return res.rows[0];
 
-    // 3. Smart prefix matching (e.g. host sends 'kiempham1256', email is 'kiempham1256@gmail.com')
+    // 3. Smart prefix matching (e.g. host sends 'kiempham1256', email is 'kiempham1256@gmail.com') with escaped LIKE wildcards
+    const escapedPrefix = prefix.replace(/[\\%_]/g, '\\$&');
     res = await client.execute({
       sql: `SELECT id, username, email, display_name, gateway_user_id, auth_provider, sync_status FROM users 
-            WHERE lower(username) = ? OR lower(email) LIKE ?`,
-      args: [prefix, `${prefix}@%`]
+            WHERE lower(username) = ? OR lower(email) LIKE ? ESCAPE '\\'`,
+      args: [prefix, `${escapedPrefix}@%`]
     });
     if (res.rows[0]) return res.rows[0];
 

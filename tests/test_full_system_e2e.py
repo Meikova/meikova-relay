@@ -23,6 +23,22 @@ class TestFullSystemE2E(unittest.IsolatedAsyncioTestCase):
         server_path = str(Path(__file__).resolve().parent.parent / "relay-server" / "server.js")
         cls.temp_db_path = str(Path(tempfile.gettempdir()) / f"test_relay_e2e_{uuid.uuid4().hex[:8]}.db")
         env = dict(**dict(os.environ), PORT=cls.port, DB_PATH=cls.temp_db_path)
+        cls._test_rsa_priv_pem = None
+        cls._test_rsa_kid = "e2e-test-key-1"
+        try:
+            gen_script = (
+                "const c=require('crypto');"
+                "const {publicKey,privateKey}=c.generateKeyPairSync('rsa',{modulusLength:2048});"
+                "const jwk=publicKey.export({format:'jwk'});"
+                "jwk.kid='e2e-test-key-1';jwk.alg='RS256';jwk.use='sig';"
+                "console.log(JSON.stringify({jwks:{keys:[jwk]},priv:privateKey.export({type:'pkcs8',format:'pem'})}));"
+            )
+            gen_out = subprocess.check_output(["node", "-e", gen_script], text=True)
+            gen_data = json.loads(gen_out)
+            cls._test_rsa_priv_pem = gen_data["priv"]
+            env["GOOGLE_JWKS_JSON"] = json.dumps(gen_data["jwks"])
+        except Exception:
+            pass
         try:
             cls.server_process = subprocess.Popen(
                 ["node", server_path],
@@ -209,13 +225,30 @@ class TestFullSystemE2E(unittest.IsolatedAsyncioTestCase):
         await host_ws.close()
 
     async def test_04_google_auth_and_account_device_link(self):
-        """Tests Google OAuth JWT payload decoding, session creation, and host device auto-linking."""
-        import base64
+        """Tests Google OAuth JWT cryptographic RS256 verification, session creation, and host device auto-linking."""
         email = f"google_user_{int(time.time())}@gmail.com"
-        header_b64 = base64.urlsafe_b64encode(b'{"alg":"RS256","typ":"JWT"}').decode().rstrip("=")
-        payload_json = json.dumps({"email": email, "name": "Google User", "sub": "12345"}).encode()
-        payload_b64 = base64.urlsafe_b64encode(payload_json).decode().rstrip("=")
-        mock_id_token = f"{header_b64}.{payload_b64}.mock_sig"
+        now_sec = int(time.time())
+        sign_script = (
+            "const c=require('crypto');"
+            "const input=JSON.parse(process.argv[1]);"
+            "const h=Buffer.from(JSON.stringify({alg:'RS256',typ:'JWT',kid:input.kid})).toString('base64url');"
+            "const p=Buffer.from(JSON.stringify(input.payload)).toString('base64url');"
+            "const s=c.sign('RSA-SHA256',Buffer.from(`${h}.${p}`),input.priv).toString('base64url');"
+            "process.stdout.write(`${h}.${p}.${s}`);"
+        )
+        sign_payload = json.dumps({
+            "kid": self._test_rsa_kid,
+            "priv": self._test_rsa_priv_pem,
+            "payload": {
+                "email": email,
+                "email_verified": True,
+                "name": "Google User",
+                "sub": "12345",
+                "iss": "https://accounts.google.com",
+                "exp": now_sec + 3600,
+            }
+        })
+        mock_id_token = subprocess.check_output(["node", "-e", sign_script, sign_payload], text=True).strip()
 
         # 1. Google Auth endpoint
         req_data = json.dumps({"credential": mock_id_token}).encode("utf-8")

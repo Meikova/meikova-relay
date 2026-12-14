@@ -122,6 +122,7 @@ class CloudflaredTunnelManager {
       platform: process.platform,
       installCommand: this.getInstallCommand(),
       edgeIpVersion: this.edgeIpVersion,
+      protocol: this.tunnelProtocol || 'http2',
       edgeColo: this.edgeColo,
       edgeLocation: this.edgeLocation,
       latencyMs: this.latencyMs,
@@ -130,7 +131,7 @@ class CloudflaredTunnelManager {
     };
   }
 
-  async start(port = 8080, ipVersion = 'auto', customToken = null, customHostname = null) {
+  async start(port = 8080, ipVersion = 'auto', customToken = null, customHostname = null, protocol = 'http2') {
     if (this.status === 'running' && this.tunnelUrl) {
       return this.getStatus();
     }
@@ -147,6 +148,7 @@ class CloudflaredTunnelManager {
 
     this.activePort = port;
     this.edgeIpVersion = ipVersion || 'auto';
+    this.tunnelProtocol = (String(protocol || 'http2').toLowerCase() === 'quic') ? 'quic' : 'http2';
     this.edgeColo = null;
     this.edgeLocation = null;
     this.latencyMs = null;
@@ -165,7 +167,7 @@ class CloudflaredTunnelManager {
 
         const args = [
           'tunnel',
-          '--protocol', 'http2',
+          '--protocol', this.tunnelProtocol,
           '--edge-ip-version', this.edgeIpVersion,
           '--no-autoupdate'
         ];

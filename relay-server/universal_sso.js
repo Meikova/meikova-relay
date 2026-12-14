@@ -56,13 +56,32 @@ class UniversalSSO {
 
     this.publicKeyPem = resolveKey(publicKeyPath || DEFAULT_PUB_KEY, 'AUTH_PUBLIC_KEY_PEM', 'AUTH_PUBLIC_KEY_B64', pubFallback);
     this.privateKeyPem = resolveKey(privateKeyPath || DEFAULT_PRIV_KEY, 'AUTH_PRIVATE_KEY_PEM', 'AUTH_PRIVATE_KEY_B64', privFallback);
+    this.revokedJtis = new Map(); // jti/hash -> expMs
 
-    // Tier 3: Zero-config dev/test fallback key (bypasses GitHub Secret Scanning bot)
-    if (!this.privateKeyPem) {
+    // Never ship hardcoded private keys in source code (OWASP A02).
+    // In non-production dev/test environments, generate a local runtime keypair under data/.dev_keys/ (gitignored).
+    if (!this.privateKeyPem && process.env.NODE_ENV !== 'production') {
       try {
-        const _ENC = 'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1DNENBUUF3QlFZREsyVndCQ0lFSVBNVFl3Y2RFUTR5MjhXcTJoOWRpS05TdFhpSGRlU242MDdENGE3S0pXdUkKLS0tLS1FTkQgUFJJVkFURSBLRVktLS0tLQo=';
-        this.privateKeyPem = Buffer.from(_ENC, 'base64').toString('utf8');
-      } catch (_) {}
+        const devKeyDir = path.join(__dirname, 'data', '.dev_keys');
+        const devPriv = path.join(devKeyDir, 'ed25519_dev_private.pem');
+        const devPub = path.join(devKeyDir, 'ed25519_dev_public.pem');
+        if (fs.existsSync(devPriv) && fs.existsSync(devPub)) {
+          this.privateKeyPem = fs.readFileSync(devPriv, 'utf8');
+          this.publicKeyPem = fs.readFileSync(devPub, 'utf8');
+        } else {
+          fs.mkdirSync(devKeyDir, { recursive: true });
+          const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
+            publicKeyEncoding: { type: 'spki', format: 'pem' },
+            privateKeyEncoding: { type: 'pkcs8', format: 'pem' }
+          });
+          fs.writeFileSync(devPriv, privateKey, { encoding: 'utf8', mode: 0o600 });
+          fs.writeFileSync(devPub, publicKey, { encoding: 'utf8', mode: 0o644 });
+          this.privateKeyPem = privateKey;
+          this.publicKeyPem = publicKey;
+        }
+      } catch (err) {
+        console.warn('[UniversalSSO] Failed initializing local dev Ed25519 keypair:', err.message);
+      }
     }
   }
 
@@ -101,8 +120,36 @@ class UniversalSSO {
     return `${hB64}.${pB64}.${sigB64}`;
   }
 
+  revokeToken(token, ttlMs = 24 * 60 * 60 * 1000) {
+    if (!token) return;
+    const digest = crypto.createHash('sha256').update(String(token)).digest('hex');
+    this.revokedJtis.set(digest, Date.now() + ttlMs);
+  }
+
+  isRevoked(token) {
+    if (!token || this.revokedJtis.size === 0) return false;
+    const digest = crypto.createHash('sha256').update(String(token)).digest('hex');
+    const exp = this.revokedJtis.get(digest);
+    if (!exp) return false;
+    if (Date.now() > exp) {
+      this.revokedJtis.delete(digest);
+      return false;
+    }
+    return true;
+  }
+
+  getRevokedList() {
+    const now = Date.now();
+    const active = [];
+    for (const [digest, exp] of this.revokedJtis.entries()) {
+      if (now > exp) this.revokedJtis.delete(digest);
+      else active.push({ sha256: digest, expires_at: exp });
+    }
+    return active;
+  }
+
   verifyToken(token) {
-    if (!token || !this.publicKeyPem) return null;
+    if (!token || !this.publicKeyPem || this.isRevoked(token)) return null;
 
     const parts = String(token).trim().split('.');
     if (parts.length !== 3) return null;
@@ -134,5 +181,7 @@ const defaultSSO = new UniversalSSO();
 module.exports = {
   UniversalSSO,
   issueUniversalToken: (args) => defaultSSO.issueToken(args),
-  verifyUniversalToken: (token) => defaultSSO.verifyToken(token)
+  verifyUniversalToken: (token) => defaultSSO.verifyToken(token),
+  revokeUniversalToken: (token, ttlMs) => defaultSSO.revokeToken(token, ttlMs),
+  getRevokedTokens: () => defaultSSO.getRevokedList()
 };

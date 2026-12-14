@@ -62,7 +62,7 @@ class FileManager:
             pass
         return self.download_dir
 
-    def start_upload(self, transfer_id: str, filename: str, filesize: int, expected_sha256: str = "", target_dir: Optional[str] = None) -> str:
+    def start_upload(self, transfer_id: str, filename: str, filesize: int, expected_sha256: str = "", target_dir: Optional[str] = None, resume_offset: int = 0) -> str:
         filename = unicodedata.normalize('NFC', filename)
         upload_folder = self.resolve_target_folder(target_dir)
 
@@ -72,19 +72,57 @@ class FileManager:
         rel_path = os.path.join(*norm_parts)
         dest_path = os.path.join(upload_folder, rel_path)
         os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        part_path = dest_path + ".part"
 
-        file_handle = open(dest_path, "wb")
+        if transfer_id in self.active_transfers:
+            self.abort_upload(transfer_id, remove_part=False)
+
+        mode = "r+b" if (resume_offset > 0 and os.path.exists(part_path) and os.path.getsize(part_path) >= resume_offset) else "wb"
+        file_handle = open(part_path, mode)
+        hasher = hashlib.sha256()
+        received_size = 0
+        if mode == "r+b":
+            file_handle.seek(0)
+            remaining = resume_offset
+            while remaining > 0:
+                buf = file_handle.read(min(65536, remaining))
+                if not buf:
+                    break
+                hasher.update(buf)
+                received_size += len(buf)
+                remaining -= len(buf)
+            file_handle.truncate(received_size)
+
         self.active_transfers[transfer_id] = {
             "path": dest_path,
+            "part_path": part_path,
             "target_dir": upload_folder,
             "filename": os.path.basename(dest_path),
             "expected_size": filesize,
-            "received_size": 0,
-            "hasher": hashlib.sha256(),
+            "received_size": received_size,
+            "hasher": hasher,
             "expected_sha256": expected_sha256,
             "handle": file_handle
         }
         return dest_path
+
+    def abort_upload(self, transfer_id: str, remove_part: bool = True):
+        item = self.active_transfers.pop(transfer_id, None)
+        if not item:
+            return
+        try:
+            item["handle"].close()
+        except Exception:
+            pass
+        if remove_part and item.get("part_path") and os.path.exists(item["part_path"]):
+            try:
+                os.remove(item["part_path"])
+            except Exception:
+                pass
+
+    def close_all_transfers(self):
+        for tid in list(self.active_transfers.keys()):
+            self.abort_upload(tid, remove_part=False)
 
     def write_chunk(self, transfer_id: str, chunk_data: bytes) -> Dict[str, Any]:
         if transfer_id not in self.active_transfers:
@@ -113,6 +151,16 @@ class FileManager:
         is_valid = True
         if item["expected_sha256"]:
             is_valid = (calculated_sha.lower() == item["expected_sha256"].lower())
+
+        part_path = item.get("part_path")
+        if part_path and os.path.exists(part_path):
+            if is_valid:
+                os.replace(part_path, item["path"])
+            else:
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
 
         return {
             "status": "success" if is_valid else "corrupted",

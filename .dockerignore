@@ -5,6 +5,12 @@ node_modules
 dist
 build
 scratch
+tests
+.env
+.env.*
+*.db
+*.db-*
+relay-server/keys/ed25519_private.pem
 *.exe
 *.dmg
 *.AppImage

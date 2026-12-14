@@ -40,14 +40,41 @@ class AudioCapture:
 
     def _capture_thread_main(self):
         if not self.is_wasapi_available:
+            if self._try_sounddevice_loop():
+                return
             self._mock_loop()
             return
 
         try:
             self._wasapi_loop()
         except Exception as e:
-            logger.warning(f"[AudioCapture] WASAPI loopback unavailable or failed: {e}. Falling back to mock/silent capture.")
-            self._mock_loop()
+            logger.warning(f"[AudioCapture] WASAPI loopback unavailable or failed: {e}. Trying sounddevice/mock fallback.")
+            if not self._try_sounddevice_loop():
+                self._mock_loop()
+
+    def _try_sounddevice_loop(self) -> bool:
+        """Cross-platform audio capture via sounddevice for macOS/Linux (falls back cleanly when headless/no device)."""
+        try:
+            import sounddevice as sd
+        except ImportError:
+            return False
+        chunk_frames = int(self.sample_rate * 0.02)  # 20ms low-latency frame
+        try:
+            with sd.RawInputStream(
+                samplerate=self.sample_rate,
+                channels=self.channels,
+                dtype="int16",
+                blocksize=chunk_frames,
+            ) as stream:
+                logger.info("[AudioCapture] Running sounddevice capture (%dHz, %dch).", self.sample_rate, self.channels)
+                while self.running:
+                    data, _ = stream.read(chunk_frames)
+                    if data and self.on_chunk:
+                        self.on_chunk(bytes(data), self.sample_rate, self.channels)
+            return True
+        except Exception as err:
+            logger.debug("[AudioCapture] sounddevice unavailable: %s", err)
+            return False
 
     def _wasapi_loop(self):
         import ctypes
@@ -210,7 +237,21 @@ class AudioCapture:
                     # Sleep 50ms when idle to eliminate CPU drain and WebSocket congestion
                     time.sleep(0.05)
         finally:
-            v_call(p_client, 11, []) # Stop
+            try:
+                v_call(p_client, 11, []) # Stop
+            except Exception:
+                pass
+            for ptr in (p_capture, p_client, p_device, p_enum):
+                try:
+                    if ptr and getattr(ptr, "value", None):
+                        v_call(ptr, 2, [])  # IUnknown::Release
+                except Exception:
+                    pass
+            try:
+                if 'pwfx' in locals() and pwfx and getattr(pwfx, "value", None):
+                    ole32.CoTaskMemFree(pwfx)
+            except Exception:
+                pass
             ole32.CoUninitialize()
 
     def _mock_loop(self):

@@ -12,6 +12,8 @@ import sys
 import sqlite3
 import json
 import time
+import threading
+import uuid
 from pathlib import Path
 
 
@@ -31,6 +33,7 @@ def get_client_data_dir() -> Path:
 
 class ClientLocalDB:
     def __init__(self, db_path: Path | None = None):
+        self._lock = threading.Lock()
         if db_path is None:
             self.db_path = get_client_data_dir() / "client_cache.db"
         else:
@@ -177,10 +180,60 @@ class ClientLocalDB:
             conn.close()
 
     def get_recent_history(self, limit: int = 10) -> list[dict]:
-        conn = self._get_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM quick_history ORDER BY last_connected DESC LIMIT ?", (limit,))
-            return [dict(r) for r in cur.fetchall()]
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT * FROM quick_history ORDER BY last_connected DESC LIMIT ?", (limit,))
+                return [dict(r) for r in cur.fetchall()]
+            finally:
+                conn.close()
+
+    # --- Offline Sync Mutation Queue ---
+    def enqueue_sync(self, action: str, payload: dict) -> str:
+        item_id = uuid.uuid4().hex
+        now = time.time()
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    conn.execute(
+                        "INSERT INTO offline_sync_queue (id, action, payload, created_at, status) VALUES (?, ?, ?, ?, 'pending')",
+                        (item_id, str(action), json.dumps(payload or {}), now),
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+        return item_id
+
+    def get_pending_sync(self, limit: int = 50) -> list[dict]:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT id, action, payload, created_at, status FROM offline_sync_queue WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?",
+                    (limit,),
+                )
+                rows = []
+                for r in cur.fetchall():
+                    d = dict(r)
+                    try:
+                        d["payload"] = json.loads(d.get("payload") or "{}")
+                    except Exception:
+                        d["payload"] = {}
+                    rows.append(d)
+                return rows
+            finally:
+                conn.close()
+
+    def mark_sync_done(self, item_id: str) -> bool:
+        with self._lock:
+            conn = self._get_connection()
+            try:
+                with conn:
+                    cur = conn.execute("DELETE FROM offline_sync_queue WHERE id = ?", (str(item_id),))
+                    conn.commit()
+                    return cur.rowcount > 0
+            finally:
+                conn.close()

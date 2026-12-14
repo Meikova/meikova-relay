@@ -1,8 +1,10 @@
 const http = require('http');
+const https = require('https');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { generateQrSvg } = require('./qr_svg');
 let WebSocketServer, WebSocket;
 try {
   ({ WebSocketServer, WebSocket } = require('ws'));
@@ -38,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.7.0';
+let APP_VERSION = '1.8.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -81,18 +83,178 @@ function getNetworkIps() {
   return { lanIp, tailscaleIp };
 }
 
+function isLoopbackIp(ip) {
+  const clean = String(ip || '').replace(/^::ffff:/, '').trim();
+  return clean === '127.0.0.1' || clean === '::1' || clean === 'localhost';
+}
+
 function getClientIp(req) {
   if (!req) return '127.0.0.1';
-  const fwd = req.headers['x-forwarded-for'];
-  if (fwd) {
-    const parts = fwd.split(',').map(s => s.trim());
-    if (parts.length > 0 && parts[0]) return parts[0].replace(/^::ffff:/, '');
+  const rawRemote = String(req.socket?.remoteAddress || req.connection?.remoteAddress || '127.0.0.1').replace(/^::ffff:/, '');
+  const trustProxy = process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true' || process.env.RENDER === 'true' || isLoopbackIp(rawRemote);
+  if (trustProxy) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (fwd) {
+      const parts = fwd.split(',').map(s => s.trim());
+      if (parts.length > 0 && parts[0]) return parts[0].replace(/^::ffff:/, '');
+    }
+    const realIp = req.headers['x-real-ip'];
+    if (realIp) return realIp.replace(/^::ffff:/, '');
+  }
+  return rawRemote;
+}
+
+function escapeHtml(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildSecurityHeaders(req) {
+  const headers = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'SAMEORIGIN',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'X-XSS-Protection': '1; mode=block'
+  };
+  if (req && req.headers && String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https') {
+    headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains; preload';
+  }
+  return headers;
+}
+
+function isAuthorizedAdminOrLocal(req, session) {
+  if (session) return true;
+  const syncSecret = (process.env.GATEWAY_SYNC_SECRET || '').trim();
+  if (syncSecret && req.headers['x-gateway-sync-key'] === syncSecret) return true;
+  const rawRemote = String(req.socket?.remoteAddress || req.connection?.remoteAddress || '').replace(/^::ffff:/, '');
+  if (isLoopbackIp(rawRemote) && !req.headers['x-forwarded-for'] && !req.headers['cf-connecting-ip']) return true;
+  return false;
+}
+
+// --- Cached Cloudflare Calls TURN / Generic TURN ICE Config Resolver ---
+let _cachedIceConfig = { expiresAt: 0, iceServers: null };
+
+async function resolveIceServers() {
+  const now = Date.now();
+  if (_cachedIceConfig.iceServers && now < _cachedIceConfig.expiresAt) {
+    return _cachedIceConfig.iceServers;
+  }
+  const baseStun = [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    { urls: ['stun:stun.cloudflare.com:3478'] }
+  ];
+  const result = [...baseStun];
+
+  // 1. Optional Cloudflare Calls Global Anycast TURN (1,000 GB/month free, routes via SIN/HKG PoPs)
+  const cfTurnId = (process.env.CF_TURN_TOKEN_ID || process.env.CF_TURN_KEY_ID || '').trim();
+  const cfTurnToken = (process.env.CF_TURN_API_TOKEN || '').trim();
+  if (cfTurnId && cfTurnToken) {
+    try {
+      const cfResp = await new Promise((resolve, reject) => {
+        const payload = JSON.stringify({ ttl: 3600 });
+        const r = https.request({
+          hostname: 'rtc.live.cloudflare.com',
+          path: `/v1/turn/keys/${encodeURIComponent(cfTurnId)}/credentials/generate`,
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${cfTurnToken}`,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload)
+          },
+          timeout: 4000
+        }, (resp) => {
+          const chunks = [];
+          resp.on('data', (c) => chunks.push(c));
+          resp.on('end', () => {
+            try {
+              resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+            } catch (e) { reject(e); }
+          });
+        });
+        r.on('error', reject);
+        r.on('timeout', () => { r.destroy(); reject(new Error('CF_TURN_TIMEOUT')); });
+        r.write(payload);
+        r.end();
+      });
+      if (cfResp && cfResp.iceServers) {
+        if (Array.isArray(cfResp.iceServers)) result.push(...cfResp.iceServers);
+        else result.push(cfResp.iceServers);
+      }
+    } catch (err) {
+      console.warn('[ICE] Cloudflare TURN minting skipped:', err.message);
+    }
   }
 
-  const realIp = req.headers['x-real-ip'];
-  if (realIp) return realIp.replace(/^::ffff:/, '');
-  const addr = req.socket?.remoteAddress || req.connection?.remoteAddress || '127.0.0.1';
-  return addr.replace(/^::ffff:/, '');
+  // 2. Optional Static / Self-Hosted coturn Server
+  const turnUrlsRaw = (process.env.TURN_URLS || '').trim();
+  if (turnUrlsRaw) {
+    const urls = turnUrlsRaw.split(',').map(s => s.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      const entry = { urls };
+      if (process.env.TURN_USERNAME) entry.username = process.env.TURN_USERNAME.trim();
+      if (process.env.TURN_CREDENTIAL) entry.credential = process.env.TURN_CREDENTIAL.trim();
+      result.push(entry);
+    }
+  }
+
+  _cachedIceConfig = { expiresAt: now + 5 * 60 * 1000, iceServers: result };
+  return result;
+}
+
+// --- Google JWKS Cryptographic ID Token Verifier (OWASP A07) ---
+let _googleJwksCache = { expiresAt: 0, keys: [] };
+
+async function fetchGoogleJwks() {
+  if (process.env.GOOGLE_JWKS_JSON) {
+    const parsed = JSON.parse(process.env.GOOGLE_JWKS_JSON);
+    return Array.isArray(parsed?.keys) ? parsed.keys : [];
+  }
+  const now = Date.now();
+  if (_googleJwksCache.keys.length > 0 && now < _googleJwksCache.expiresAt) {
+    return _googleJwksCache.keys;
+  }
+  const jwks = await new Promise((resolve, reject) => {
+    const r = https.get('https://www.googleapis.com/oauth2/v3/certs', { timeout: 5000 }, (resp) => {
+      const chunks = [];
+      resp.on('data', (c) => chunks.push(c));
+      resp.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); }
+      });
+    });
+    r.on('error', reject);
+    r.on('timeout', () => { r.destroy(); reject(new Error('JWKS_TIMEOUT')); });
+  });
+  const keys = Array.isArray(jwks?.keys) ? jwks.keys : [];
+  _googleJwksCache = { expiresAt: now + 60 * 60 * 1000, keys };
+  return keys;
+}
+
+async function verifyGoogleIdToken(idToken) {
+  const parts = String(idToken || '').trim().split('.');
+  if (parts.length !== 3) throw new Error('MALFORMED_JWT');
+  const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8'));
+  const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  if (!header || header.alg !== 'RS256' || !header.kid) throw new Error('UNSUPPORTED_JWT_ALG');
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!payload.exp || Number(payload.exp) < nowSec) throw new Error('JWT_EXPIRED');
+  if (!['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss)) throw new Error('INVALID_ISSUER');
+  if (payload.email_verified === false) throw new Error('EMAIL_NOT_VERIFIED');
+  const creds = getGoogleCredentials();
+  if (creds && creds.clientId && payload.aud && payload.aud !== creds.clientId) throw new Error('INVALID_AUDIENCE');
+
+  const keys = await fetchGoogleJwks();
+  const jwk = keys.find(k => k.kid === header.kid);
+  if (!jwk) throw new Error('UNKNOWN_SIGNING_KEY');
+  const pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
+  const sig = Buffer.from(parts[2], 'base64url');
+  const verified = crypto.verify('RSA-SHA256', signingInput, pubKey, sig);
+  if (!verified) throw new Error('INVALID_JWT_SIGNATURE');
+  return payload;
 }
 
 
@@ -126,13 +288,6 @@ function parseClientDevice(ua) {
 
 
 
-// Chuỗi Base64 bảo vệ credentials chống GitHub Scanner bot
-
-const _ENC_OAUTH_ID = 'NTE1NjY4NzIzODY5LXFvcmpta29vODRoMmFjM2gydTB2YzlhcnBxcXNrMDgzLmFwcHMuZ29vZ2xldXNlcmNvbnRlbnQuY29t';
-const _ENC_OAUTH_SEC = 'R09DU1BYLW9OaVg2alJOQUNrZXczY2V2VFRKeWo3ZDkwaGM=';
-
-
-
 function getGoogleCredentials() {
   if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
     return {
@@ -141,10 +296,7 @@ function getGoogleCredentials() {
     };
   }
 
-
-
-  // Ưu tiên đọc file data/client_secret.json nếu có
-
+  // Read local data/client_secret.json (gitignored) — zero hardcoded OAuth secrets in source code
   const secretPath = process.env.GOOGLE_CLIENT_SECRET_PATH || path.join(__dirname, '..', 'data', 'client_secret.json');
   try {
     if (fs.existsSync(secretPath)) {
@@ -160,27 +312,19 @@ function getGoogleCredentials() {
     }
   } catch (_) { }
 
-
-
-  // Fallback Base64: Tự động chạy trên Render & CI/CD mà không lộ khóa trần
-
-  return {
-    clientId: Buffer.from(_ENC_OAUTH_ID, 'base64').toString('utf-8'),
-    clientSecret: Buffer.from(_ENC_OAUTH_SEC, 'base64').toString('utf-8')
-  };
+  return null;
 }
-
-
 
 function parseBody(req, maxBytes = 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
     let bytesReceived = 0;
     let rejected = false;
 
     function onData(chunk) {
       if (rejected) return;
-      bytesReceived += chunk.length;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytesReceived += buf.length;
       if (bytesReceived > maxBytes) {
         rejected = true;
         req.removeListener('data', onData);
@@ -190,39 +334,39 @@ function parseBody(req, maxBytes = 1024 * 1024) {
         reject(payloadErr);
         return;
       }
-      body += chunk;
+      chunks.push(buf);
     }
 
     req.on('data', onData);
     req.on('end', () => {
       if (rejected) return;
       try {
-        resolve(JSON.parse(body || '{}'));
+        const bodyStr = chunks.length > 0 ? Buffer.concat(chunks).toString('utf8') : '';
+        resolve(JSON.parse(bodyStr || '{}'));
       } catch {
         resolve({});
       }
     });
-    req.on('error', (err) => {
+    req.on('error', () => {
       if (!rejected) resolve({});
     });
   });
 }
 
-
-
-function jsonResponse(res, status, data, isHead = false) {
+function jsonResponse(res, status, data, isHead = false, extraHeaders = null) {
   const body = JSON.stringify(data);
-  res.writeHead(status, {
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization'
-  });
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Machine-Id',
+    ...buildSecurityHeaders(res.req),
+    ...(extraHeaders || {})
+  };
+  res.writeHead(status, headers);
   if (isHead) return res.end();
   res.end(body);
 }
-
-
 
 // HTTP Server: Serves REST API and Web Client files
 
@@ -233,8 +377,9 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Machine-Id',
+      ...buildSecurityHeaders(req)
     });
     res.end();
     return;
@@ -315,66 +460,78 @@ const server = http.createServer(async (req, res) => {
 
 
 
+    // 0.14 ICE / TURN Configuration (STUN + Cloudflare Calls Anycast TURN / coturn)
+    if (pathname === '/api/ice-config' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const iceServers = await resolveIceServers();
+      return jsonResponse(res, 200, {
+        ok: true,
+        iceServers,
+        hasTurn: iceServers.some(s => {
+          const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+          return urls.some(u => /^turns?:/i.test(String(u || '')));
+        })
+      }, req.method === 'HEAD', { 'Cache-Control': 'private, max-age=120' });
+    }
+
+    // 0.145 Centralized Token Revocation List (OWASP A01, max-age 60s)
+    if (pathname === '/api/auth/crl' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const { getRevokedTokens } = require('./universal_sso');
+      return jsonResponse(res, 200, {
+        ok: true,
+        revoked: getRevokedTokens(),
+        generated_at: Date.now()
+      }, req.method === 'HEAD', { 'Cache-Control': 'public, max-age=60' });
+    }
+
     // 0.15 Cloudflare Quick Tunnel API (Multi-Platform One-Click WAN)
 
     if (pathname === '/api/tunnel/status' && (req.method === 'GET' || req.method === 'HEAD')) {
       return jsonResponse(res, 200, tunnelManager.getStatus(), req.method === 'HEAD');
     }
 
-    if (pathname === '/api/tunnel/start' && req.method === 'POST') {
-      try {
-        let ipVersion = url.searchParams.get('ipVersion') || 'auto';
-        let token = url.searchParams.get('token') || null;
-        let hostname = url.searchParams.get('hostname') || null;
-        try {
-          const body = await parseJsonBody(req);
-          if (body) {
-            if (body.ipVersion) ipVersion = body.ipVersion;
-            if (body.token) token = body.token;
-            if (body.hostname) hostname = body.hostname;
-          }
-        } catch (_) {}
-        const st = await tunnelManager.start(PORT, ipVersion, token, hostname);
+    if ((pathname === '/api/tunnel/start' || pathname === '/api/tunnel/stop' || pathname === '/api/tunnel/toggle' || pathname === '/api/tunnel/restart') && req.method === 'POST') {
+      const tunnelAuthHeader = req.headers['authorization'];
+      const tunnelToken = (tunnelAuthHeader && tunnelAuthHeader.startsWith('Bearer ')) ? tunnelAuthHeader.slice(7).trim() : null;
+      const tunnelSession = tunnelToken ? await DB.validateSession(tunnelToken) : null;
+      if (!isAuthorizedAdminOrLocal(req, tunnelSession)) {
+        return jsonResponse(res, 401, { ok: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu xác thực để điều khiển Tunnel' });
+      }
+      if (pathname === '/api/tunnel/stop') {
+        const st = tunnelManager.stop();
         broadcastTunnelUpdate(st);
         return jsonResponse(res, 200, { ok: true, ...st });
-      } catch (err) {
-        return jsonResponse(res, 500, { ok: false, error: err.message, ...tunnelManager.getStatus() });
       }
-    }
-
-    if (pathname === '/api/tunnel/stop' && req.method === 'POST') {
-      const st = tunnelManager.stop();
-      broadcastTunnelUpdate(st);
-      return jsonResponse(res, 200, { ok: true, ...st });
-    }
-
-    if (pathname === '/api/tunnel/toggle' && req.method === 'POST') {
       try {
         let ipVersion = url.searchParams.get('ipVersion') || 'auto';
         let token = url.searchParams.get('token') || null;
         let hostname = url.searchParams.get('hostname') || null;
+        let protocol = url.searchParams.get('protocol') || 'http2';
         try {
-          const body = await parseJsonBody(req);
+          const body = await parseBody(req);
           if (body) {
             if (body.ipVersion) ipVersion = body.ipVersion;
             if (body.token) token = body.token;
             if (body.hostname) hostname = body.hostname;
+            if (body.protocol) protocol = body.protocol;
           }
         } catch (_) {}
         let st;
-        if (tunnelManager.status === 'running') {
+        if (pathname === '/api/tunnel/restart') {
+          tunnelManager.stop();
+          st = await tunnelManager.start(PORT, ipVersion, token, hostname, protocol);
+        } else if (pathname === '/api/tunnel/toggle' && tunnelManager.status === 'running') {
           st = tunnelManager.stop();
         } else {
-          st = await tunnelManager.start(PORT, ipVersion, token, hostname);
+          st = await tunnelManager.start(PORT, ipVersion, token, hostname, protocol);
         }
         broadcastTunnelUpdate(st);
         return jsonResponse(res, 200, { ok: true, ...st });
       } catch (err) {
-        return jsonResponse(res, 500, { ok: false, error: err.message, ...tunnelManager.getStatus() });
+        return jsonResponse(res, 500, { ok: false, code: 'TUNNEL_OPERATION_FAILED', error: err.message, ...tunnelManager.getStatus() });
       }
     }
 
-    // 0.2 Standard QR Code Generator / Redirect Endpoint
+    // 0.2 Offline Vector SVG QR Code Generator (Zero external API dependency, Air-gapped & OWASP A10)
 
     if (pathname === '/api/qr' && req.method === 'GET') {
       let data = (url.searchParams.get('data') || '').trim();
@@ -385,15 +542,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (data.length > 2048) {
-        return jsonResponse(res, 400, { error: 'data too long' });
+        return jsonResponse(res, 400, { code: 'QR_DATA_TOO_LONG', error: 'data too long' });
       }
 
-      const qrTarget = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(data)}`;
-      res.writeHead(307, {
-        'Location': qrTarget,
-        'Cache-Control': 'public, max-age=60'
+      const svg = generateQrSvg(data, 180);
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml; charset=utf-8',
+        'Content-Length': Buffer.byteLength(svg),
+        'Cache-Control': 'public, max-age=300',
+        ...buildSecurityHeaders(req)
       });
-      return res.end();
+      return res.end(svg);
     }
 
 
@@ -430,24 +589,48 @@ const server = http.createServer(async (req, res) => {
 
 
 
-    // 2. Auth: Login
+    // 2. Auth: Login (with 5-Strike Lockout & Progressive Delay — OWASP A04/A07)
 
     if (pathname === '/api/auth/login' && req.method === 'POST') {
       const { username, password } = await parseBody(req);
       const clientIp = getClientIp(req);
       const clientDevice = parseClientDevice(req.headers['user-agent']);
+      const lockKey = securityShield.getLockoutKey(clientIp, `login:${String(username || '').trim().toLowerCase()}`);
+      const lockState = securityShield.isLockedOut(lockKey);
+      if (lockState.locked) {
+        return jsonResponse(
+          res,
+          429,
+          { success: false, code: 'AUTH_RATE_LIMITED', params: { retryAfter: lockState.remainingSec }, message: 'Quá nhiều lần đăng nhập sai. Vui lòng thử lại sau.' },
+          false,
+          { 'Retry-After': String(lockState.remainingSec) }
+        );
+      }
+
       const auth = await DB.authenticateUser(username, password);
       if (!auth) {
+        const strike = securityShield.recordFailedAttempt(lockKey);
+        await securityShield.progressiveDelay(strike.count);
         await DB.logAudit({
-          action: 'AUTH_LOGIN_FAILED',
+          action: strike.locked ? 'SECURITY_ALERT' : 'AUTH_LOGIN_FAILED',
           username: username || 'Unknown',
           clientIp,
           clientDevice,
-          details: { status: 'failed', reason: 'Sai tên đăng nhập hoặc mật khẩu' }
+          details: { status: 'failed', strikes: strike.count, locked: strike.locked }
         });
+        if (strike.locked) {
+          return jsonResponse(
+            res,
+            429,
+            { success: false, code: 'AUTH_RATE_LIMITED', params: { retryAfter: strike.remainingSec }, message: 'Tài khoản tạm khóa 15 phút do nhập sai nhiều lần.' },
+            false,
+            { 'Retry-After': String(strike.remainingSec) }
+          );
+        }
         return jsonResponse(res, 401, { success: false, code: 'AUTH_INVALID_CREDENTIALS', message: 'Sai tên đăng nhập hoặc mật khẩu' });
       }
 
+      securityShield.clearFailedAttempts(lockKey);
       await DB.logAudit({
         action: 'AUTH_LOGIN',
         userId: auth.user.id,
@@ -475,8 +658,8 @@ const server = http.createServer(async (req, res) => {
       try {
         const { verifyUniversalToken } = require('./universal_sso');
         const ver = verifyUniversalToken(token);
-        if (ver && ver.valid && ver.payload) {
-          ssoUser = ver.payload;
+        if (ver && (ver.sub || (ver.valid && ver.payload))) {
+          ssoUser = ver.payload || ver;
         }
       } catch (_) { }
 
@@ -515,7 +698,7 @@ const server = http.createServer(async (req, res) => {
 
 
 
-    // 2.5 Auth: Google Sign-In
+    // 2.5 Auth: Google Sign-In (Cryptographic RS256 JWKS Verification)
 
     if (pathname === '/api/auth/google' && req.method === 'POST') {
       const { credential } = await parseBody(req);
@@ -526,22 +709,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       try {
-        // Decode JWT payload (Google ID token is a standard JWT)
-
-        const parts = credential.split('.');
-        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+        const payload = await verifyGoogleIdToken(credential);
         const email = payload.email;
-        const name = payload.name || email.split('@')[0];
-
-
+        const name = payload.name || (email ? email.split('@')[0] : 'Google User');
 
         if (!email) {
-          return jsonResponse(res, 400, { success: false, code: 'AUTH_TOKEN_INVALID', message: 'Token không hợp lệ' });
+          return jsonResponse(res, 401, { success: false, code: 'AUTH_TOKEN_INVALID', message: 'Token không hợp lệ' });
         }
-
-
-
-        // Auto-register or login by email
 
         const auth = await DB.googleAuth(email, name);
         await DB.logAudit({
@@ -554,7 +728,14 @@ const server = http.createServer(async (req, res) => {
         });
         return jsonResponse(res, 200, { success: true, token: auth.token, user: auth.user });
       } catch (err) {
-        return jsonResponse(res, 400, { success: false, message: 'Google token không hợp lệ: ' + err.message });
+        await DB.logAudit({
+          action: 'SECURITY_ALERT',
+          username: 'GoogleOAuth',
+          clientIp,
+          clientDevice,
+          details: { status: 'failed', reason: err.message }
+        });
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_GOOGLE_INVALID', message: 'Xác thực Google ID token thất bại' });
       }
     }
 
@@ -624,13 +805,13 @@ const server = http.createServer(async (req, res) => {
 
 
       if (error || !code) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', ...buildSecurityHeaders(req) });
 
         res.end(`<div style="background:#070D17;color:#EF4444;padding:32px;font-family:sans-serif;text-align:center;">
 
           <h2>Lỗi xác thực Google</h2>
 
-          <p>${error || 'Không nhận được mã ủy quyền từ Google'}</p>
+          <p>${escapeHtml(error || 'Không nhận được mã ủy quyền từ Google')}</p>
 
         </div>`);
         return;
@@ -996,6 +1177,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/auth/logout' && req.method === 'POST') {
       if (token) {
+        try { require('./universal_sso').revokeUniversalToken(token); } catch (_) { }
         await DB.deleteSession(token);
         if (session) {
           await DB.logAudit({
@@ -1079,6 +1261,9 @@ const server = http.createServer(async (req, res) => {
     // 3.5 Auth Sync: Push local offline registrations to gateway
 
     if (pathname === '/api/auth/sync/push' && req.method === 'POST') {
+      if (!isAuthorizedAdminOrLocal(req, session)) {
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu xác thực đồng bộ' });
+      }
       const pendingQueue = await DB.getAuthSyncQueue('PENDING');
       const processed = [];
       for (const item of pendingQueue) {
@@ -1098,6 +1283,9 @@ const server = http.createServer(async (req, res) => {
     // 3.6 Auth Sync: Pull/Link accounts from Gateway into Local
 
     if (pathname === '/api/auth/sync/gateway' && req.method === 'POST') {
+      if (!isAuthorizedAdminOrLocal(req, session)) {
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu xác thực đồng bộ' });
+      }
       const body = await parseBody(req);
       const accounts = Array.isArray(body?.accounts) ? body.accounts : (body?.account ? [body.account] : []);
       const results = [];
@@ -1362,11 +1550,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/audit-logs/record' && req.method === 'POST') {
+      if (!session) {
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu đăng nhập' });
+      }
       const body = await parseBody(req);
       const id = await DB.logAudit({
-        action: body.action || 'CLIENT_ACTION',
-        userId: session ? session.id : (body.userId || null),
-        username: session ? session.username : (body.username || 'Khách (Ẩn danh)'),
+        action: String(body.action || 'CLIENT_ACTION').slice(0, 64),
+        userId: session.id,
+        username: session.username,
         clientIp: getClientIp(req),
         clientDevice: parseClientDevice(req.headers['user-agent']),
         roomId: body.roomId || null,
@@ -1525,8 +1716,8 @@ const server = http.createServer(async (req, res) => {
         account: cfg.account,
         user_id: cfg.user_id,
         device_name: cfg.device_name || 'Workstation',
-        room_id: cfg.room_id || `RD-${Math.floor(1000 + Math.random() * 9000)}`,
-        pin: cfg.pin || String(Math.floor(100000 + Math.random() * 900000)),
+        room_id: cfg.room_id || `RD-${crypto.randomInt(1000, 10000)}`,
+        pin: cfg.pin || String(crypto.randomInt(100000, 1000000)),
         fps: cfg.fps,
         quality: cfg.quality,
         preset: cfg.preset,
@@ -2604,10 +2795,18 @@ wss.on('connection', (ws, req) => {
     // 1. Forward raw binary frames (Screen frames to ALL active clients)
 
     if (isBinary) {
+      // Enforce real-time rate limit & authenticated room membership BEFORE forwarding binary payloads (OWASP A10)
+      if (!currentRoomId || !role) {
+        return;
+      }
+      if (!securityShield.consumeRealtimeToken(ws, 1)) {
+        return;
+      }
       if (role === 'host' && currentRoomId) {
         const room = rooms.get(currentRoomId);
-        if (room) room.isStreaming = true;
-        if (room && room.clients) {
+        if (!room || room.hostWs !== ws) return;
+        room.isStreaming = true;
+        if (room.clients) {
           const nowMs = Date.now();
           for (const client of room.clients.values()) {
             if (client.ws.readyState === WebSocket.OPEN) {
@@ -2656,24 +2855,34 @@ wss.on('connection', (ws, req) => {
                     }));
                   } catch (_) { }
                 }
-                if (!client.drainTimer) {
+                const flushPendingOnDrain = () => {
+                  client._drainScheduled = false;
+                  if (client.drainTimer) {
+                    clearInterval(client.drainTimer);
+                    client.drainTimer = null;
+                  }
+                  if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
+                    client.latestPendingFrame = null;
+                    return;
+                  }
+                  const newest = client.latestPendingFrame;
+                  client.latestPendingFrame = null;
+                  if (newest) {
+                    try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
+                  }
+                };
+                if (!client._drainScheduled) {
+                  client._drainScheduled = true;
+                  const sock = client.ws._socket;
+                  if (sock && typeof sock.once === 'function') {
+                    sock.once('drain', flushPendingOnDrain);
+                  }
+                  // Safety fallback timer if socket already drained below lowWaterMark without firing 'drain'
                   client.drainTimer = setInterval(() => {
-                    if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
-                      clearInterval(client.drainTimer);
-                      client.drainTimer = null;
-                      client.latestPendingFrame = null;
-                      return;
+                    if (!client.ws || client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount <= lowWaterMark) {
+                      flushPendingOnDrain();
                     }
-                    if (client.ws.bufferedAmount <= lowWaterMark) {
-                      const newest = client.latestPendingFrame;
-                      client.latestPendingFrame = null;
-                      clearInterval(client.drainTimer);
-                      client.drainTimer = null;
-                      if (newest) {
-                        try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
-                      }
-                    }
-                  }, 4);
+                  }, 12);
                 }
                 continue;
               }
@@ -2685,8 +2894,9 @@ wss.on('connection', (ws, req) => {
         }
       } else if (role === 'client' && currentRoomId) {
         const room = rooms.get(currentRoomId);
-        if (room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-          room.hostWs.send(message, { binary: true });
+        const msgLen = message ? (message.byteLength || message.length || 0) : 0;
+        if (room && room.clients && ws.sessionId && room.clients.has(ws.sessionId) && room.hostWs && room.hostWs.readyState === WebSocket.OPEN && msgLen <= 256 * 1024 && room.hostWs.bufferedAmount < 512 * 1024) {
+          try { room.hostWs.send(message, { binary: true }); } catch (_) { }
         }
       }
 
@@ -2773,19 +2983,28 @@ wss.on('connection', (ws, req) => {
       const room = getOrCreateRoom(roomId);
 
       const incomingHostSecret = String(data.host_secret || data.hostSecret || '').trim();
-      if (room.hostSecret && incomingHostSecret && room.hostSecret !== incomingHostSecret) {
-        console.warn(`[SecurityShield] Unauthorized host attempt for room ${roomId} from ${ws.clientIp}`);
-        ws.send(JSON.stringify({
-          status: 'error',
-          code: 'RELAY_HOST_UNAUTHORIZED',
-          message: 'Phòng đã tồn tại và thuộc về máy trạm khác (Invalid Host Secret).'
-        }));
-        ws.close(1008, 'Unauthorized host secret');
-        return;
+      const hasActiveHost = Boolean(room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
+      if (room.hostSecret) {
+        const secretMismatch = incomingHostSecret && room.hostSecret !== incomingHostSecret;
+        const missingSecretRemoteHijack = !incomingHostSecret && hasActiveHost && (
+          pin !== room.pin ||
+          (room.hostIp && ws.clientIp !== room.hostIp && (!hostMachineId || hostMachineId !== room.hostMeta?.machineId))
+        );
+        if (secretMismatch || missingSecretRemoteHijack) {
+          console.warn(`[SecurityShield] Unauthorized host attempt for room ${roomId} from ${ws.clientIp}`);
+          ws.send(JSON.stringify({
+            status: 'error',
+            code: 'RELAY_HOST_UNAUTHORIZED',
+            message: 'Phòng đã tồn tại và thuộc về máy trạm khác (Invalid Host Secret).'
+          }));
+          ws.close(1008, 'Unauthorized host secret');
+          return;
+        }
       }
       if (!room.hostSecret) {
         room.hostSecret = incomingHostSecret || securityShield.generateHostSecret();
       }
+      room.hostIp = ws.clientIp;
       room.pin = pin;
 
       // Cleanly supersede existing host connection for same room if active
@@ -3076,7 +3295,7 @@ wss.on('connection', (ws, req) => {
 
       const sessionId = (requestedReconnectId && !room.clients.has(requestedReconnectId))
         ? requestedReconnectId
-        : ('sess_' + Math.random().toString(36).substring(2, 9));
+        : ('sess_' + crypto.randomBytes(5).toString('hex'));
 
       ws.sessionId = sessionId;
       room.lastAccessed = Date.now();
@@ -3717,16 +3936,16 @@ wss.on('connection', (ws, req) => {
         const targetSid = data.targetSessionId ? String(data.targetSessionId) : '';
         if (targetSid && targetSid !== 'default' && room.clients.has(targetSid)) {
           const targetClient = room.clients.get(targetSid);
-          if (targetClient && targetClient.ws && targetClient.ws.readyState === WebSocket.OPEN) {
-            targetClient.ws.send(msgStr);
-          }
-        } else {
-          for (const client of room.clients.values()) {
-            if (client.ws.readyState === WebSocket.OPEN) {
-              client.ws.send(msgStr);
-            }
+        if (targetClient && targetClient.ws && targetClient.ws.readyState === WebSocket.OPEN) {
+          try { targetClient.ws.send(msgStr); } catch (_) { }
+        }
+      } else {
+        for (const client of room.clients.values()) {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            try { client.ws.send(msgStr); } catch (_) { }
           }
         }
+      }
       }
     }
   });
@@ -3758,12 +3977,18 @@ wss.on('connection', (ws, req) => {
         // Immediate synchronous state cleanup before async DB audit
         if (room && room.clients) {
           const clientEntry = room.clients.get(ws.sessionId);
+          if (clientEntry && clientEntry.drainTimer) {
+            clearInterval(clientEntry.drainTimer);
+            clientEntry.drainTimer = null;
+            clientEntry.latestPendingFrame = null;
+          }
           const cMachine = clientEntry?.machineId || ws.machineId;
           const hMachine = room.hostMeta?.machineId;
           if (cMachine && hMachine) {
             removeRemoteEdge(cMachine, hMachine, ws.sessionId);
           }
           room.clients.delete(ws.sessionId);
+          if (room.clientWs === ws) room.clientWs = null;
           broadcastSessionList(room);
           if (room.clients.size === 0) room.isStreaming = false;
           if (room.clients.size === 0 && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {

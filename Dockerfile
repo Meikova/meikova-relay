@@ -20,10 +20,14 @@ RUN npm ci --omit=dev
 WORKDIR /app
 COPY . .
 
+RUN mkdir -p /app/relay-server/data && chown -R node:node /app
+
 WORKDIR /app/relay-server
+USER node
 EXPOSE 8080
 
 ENV PORT=8080 \
-    NODE_ENV=production
+    NODE_ENV=production \
+    TRUST_PROXY=1
 
 CMD ["node", "--experimental-sqlite", "server.js"]

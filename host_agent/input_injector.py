@@ -124,11 +124,11 @@ class InputInjector:
 
         if monitor_rect:
             m_left, m_top, m_right, m_bottom = monitor_rect
-            px = m_left + clamped_x * (m_right - m_left)
-            py = m_top + clamped_y * (m_bottom - m_top)
+            px = m_left + clamped_x * max(1, (m_right - m_left) - 1)
+            py = m_top + clamped_y * max(1, (m_bottom - m_top) - 1)
         else:
-            px = vx + clamped_x * vw
-            py = vy + clamped_y * vh
+            px = vx + clamped_x * max(1, vw - 1)
+            py = vy + clamped_y * max(1, vh - 1)
 
         if SendInput is not None and INPUT is not None:
             dx = int((px - vx) * 65535.0 / max(1, vw - 1))
@@ -148,6 +148,29 @@ class InputInjector:
         try:
             import pyautogui
             pyautogui.moveTo(int(px), int(py))
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def mouse_move_relative(cls, dx: int, dy: int) -> bool:
+        """Relative mouse movement for Pointer Lock (3D/CAD/games) with zero absolute warp overhead."""
+        rdx, rdy = int(dx), int(dy)
+        if rdx == 0 and rdy == 0:
+            return True
+        if SendInput is not None and INPUT is not None:
+            inp = INPUT()
+            inp.type = INPUT_MOUSE
+            inp.u.mi.dx = rdx
+            inp.u.mi.dy = rdy
+            inp.u.mi.mouseData = 0
+            inp.u.mi.dwFlags = MOUSEEVENTF_MOVE
+            inp.u.mi.time = 0
+            inp.u.mi.dwExtraInfo = MEIKOVA_INPUT_MAGIC
+            return cls._send(inp)
+        try:
+            import pyautogui
+            pyautogui.moveRel(rdx, rdy)
             return True
         except Exception:
             return False
@@ -636,9 +659,9 @@ class InputInjector:
         released = 0
         if user32:
             try:
-                cls.mouse_up("left")
-                cls.mouse_up("right")
-                cls.mouse_up("middle")
+                cls.mouse_up(0)
+                cls.mouse_up(1)
+                cls.mouse_up(2)
                 released += 3
                 # Release all 256 virtual keycodes (range(1, 256))
                 for vk in range(1, 256):
@@ -682,7 +705,7 @@ class InputInjector:
                 time.sleep(0.2)
 
             if password:
-                cls.type_text(password)
+                cls.type_unicode(password)
                 time.sleep(0.1)
                 cls.key_down(0x0D)
                 time.sleep(0.05)
