@@ -78,6 +78,20 @@ class TestRealtimeStreamingAndWebRTC(unittest.TestCase):
         self.assertIs(enc._ctx, ctx_before, "Minor ABR step must not stall encoder by reopening context")
         enc.close()
 
+        # Verify H.264 is prioritized BEFORE HEVC when both are requested (universal 0.5ms GPU WebCodecs decode)
+        enc_both = AdaptiveVideoEncoder(prefer_h264=True, prefer_vp8=True, prefer_hevc=True, bitrate_kbps=5000)
+        both_specs = enc_both._candidate_specs()
+        if both_specs:
+            self.assertEqual(both_specs[0][0], 1, "CODEC_H264 must be prioritized ahead of HEVC for universal WebCodecs decode")
+        enc_both.close()
+
+        # Verify parseAvcCodecFromAnnexB in web-client/js/app.js emits W3C-valid lowercase 'avc1.42C028' (NOT 'AVC1.42C028')
+        app_src = (ROOT / "web-client" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("`avc1.${p}${c}${l}`.toUpperCase()", app_src, "Uppercase AVC1 prefix causes WebCodecs NotSupportedError")
+        self.assertIn("`avc1.${(p + c + l).toUpperCase()}`", app_src)
+        self.assertIn("notifyHostVideoCodecFallback", app_src)
+        self.assertIn("videoDecoderLastCodec", app_src)
+
     def test_bounded_idle_refinement_skips_wan_jpeg_bomb(self):
         cap = ScreenCapture(quality=80, max_width=None)
         self.addCleanup(cap.close)

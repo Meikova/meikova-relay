@@ -61,7 +61,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.8.2"
+APP_VERSION = "1.8.3"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -1298,7 +1298,16 @@ class HostService:
                 if frame_bytes and self.frame_queue is not None:
                     if self.frame_queue.full():
                         try:
-                            self.frame_queue.get_nowait()
+                            dropped_q = self.frame_queue.get_nowait()
+                            # Never silently drop an un-sent MKV1 P-frame without requesting a fresh IDR keyframe
+                            if (
+                                isinstance(dropped_q, (bytes, bytearray))
+                                and len(dropped_q) >= 6
+                                and dropped_q[:4] == b"MKV1"
+                                and not (len(frame_bytes) >= 6 and frame_bytes[:4] == b"MKV1" and (frame_bytes[5] & 0x01))
+                                and hasattr(self.capture, "request_video_keyframe")
+                            ):
+                                self.capture.request_video_keyframe()
                         except asyncio.QueueEmpty:
                             pass
                     try:
@@ -1406,7 +1415,14 @@ class HostService:
                 if frame:
                     while not self.frame_queue.empty():
                         try:
-                            frame = self.frame_queue.get_nowait()
+                            nxt = self.frame_queue.get_nowait()
+                            # Keep sequential MKV1 P-frames intact unless superseded by an IDR keyframe or full JPEG
+                            prev_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                            nxt_is_mkv = isinstance(nxt, (bytes, bytearray)) and len(nxt) >= 6 and nxt[:4] == b"MKV1"
+                            nxt_is_kf = nxt_is_mkv and bool(nxt[5] & 0x01)
+                            if prev_is_mkv and nxt_is_mkv and not nxt_is_kf and hasattr(self.capture, "request_video_keyframe"):
+                                self.capture.request_video_keyframe()
+                            frame = nxt
                         except asyncio.QueueEmpty:
                             break
 
@@ -1462,8 +1478,9 @@ class HostService:
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
                         effective_max_in_flight = max(1, min(max_in_flight, cwnd))
                         if is_video_pkt:
-                            # Tiny 5-25KB H.264/HEVC/VP8 frames pipeline safely without JPEG bufferbloat
-                            effective_max_in_flight = max(effective_max_in_flight, 4 if is_lan else min(6, max(3, cwnd)))
+                            # Tiny 5-25KB H.264/VP8 frames pipeline smoothly across 100-150ms WAN RTT
+                            # without exceeding the 480KB max_inflight_bytes ceiling
+                            effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
                         max_inflight_bytes = (768 * 1024) if is_lan else ((220 * 1024) if cwnd <= 1 else (480 * 1024))
 
                         rtt_ms_est = max(
@@ -2446,7 +2463,8 @@ class HostService:
                     if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
                         sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
                         ice_srv = event.get("ice_servers") if isinstance(event.get("ice_servers"), list) else None
-                        want_rtp = bool(caps.get("webrtc_rtp", False))
+                        # Avoid duplicate CPU-heavy aiortc RTP software encoding alongside GPU MKV1 DataChannel
+                        want_rtp = bool(caps.get("force_rtp_video", False))
                         self._schedule_webrtc_offer(ws, session_id=sess_id, ice_servers=ice_srv, enable_rtp_video=want_rtp)
                     initial_frame = self.capture.capture_frame(force=True)
                     if initial_frame:
@@ -2465,6 +2483,23 @@ class HostService:
                         getattr(self.capture, "video_codec_enabled", False),
                         AIORTC_AVAILABLE and bool(caps.get("webrtc_p2p", False)),
                     )
+                    continue
+
+                elif ev_type == "video_codec_fallback":
+                    logger.warning(f"[Stream] Client requested video_codec_fallback ({event.get('reason', 'unknown')}) -> switching cleanly to TurboJPEG/MKD1.")
+                    if hasattr(self.capture, "set_video_codec_enabled"):
+                        self.capture.set_video_codec_enabled(False)
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
+                    self._force_full_frame = True
+                    self.frames_in_flight = 0
+                    self._bytes_in_flight = 0
+                    if self.ack_event:
+                        self.ack_event.set()
+                    fb_frame = self.capture.capture_frame(force=True)
+                    if fb_frame:
+                        self._last_sent_frame_obj_id = id(fb_frame)
+                        await self._deliver_binary_frame(ws, fb_frame, is_video_pkt=False)
                     continue
 
                 elif ev_type == "webrtc_request_offer":

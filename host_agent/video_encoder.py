@@ -241,24 +241,7 @@ class AdaptiveVideoEncoder:
     def _candidate_specs(self) -> List[Tuple[int, str, str, Dict[str, str]]]:
         avail = getattr(av, "codecs_available", set()) if av is not None else set()
         specs: List[Tuple[int, str, str, Dict[str, str]]] = []
-        if self.prefer_hevc:
-            if sys.platform == "win32":
-                if "hevc_nvenc" in avail:
-                    specs.append((CODEC_HEVC, "hevc_nvenc", "yuv420p", {
-                        "preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr",
-                    }))
-                if "hevc_qsv" in avail:
-                    specs.append((CODEC_HEVC, "hevc_qsv", "nv12", {
-                        "preset": "veryfast", "look_ahead": "0",
-                    }))
-                if "hevc_amf" in avail:
-                    specs.append((CODEC_HEVC, "hevc_amf", "yuv420p", {
-                        "usage": "ultralowlatency", "rc": "cbr",
-                    }))
-            elif sys.platform == "darwin" and "hevc_videotoolbox" in avail:
-                specs.append((CODEC_HEVC, "hevc_videotoolbox", "yuv420p", {
-                    "realtime": "1", "allow_sw": "0",
-                }))
+        # Always prioritize H.264 first: universal 0.5ms GPU WebCodecs decoding across Chrome/Edge/Safari/WebView2.
         if self.prefer_h264:
             if sys.platform == "win32":
                 if "h264_nvenc" in avail:
@@ -315,11 +298,28 @@ class AdaptiveVideoEncoder:
                     "preset": "ultrafast",
                     "tune": "zerolatency",
                     "profile": "baseline",
-                    "sliced-threads": "1",
                     "rc-lookahead": "0",
                     "intra-refresh": "1",
                     "maxrate": f"{self.bitrate_kbps}k",
                     "bufsize": f"{max(1000, self.bitrate_kbps // 2)}k",
+                }))
+        if self.prefer_hevc:
+            if sys.platform == "win32":
+                if "hevc_nvenc" in avail:
+                    specs.append((CODEC_HEVC, "hevc_nvenc", "yuv420p", {
+                        "preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "rc": "cbr",
+                    }))
+                if "hevc_qsv" in avail:
+                    specs.append((CODEC_HEVC, "hevc_qsv", "nv12", {
+                        "preset": "veryfast", "look_ahead": "0",
+                    }))
+                if "hevc_amf" in avail:
+                    specs.append((CODEC_HEVC, "hevc_amf", "yuv420p", {
+                        "usage": "ultralowlatency", "rc": "cbr",
+                    }))
+            elif sys.platform == "darwin" and "hevc_videotoolbox" in avail:
+                specs.append((CODEC_HEVC, "hevc_videotoolbox", "yuv420p", {
+                    "realtime": "1", "allow_sw": "0",
                 }))
         if self.prefer_vp8 and "libvpx" in avail:
             specs.append((CODEC_VP8, "libvpx", "yuv420p", {
@@ -474,6 +474,8 @@ class AdaptiveVideoEncoder:
                         raw_payload = self._annexb_header + raw_payload
                     if _has_sps_pps_nal(raw_payload):
                         is_kf = True
+                elif self._codec_id == CODEC_HEVC:
+                    raw_payload = _nal_stream_to_annexb(raw_payload)
 
                 flags = FLAG_KEYFRAME if is_kf else 0
                 header = HEADER_STRUCT.pack(

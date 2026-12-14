@@ -584,6 +584,7 @@ class ScreenCapture:
         self._last_frame_sent_time: float = 0.0
         self._last_encoded_frame: Optional[bytes] = None
         self._last_encoded_seq: int = 0
+        self._last_consumed_seq: int = 0
         self._last_encode_params: Optional[Tuple[Any, ...]] = None
         self.delta_enabled: bool = False
         self.suppress_standard_cursor: bool = False
@@ -967,6 +968,9 @@ class ScreenCapture:
     def commit_sent_frame(self, sent_frame_bytes: bytes):
         """Advances _prev_bgra_ref ONLY when the encoded frame is actually transmitted over WebSocket,
         so skipped intermediate capture frames automatically coalesce their dirty regions into the next delta."""
+        if sent_frame_bytes is not None:
+            self._last_consumed_seq = self._last_encoded_seq
+            self._bg_wake_event.set()
         if not self.delta_enabled or sent_frame_bytes is None:
             return
         pending = self._pending_ref_commit
@@ -1107,6 +1111,17 @@ class ScreenCapture:
                     self._bg_wake_event.wait(timeout=0.5)
                     continue
 
+                # Just-in-time MKV1 pacing: never overwrite an un-transmitted H.264/HEVC/VP8 P-frame
+                # before _send_frames_worker ships it (prevents GOP reference desync & wasted encodes).
+                if (
+                    getattr(self, "video_codec_enabled", False)
+                    and getattr(self, "_last_frame_was_video", False)
+                    and self._last_encoded_seq > getattr(self, "_last_consumed_seq", 0)
+                ):
+                    self._bg_wake_event.clear()
+                    self._bg_wake_event.wait(timeout=0.004)
+                    continue
+
                 t0 = now_poll
                 prev_seq = self._last_encoded_seq
                 try:
@@ -1225,6 +1240,7 @@ class ScreenCapture:
         self._last_frame_hash = None
         self._last_encoded_frame = None
         self._last_encoded_seq = 0
+        self._last_consumed_seq = 0
         self._prev_bgra_ref = None
         self._prev_bgra_shape = None
         self._pending_ref_commit = None

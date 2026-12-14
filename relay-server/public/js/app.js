@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.8.2';
+    const PWA_VER = '1.8.3';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -5069,7 +5069,7 @@
         webcodecs_vp8: Boolean(wcCaps.vp8),
         webcodecs_hevc: Boolean(wcCaps.hevc),
         webrtc_p2p: typeof RTCPeerConnection === 'function',
-        webrtc_rtp: typeof RTCPeerConnection === 'function' && Boolean(document.getElementById('remoteVideo')),
+        webrtc_rtp: false,
         audio_opus: Boolean(wcCaps.audioOpus),
         binary_input: true
       }
@@ -5152,8 +5152,10 @@
 
   let videoDecoder = null;
   let videoDecoderLastKey = '';
+  let videoDecoderLastCodec = 'avc1.42C028';
   let videoDecoderAwaitingKf = true;
   let videoDecoderBroken = false;
+  let videoDecoderErrorCount = 0;
   let lastVideoKfReqMs = 0;
 
   const _mki1Scratch = new ArrayBuffer(14);
@@ -5375,8 +5377,10 @@
       videoDecoder = null;
     }
     videoDecoderLastKey = '';
+    videoDecoderLastCodec = 'avc1.42C028';
     videoDecoderAwaitingKf = true;
     videoDecoderBroken = false;
+    videoDecoderErrorCount = 0;
   }
 
   function parseAvcCodecFromAnnexB(bytes) {
@@ -5393,7 +5397,8 @@
           const p = bytes[i + scLen + 1].toString(16).padStart(2, '0');
           const c = bytes[i + scLen + 2].toString(16).padStart(2, '0');
           const l = bytes[i + scLen + 3].toString(16).padStart(2, '0');
-          return `avc1.${p}${c}${l}`.toUpperCase();
+          // W3C WebCodecs requires lowercase 'avc1.' prefix with uppercase hex profile/constraint/level
+          return `avc1.${(p + c + l).toUpperCase()}`;
         }
         i += scLen;
       }
@@ -5401,11 +5406,25 @@
     return 'avc1.42C028';
   }
 
+  function notifyHostVideoCodecFallback(reason = 'decoder_error') {
+    videoDecoderBroken = true;
+    if (videoDecoder) {
+      try {
+        if (videoDecoder.state !== 'closed') videoDecoder.close();
+      } catch (_) {}
+      videoDecoder = null;
+    }
+    sendFastControl({ type: 'video_codec_fallback', reason, ts: Date.now() });
+    sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+  }
+
   function handleMKV1VideoPacket(arrayBuf) {
     if (videoDecoderBroken || typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
       const nowMs = performance.now();
       if (nowMs - lastVideoKfReqMs > 800) {
         lastVideoKfReqMs = nowMs;
+        sendFastControl({ type: 'video_codec_fallback', reason: 'unsupported', ts: Date.now() });
         sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
       }
       return;
@@ -5419,31 +5438,61 @@
     const seq = dv.getUint32(10, false);
     const isKf = (flags & 0x01) !== 0;
     const payload = new Uint8Array(arrayBuf, 14);
-    if (!payload.byteLength) return;
+    if (!payload.byteLength) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      return;
+    }
 
     if (!isKf && (videoDecoderAwaitingKf || !videoDecoder || videoDecoder.state !== 'configured')) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
       const nowMs = performance.now();
-      if (nowMs - lastVideoKfReqMs > 700) {
+      if (nowMs - lastVideoKfReqMs > 500) {
         lastVideoKfReqMs = nowMs;
         sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
       }
       return;
     }
 
-    const codecStr = codecId === 2 ? 'vp8' : (isKf ? parseAvcCodecFromAnnexB(payload) : (videoDecoderLastKey || 'avc1.42C028'));
+    // Backpressure guard: if browser GPU decoder falls behind, skip P-frames cleanly & request IDR
+    if (!isKf && videoDecoder && videoDecoder.decodeQueueSize >= 4) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      videoDecoderAwaitingKf = true;
+      const nowQ = performance.now();
+      if (nowQ - lastVideoKfReqMs > 400) {
+        lastVideoKfReqMs = nowQ;
+        sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
+      }
+      return;
+    }
+
+    let codecStr = 'avc1.42C028';
+    if (codecId === 2) {
+      codecStr = 'vp8';
+    } else if (codecId === 3) {
+      codecStr = 'hev1.1.6.L120.90';
+    } else {
+      codecStr = isKf ? parseAvcCodecFromAnnexB(payload) : (videoDecoderLastCodec || 'avc1.42C028');
+    }
     const cfgKey = `${codecStr}|${w}x${h}`;
 
     if (!videoDecoder || videoDecoder.state === 'closed') {
       try {
         videoDecoder = new VideoDecoder({
           output: (vFrame) => {
+            videoDecoderErrorCount = 0;
             enqueueReadyFullSurface(vFrame, true);
           },
           error: (err) => {
             console.warn('[MeikovaRelay] WebCodecs VideoDecoder error:', err);
+            videoDecoderErrorCount += 1;
             videoDecoderAwaitingKf = true;
+            sendFastControl({ type: 'frame_ack', ts: Date.now() });
+            if (videoDecoderErrorCount >= 3) {
+              notifyHostVideoCodecFallback(String(err && err.name ? err.name : 'decoder_error'));
+              return;
+            }
             const nowErr = performance.now();
-            if (nowErr - lastVideoKfReqMs > 600) {
+            if (nowErr - lastVideoKfReqMs > 500) {
               lastVideoKfReqMs = nowErr;
               sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
             }
@@ -5451,7 +5500,7 @@
         });
       } catch (err) {
         console.warn('[MeikovaRelay] VideoDecoder init unsupported:', err);
-        videoDecoderBroken = true;
+        notifyHostVideoCodecFallback('init_unsupported');
         return;
       }
     }
@@ -5465,14 +5514,16 @@
           optimizeForLatency: true,
           hardwareAcceleration: 'prefer-hardware',
         });
+        videoDecoderLastCodec = codecStr;
         videoDecoderLastKey = cfgKey;
       } catch (_) {
         try {
           videoDecoder.configure({ codec: codecStr, optimizeForLatency: true });
+          videoDecoderLastCodec = codecStr;
           videoDecoderLastKey = cfgKey;
         } catch (cfgErr) {
           console.warn('[MeikovaRelay] VideoDecoder configure failed:', cfgErr);
-          videoDecoderBroken = true;
+          notifyHostVideoCodecFallback('configure_failed');
           return;
         }
       }
@@ -5487,9 +5538,15 @@
       });
       videoDecoder.decode(chunk);
     } catch (decErr) {
+      videoDecoderErrorCount += 1;
       videoDecoderAwaitingKf = true;
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      if (videoDecoderErrorCount >= 3) {
+        notifyHostVideoCodecFallback('decode_throw');
+        return;
+      }
       const nowDec = performance.now();
-      if (nowDec - lastVideoKfReqMs > 600) {
+      if (nowDec - lastVideoKfReqMs > 500) {
         lastVideoKfReqMs = nowDec;
         sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
       }
