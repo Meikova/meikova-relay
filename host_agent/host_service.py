@@ -61,7 +61,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.8.3"
+APP_VERSION = "1.8.4"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -1022,13 +1022,13 @@ class HostService:
 
         # True congestion only when queueing delay exceeds threshold (or uncalibrated extreme RTT >= 290ms)
         is_congested = (
-            queue_delay_ms >= 130.0
-            or ewma_queue_delay >= 115.0
+            queue_delay_ms >= 110.0
+            or ewma_queue_delay >= 95.0
             or (self._base_rtt_ms <= 0.0 and frame_rtt_ms >= 290.0)
         )
         if is_congested:
             self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms, queue_delay_ms=max(queue_delay_ms, ewma_queue_delay))
-        elif ewma_queue_delay < 75.0:
+        elif ewma_queue_delay < 60.0:
             if hasattr(self.capture, "wan_congested"):
                 self.capture.wan_congested = False
             self._consecutive_frame_healthy += 1
@@ -1037,6 +1037,14 @@ class HostService:
                 bdp_target = self._compute_bdp_target_window()
                 if self._congestion_window < bdp_target:
                     self._congestion_window += 1
+                if getattr(self.capture, "video_codec_enabled", False):
+                    cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 3800) or 3800)
+                    target_kbps = 10000 if self.is_local_or_lan() else 6500
+                    if cur_kbps < target_kbps:
+                        next_kbps = min(target_kbps, cur_kbps + 500)
+                        self.capture.video_bitrate_kbps = next_kbps
+                        if getattr(self.capture, "video_encoder", None) is not None:
+                            self.capture.video_encoder.set_bitrate_kbps(next_kbps)
                 target_q = int(getattr(self, "_preset_base_quality", 70) or 70)
                 if self.capture.quality < target_q:
                     self.capture.quality = min(target_q, self.capture.quality + 4)
@@ -1245,11 +1253,13 @@ class HostService:
             pass
 
     async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False):
-        """Prefers direct WebRTC UDP P2P DataChannel when open; never mixes P-frames across UDP/TCP mid-GOP."""
+        """Prefers direct WebRTC UDP P2P DataChannel when open; routes ALL MKV1 video frames on one ordered
+        UDP SCTP channel (rtc_media_rel) so keyframes and P-frames NEVER overtake each other or corrupt GOP."""
         mgr = getattr(self, "webrtc_manager", None)
         if mgr is not None and mgr.has_ready_media_peer:
             is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
-            reliable = (not is_video_pkt) or is_video_kf or (len(frame_bytes) > 44000)
+            # All MKV1 H.264/HEVC/VP8 frames require strict sequential GOP order -> always use rtc_media_rel
+            reliable = True if is_video_pkt else (len(frame_bytes) > 44000 or True)
             if mgr.send_frame_to_peers(frame_bytes, reliable=reliable):
                 return
             # On P2P backpressure for an inter-frame MKV1 P-frame, drop cleanly & request IDR instead of scrambling over TCP WS
@@ -1401,10 +1411,10 @@ class HostService:
                 is_lan = self.is_local_or_lan()
                 transport = getattr(ws, "transport", None)
                 if transport and hasattr(transport, "get_write_buffer_size"):
-                    # 1.5MB WAN buffer comfortably accommodates 2K (250-400KB) and 4K (450-850KB) frames without false stalls
-                    max_buf = (384 * 1024) if is_lan else (384 * 1024)  # ponytail: 384KB cap — prevents 40-50 stale frames in TCP buffer
+                    # Keep TCP write buffer tight (256KB) so stale frames never pile up in OS kernel queues
+                    max_buf = (256 * 1024) if is_lan else (256 * 1024)  # ponytail: 256KB cap — prevents stale frames in TCP buffer
                     if transport.get_write_buffer_size() > max_buf:
-                        await asyncio.sleep(0.005)
+                        await asyncio.sleep(0.002)
                         continue
 
                 try:
@@ -2442,7 +2452,7 @@ class HostService:
                         want_h264 = bool(caps.get("webcodecs_h264", False))
                         want_vp8 = bool(caps.get("webcodecs_vp8", False))
                         want_hevc = bool(caps.get("webcodecs_hevc", False))
-                        init_kbps = 10000 if self.is_local_or_lan() else 5500
+                        init_kbps = 10000 if self.is_local_or_lan() else 3800
                         self.capture.set_video_codec_enabled(
                             enabled=bool(want_h264 or want_vp8 or want_hevc),
                             prefer_h264=want_h264,

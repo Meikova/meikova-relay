@@ -251,7 +251,12 @@ class AdaptiveVideoEncoder:
                         "zerolatency": "1",
                         "delay": "0",
                         "forced-idr": "1",
+                        "repeat-headers": "1",
                         "rc": "cbr",
+                        "bf": "0",
+                        "2pass": "0",
+                        "spatial-aq": "0",
+                        "strict_gop": "1",
                         "profile": "baseline",
                     }))
                 if "h264_qsv" in avail:
@@ -348,7 +353,13 @@ class AdaptiveVideoEncoder:
                 ctx.height = h_even
                 ctx.pix_fmt = pix_fmt
                 ctx.bit_rate = self.bitrate_kbps * 1000
-                ctx.gop_size = 180
+                # Single-frame / 100ms tight VBV cap prevents 250-350KB IDR keyframe spikes on WAN links
+                try:
+                    ctx.rc_max_rate = self.bitrate_kbps * 1000
+                    ctx.rc_buffer_size = max(120_000, int((self.bitrate_kbps * 1000) // 10))
+                except Exception:
+                    pass
+                ctx.gop_size = 120
                 ctx.max_b_frames = 0
                 ctx.time_base = Fraction(1, 60)
                 if cname in ("libx264", "libvpx"):

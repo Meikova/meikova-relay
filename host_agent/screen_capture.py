@@ -956,7 +956,10 @@ class ScreenCapture:
             self._last_encoded_frame = encoded
             self._last_encoded_seq += 1
             self._last_frame_crisp_refined = True
-            self._last_frame_was_video = False
+            # Keep _last_frame_was_video=True when video codec is active: WebCodecs retains its exact H.264 DPB
+            # reference in VRAM even after Canvas paints a 4:4:4 idle JPEG, so motion resumes with a tiny 6KB P-frame!
+            if not getattr(self, "video_codec_enabled", False):
+                self._last_frame_was_video = False
             self._last_frame_sent_time = now
             with self._ref_lock:
                 self._prev_bgra_ref = snap
@@ -1130,10 +1133,11 @@ class ScreenCapture:
                     pass
                 elapsed = time.perf_counter() - t0
                 frame_changed = (self._last_encoded_seq != prev_seq)
-                if not frame_changed and not getattr(self, "_last_frame_crisp_refined", True):
+                is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
+                if not frame_changed and not is_input_hot and not getattr(self, "_last_frame_crisp_refined", True):
                     try:
                         refined = self.maybe_encode_crisp_idle_frame(
-                            idle_after_sec=0.35,
+                            idle_after_sec=0.85,
                             max_bytes=getattr(self, "idle_refinement_max_bytes", None),
                         )
                         if refined:
@@ -1146,7 +1150,6 @@ class ScreenCapture:
                                     pass
                     except Exception:
                         pass
-                is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
                 # Yield GIL cleanly without artificial 6ms sleep ceiling when uncapped/high-FPS is active.
                 target_iv = max(0.0005, float(getattr(self, "bg_min_interval", 0.002)))
                 if is_input_hot or frame_changed:
@@ -1815,8 +1818,8 @@ class ScreenCapture:
                             curr_hash = _compute_frame_checksum(frame_arr)
                             if (
                                 not force
-                                and not is_input_active
                                 and not params_changed
+                                and (not is_input_active or bool(getattr(self, "suppress_standard_cursor", False)))
                                 and curr_hash == self._last_frame_hash
                                 and self._last_encoded_frame is not None
                             ):
@@ -1858,9 +1861,9 @@ class ScreenCapture:
                         curr_hash = _compute_frame_checksum(raw_buf)
                         is_static = (
                             not force
-                            and not is_input_active
                             and not params_changed
                             and not cursor_changed
+                            and (not is_input_active or bool(getattr(self, "suppress_standard_cursor", False)))
                             and curr_hash == self._last_frame_hash
                             and self._last_encoded_frame is not None
                         )

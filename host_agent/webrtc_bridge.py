@@ -50,7 +50,7 @@ logger = logging.getLogger("MeikovaWebRTC")
 FRAGMENT_MAGIC = b"MKC1"
 FRAGMENT_HEADER = struct.Struct(">4sIHHI")  # magic, frame_id, chunk_idx, total_chunks, total_len
 MAX_SCTP_CHUNK_SIZE = 44000
-MAX_DC_BUFFERED_BYTES = 384 * 1024
+MAX_DC_BUFFERED_BYTES = 192 * 1024
 
 DEFAULT_ICE_SERVERS = [
     {"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]},
