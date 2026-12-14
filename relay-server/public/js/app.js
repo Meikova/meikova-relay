@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.8.5';
+    const PWA_VER = '1.8.6';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -7559,7 +7559,16 @@
     wheelAccumX = 0;
     if (dy !== 0 || dx !== 0) {
       lastWheelImmediateMs = performance.now();
-      sendBinaryInput(4, 0, c ? c.x : 0, c ? c.y : 0, dx, dy);
+      if (typeof sendBinaryInput === 'function') {
+        sendBinaryInput(4, 0, c ? c.x : 0, c ? c.y : 0, dx, dy);
+      } else {
+        const pkt = { type: 'mouse_wheel', delta_y: dy, delta_x: dx };
+        if (c) {
+          pkt.x = c.x;
+          pkt.y = c.y;
+        }
+        sendFastControl(pkt);
+      }
     }
   }
 
