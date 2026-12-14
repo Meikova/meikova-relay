@@ -923,36 +923,50 @@ class ScreenCapture:
         if (now - float(getattr(self, "_last_change_ts", 0.0) or 0.0)) < float(idle_after_sec):
             return None
         with self._ref_lock:
-            arr = self._prev_bgra_ref
-            dims = (self._prev_bgra_shape[1], self._prev_bgra_shape[0]) if (arr is not None and self._prev_bgra_shape) else None
+            # Always prefer the freshest raw frame (continuous MKV1 updates _last_raw_frame_arr, NOT _prev_bgra_ref!)
+            arr = self._last_raw_frame_arr
+            dims = self._last_raw_frame_dims
             if arr is None or dims is None:
-                arr = self._last_raw_frame_arr
-                dims = self._last_raw_frame_dims
+                arr = self._prev_bgra_ref
+                dims = (self._prev_bgra_shape[1], self._prev_bgra_shape[0]) if (arr is not None and self._prev_bgra_shape) else None
             snap = arr.copy() if arr is not None else None
         if snap is None or not dims:
             return None
 
         w_out, h_out = int(dims[0]), int(dims[1])
         crisp_q = max(92, min(96, int(getattr(self, "quality", 80) or 80)))
-        encoded = None
-        if _CTYPES_TJ.available and snap.flags["C_CONTIGUOUS"]:
-            encoded = _CTYPES_TJ.encode_raw(
-                snap, w_out, h_out, w_out * 4, TJPF_BGRX, crisp_q, 0, False, flags=TJFLAG_ACCURATEDCT
-            )
-        if not encoded:
-            orig_q, orig_sub = self.quality, self.subsampling
-            try:
-                self.quality = crisp_q
-                self.subsampling = 0
-                encoded = self._encode_bgra_fast(snap, w_out, h_out, None)
-            finally:
-                self.quality, self.subsampling = orig_q, orig_sub
+        def _encode_444(q_val: int) -> Optional[bytes]:
+            out_b = None
+            if _CTYPES_TJ.available and snap.flags["C_CONTIGUOUS"]:
+                out_b = _CTYPES_TJ.encode_raw(
+                    snap, w_out, h_out, w_out * 4, TJPF_BGRX, q_val, 0, False, flags=TJFLAG_ACCURATEDCT
+                )
+            if not out_b:
+                orig_q, orig_sub = self.quality, self.subsampling
+                try:
+                    self.quality = q_val
+                    self.subsampling = 0
+                    out_b = self._encode_bgra_fast(snap, w_out, h_out, None)
+                finally:
+                    self.quality, self.subsampling = orig_q, orig_sub
+            return out_b
 
-        if encoded:
-            if max_bytes is not None and len(encoded) > max_bytes:
-                # Avoid stalling WAN/Cloudflare HTTP/2 links with huge 500KB-1.2MB full-screen JPEGs
+        encoded = _encode_444(crisp_q)
+        if encoded and max_bytes is not None and len(encoded) > max_bytes:
+            # Step cleanly through 4:4:4 quality levels (Q82 -> Q72, preserving full 4:4:4 chroma for sharp text)
+            fitted = None
+            for fallback_q in (82, 72):
+                cand = _encode_444(fallback_q)
+                if cand and len(cand) <= max_bytes:
+                    fitted = cand
+                    break
+            if fitted is not None:
+                encoded = fitted
+            else:
                 self._last_frame_crisp_refined = True
                 return None
+
+        if encoded:
             self._last_encoded_frame = encoded
             self._last_encoded_seq += 1
             self._last_frame_crisp_refined = True
@@ -1137,7 +1151,7 @@ class ScreenCapture:
                 if not frame_changed and not is_input_hot and not getattr(self, "_last_frame_crisp_refined", True):
                     try:
                         refined = self.maybe_encode_crisp_idle_frame(
-                            idle_after_sec=0.85,
+                            idle_after_sec=0.35,
                             max_bytes=getattr(self, "idle_refinement_max_bytes", None),
                         )
                         if refined:

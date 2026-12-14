@@ -61,7 +61,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.8.6"
+APP_VERSION = "1.8.7"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -924,12 +924,20 @@ class HostService:
         self._consecutive_frame_healthy = 0
         self.capture.keepalive_interval = 0.0
         self.capture._last_encoded_frame = None
-        if hasattr(self.capture, "video_encoder") and self.capture.video_encoder is not None:
-            target_kbps = 9000 if preset in ("native_1to1", "native_120_1to1", "crisp_2k_4k") else (6500 if preset == "crisp_hd" else 4800)
+        if hasattr(self.capture, "video_bitrate_kbps"):
+            hw, hh = self.capture.resolution
+            px_scale = max(1.0, min(2.8, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
+            base_kbps = 9000 if preset in ("native_1to1", "native_120_1to1", "crisp_2k_4k") else (6500 if preset == "crisp_hd" else 4800)
+            target_kbps = int(min(24000, base_kbps * (1.0 + (px_scale - 1.0) * 0.65)))
             if is_lan:
-                target_kbps = min(20000, int(target_kbps * 1.8))
+                target_kbps = min(28000, int(target_kbps * 1.6))
             self.capture.video_bitrate_kbps = target_kbps
-            self.capture.video_encoder.set_bitrate_kbps(target_kbps)
+            if hasattr(self.capture, "video_encoder") and self.capture.video_encoder is not None:
+                self.capture.video_encoder.set_bitrate_kbps(target_kbps)
+        if hasattr(self.capture, "idle_refinement_max_bytes"):
+            hw, hh = self.capture.resolution
+            px_scale = max(1.0, min(3.0, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
+            self.capture.idle_refinement_max_bytes = int(((650 * 1024) if is_lan else (380 * 1024)) * px_scale)
         self._force_full_frame = True
         return preset
 
@@ -987,21 +995,14 @@ class HostService:
         self._consecutive_frame_congested += 1
         if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
             if is_video_mode:
-                cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 3800) or 3800)
-                next_kbps = max(600, int(cur_kbps * (0.72 if severe else 0.84)))
+                hw, hh = self.capture.resolution
+                px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
+                min_kbps = int(2000 * px_scale)  # ~2000 kbps @ 1080p, ~3500 kbps @ 2K 1:1 (prevents pixel breakup)
+                cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", int(5500 * px_scale)) or int(5500 * px_scale))
+                next_kbps = max(min_kbps, int(cur_kbps * (0.80 if severe else 0.88)))
                 self.capture.video_bitrate_kbps = next_kbps
                 if getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.set_bitrate_kbps(next_kbps)
-                # On severely constrained weak WAN (<=1100 kbps), temporarily cap motion video at 1280px
-                # so H.264 stays crisp and fluid (45-60 FPS) instead of blocky QP42 blur at 1080p/2K!
-                if (
-                    next_kbps <= 1100
-                    and self._consecutive_frame_congested >= 3
-                    and self.active_preset not in ("native_1to1", "native_120_1to1")
-                ):
-                    cur_w = self.capture.max_width or self.capture.resolution[0]
-                    if cur_w > 1280:
-                        self.capture.max_width = 1280
             elif self.capture.quality > 45:
                 step = 8 if severe else 5
                 self.capture.quality = max(42, self.capture.quality - step)
@@ -1059,10 +1060,12 @@ class HostService:
                 if self._congestion_window < bdp_target:
                     self._congestion_window += 1
                 if getattr(self.capture, "video_codec_enabled", False):
-                    cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 3800) or 3800)
-                    target_kbps = 10000 if self.is_local_or_lan() else 6500
+                    hw, hh = self.capture.resolution
+                    px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
+                    cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
+                    target_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 9500) * (1.0 + (px_scale - 1.0) * 0.70)))
                     if cur_kbps < target_kbps:
-                        next_kbps = min(target_kbps, cur_kbps + 500)
+                        next_kbps = min(target_kbps, cur_kbps + int(800 * px_scale))
                         self.capture.video_bitrate_kbps = next_kbps
                         if getattr(self.capture, "video_encoder", None) is not None:
                             self.capture.video_encoder.set_bitrate_kbps(next_kbps)
@@ -1516,7 +1519,10 @@ class HostService:
                             # Tiny 5-25KB H.264/VP8 frames pipeline smoothly across 100-150ms WAN RTT
                             # without exceeding the 480KB max_inflight_bytes ceiling
                             effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
-                        max_inflight_bytes = (768 * 1024) if is_lan else ((220 * 1024) if cwnd <= 1 else (480 * 1024))
+                        is_hi_res = (self.capture.resolution[0] >= 2560)
+                        wan_byte_cap = (768 * 1024) if is_hi_res else (480 * 1024)
+                        lan_byte_cap = (1280 * 1024) if is_hi_res else (768 * 1024)
+                        max_inflight_bytes = lan_byte_cap if is_lan else ((260 * 1024) if cwnd <= 1 else wan_byte_cap)
 
                         rtt_ms_est = max(
                             float(getattr(self, "last_rtt_ms", 0.0) or 0.0),
@@ -2477,13 +2483,16 @@ class HostService:
                     self.capture.delta_enabled = bool(caps.get("delta_rects", False))
                     self.capture.suppress_standard_cursor = bool(caps.get("native_cursor", False) and not is_mobile)
                     self._audio_opus_enabled = bool(caps.get("audio_opus", False))
+                    hw_init, hh_init = self.capture.resolution
+                    px_scale_init = max(1.0, min(2.8, (float(hw_init) * float(hh_init)) / (1920.0 * 1080.0)))
                     if hasattr(self.capture, "idle_refinement_max_bytes"):
-                        self.capture.idle_refinement_max_bytes = (180 * 1024) if self.is_local_or_lan() else (64 * 1024)
+                        # Scale 4:4:4 crisp idle cap by pixel count (~380KB @ 1080p, ~680KB @ 2K 1:1 on WAN)
+                        self.capture.idle_refinement_max_bytes = int(((650 * 1024) if self.is_local_or_lan() else (380 * 1024)) * px_scale_init)
                     if hasattr(self.capture, "set_video_codec_enabled"):
                         want_h264 = bool(caps.get("webcodecs_h264", False))
                         want_vp8 = bool(caps.get("webcodecs_vp8", False))
                         want_hevc = bool(caps.get("webcodecs_hevc", False))
-                        init_kbps = 10000 if self.is_local_or_lan() else 3800
+                        init_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 5500) * (1.0 + (px_scale_init - 1.0) * 0.75)))
                         self.capture.set_video_codec_enabled(
                             enabled=bool(want_h264 or want_vp8 or want_hevc),
                             prefer_h264=want_h264,

@@ -248,30 +248,32 @@ class AdaptiveVideoEncoder:
             if sys.platform == "win32":
                 if "h264_nvenc" in avail:
                     specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
-                        "preset": "p1",
+                        "preset": "p3",
                         "tune": "ull",
                         "zerolatency": "1",
                         "delay": "0",
                         "forced-idr": "1",
                         "repeat-headers": "1",
-                        "rc": "cbr",
+                        "rc": "vbr",
+                        "cq": "22",
                         "bf": "0",
                         "2pass": "0",
-                        "spatial-aq": "0",
+                        "spatial-aq": "1",
+                        "aq-strength": "8",
                         "strict_gop": "1",
-                        "profile": "baseline",
+                        "profile": "high",
                     }))
                 if "h264_qsv" in avail:
                     specs.append((CODEC_H264, "h264_qsv", "nv12", {
                         "preset": "veryfast",
                         "look_ahead": "0",
-                        "profile": "baseline",
+                        "profile": "high",
                     }))
                 if "h264_amf" in avail:
                     specs.append((CODEC_H264, "h264_amf", "yuv420p", {
                         "usage": "ultralowlatency",
-                        "rc": "cbr",
-                        "profile": "constrained_baseline",
+                        "rc": "vbr_latency",
+                        "profile": "high",
                         "header_insertion_mode": "idr",
                     }))
                 if "h264_mf" in avail:
@@ -284,31 +286,33 @@ class AdaptiveVideoEncoder:
                     specs.append((CODEC_H264, "h264_videotoolbox", "yuv420p", {
                         "realtime": "1",
                         "allow_sw": "0",
-                        "profile": "baseline",
+                        "profile": "high",
                     }))
             else:
                 if "h264_nvenc" in avail:
                     specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
-                        "preset": "p1", "tune": "ull", "zerolatency": "1", "delay": "0", "forced-idr": "1", "rc": "cbr",
+                        "preset": "p3", "tune": "ull", "zerolatency": "1", "delay": "0",
+                        "forced-idr": "1", "repeat-headers": "1", "rc": "vbr", "cq": "22",
+                        "bf": "0", "spatial-aq": "1", "aq-strength": "8", "profile": "high",
                     }))
                 if "h264_qsv" in avail:
                     specs.append((CODEC_H264, "h264_qsv", "nv12", {
-                        "preset": "veryfast", "look_ahead": "0",
+                        "preset": "veryfast", "look_ahead": "0", "profile": "high",
                     }))
                 if "h264_vaapi" in avail:
                     specs.append((CODEC_H264, "h264_vaapi", "nv12", {
-                        "rc_mode": "CBR",
+                        "rc_mode": "VBR",
                     }))
             if "libx264" in avail:
-                # True ABR zero-latency (no fixed CRF overriding bit_rate)
+                # High Profile CABAC zero-latency ABR with QP ceiling (prevents macroblock breakup on text)
                 specs.append((CODEC_H264, "libx264", "yuv420p", {
-                    "preset": "ultrafast",
+                    "preset": "veryfast",
                     "tune": "zerolatency",
-                    "profile": "baseline",
+                    "profile": "high",
                     "rc-lookahead": "0",
-                    "intra-refresh": "1",
-                    "maxrate": f"{self.bitrate_kbps}k",
-                    "bufsize": f"{max(1000, self.bitrate_kbps // 2)}k",
+                    "qpmax": "32",
+                    "maxrate": f"{int(self.bitrate_kbps * 1.25)}k",
+                    "bufsize": f"{max(2000, self.bitrate_kbps)}k",
                 }))
         if self.prefer_hevc:
             if sys.platform == "win32":
@@ -355,10 +359,13 @@ class AdaptiveVideoEncoder:
                 ctx.height = h_even
                 ctx.pix_fmt = pix_fmt
                 ctx.bit_rate = self.bitrate_kbps * 1000
-                # Single-frame / 100ms tight VBV cap prevents 250-350KB IDR keyframe spikes on WAN links
+                # Healthy 0.5s VBV cap + qmax=32: keeps IDR keyframes razor-sharp (~80-140KB instead of QP48 mush!)
+                # while keeping steady motion P-frames compact (8-20KB) with zero bufferbloat.
                 try:
-                    ctx.rc_max_rate = self.bitrate_kbps * 1000
-                    ctx.rc_buffer_size = max(120_000, int((self.bitrate_kbps * 1000) // 10))
+                    ctx.rc_max_rate = int(self.bitrate_kbps * 1250)
+                    ctx.rc_buffer_size = max(450_000, int((self.bitrate_kbps * 1000) // 2))
+                    ctx.qmax = 30
+                    ctx.qmin = 14
                 except Exception:
                     pass
                 ctx.gop_size = 120
