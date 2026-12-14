@@ -61,7 +61,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.8.4"
+APP_VERSION = "1.8.5"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -949,6 +949,17 @@ class HostService:
         self._bytes_in_flight = max(0, self._bytes_in_flight - sz)
         return sent_ts, sz
 
+    def _reap_stale_inflight(self, now_ts: float, max_age_sec: float) -> int:
+        """Expires lost/un-ACKed in-flight entries older than max_age_sec so a dropped ACK
+        can never permanently leak frames_in_flight and stall the sender at 0 FPS."""
+        reaped = 0
+        while self._inflight_frame_ts and (now_ts - self._inflight_frame_ts[0][0]) >= max_age_sec:
+            _, sz = self._inflight_frame_ts.popleft()
+            self._bytes_in_flight = max(0, self._bytes_in_flight - sz)
+            self.frames_in_flight = max(0, self.frames_in_flight - 1)
+            reaped += 1
+        return reaped
+
     def _compute_bdp_target_window(self) -> int:
         """Computes Bandwidth-Delay Product (BDP) frame window so high-RTT cloud relays (e.g. Render 200ms)
         sustain 30-60 FPS cleanly while low-RTT LAN stays tight at 2-3 frames."""
@@ -976,11 +987,21 @@ class HostService:
         self._consecutive_frame_congested += 1
         if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
             if is_video_mode:
-                cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
-                next_kbps = max(1200, int(cur_kbps * (0.72 if severe else 0.84)))
+                cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 3800) or 3800)
+                next_kbps = max(600, int(cur_kbps * (0.72 if severe else 0.84)))
                 self.capture.video_bitrate_kbps = next_kbps
                 if getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.set_bitrate_kbps(next_kbps)
+                # On severely constrained weak WAN (<=1100 kbps), temporarily cap motion video at 1280px
+                # so H.264 stays crisp and fluid (45-60 FPS) instead of blocky QP42 blur at 1080p/2K!
+                if (
+                    next_kbps <= 1100
+                    and self._consecutive_frame_congested >= 3
+                    and self.active_preset not in ("native_1to1", "native_120_1to1")
+                ):
+                    cur_w = self.capture.max_width or self.capture.resolution[0]
+                    if cur_w > 1280:
+                        self.capture.max_width = 1280
             elif self.capture.quality > 45:
                 step = 8 if severe else 5
                 self.capture.quality = max(42, self.capture.quality - step)
@@ -1045,6 +1066,8 @@ class HostService:
                         self.capture.video_bitrate_kbps = next_kbps
                         if getattr(self.capture, "video_encoder", None) is not None:
                             self.capture.video_encoder.set_bitrate_kbps(next_kbps)
+                    if cur_kbps >= 2200 and self.capture.max_width != self._preset_base_max_width:
+                        self.capture.max_width = self._preset_base_max_width
                 target_q = int(getattr(self, "_preset_base_quality", 70) or 70)
                 if self.capture.quality < target_q:
                     self.capture.quality = min(target_q, self.capture.quality + 4)
@@ -1209,6 +1232,8 @@ class HostService:
             InputInjector.mouse_up(flags_btn)
             self.capture.notify_input_activity(0.15)
         elif ev_code == 4:  # mouse_wheel
+            if x_u16 or y_u16:
+                InputInjector.mouse_move(nx, ny, monitor_rect=mon_rect)
             if dy_i16:
                 InputInjector.mouse_wheel(dy_i16)
             if dx_i16:
@@ -1500,13 +1525,15 @@ class HostService:
                             40.0,
                         )
                         rtt_sec = max(0.04, rtt_ms_est / 1000.0)
+                        # Reap leaked/lost in-flight ACKs older than max(0.45s, 3*RTT) to eliminate 0-FPS stalls
+                        self._reap_stale_inflight(now_pc, max(0.45, min(0.95, rtt_sec * 3.0)))
 
                         over_frame_cap = self.frames_in_flight >= effective_max_in_flight
                         over_byte_cap = (self.frames_in_flight >= 1 and self._bytes_in_flight >= max_inflight_bytes)
                         if is_real_jpeg and (over_frame_cap or over_byte_cap):
                             if self.ack_event is not None:
                                 self.ack_event.clear()
-                                wait_timeout = max(0.18, min(0.85, rtt_sec * 2.5))
+                                wait_timeout = max(0.12, min(0.38, rtt_sec * 1.8))
                                 ack_received = True
                                 try:
                                     await asyncio.wait_for(self.ack_event.wait(), timeout=wait_timeout)
@@ -1838,24 +1865,28 @@ class HostService:
                     continue
 
                 elif ev_type == "frame_ack":
-                    self.frames_in_flight = max(0, self.frames_in_flight - 1)
-                    now_ack = time.perf_counter()
-                    self._last_ack_rx_time = now_ack
                     is_dropped = bool(event.get("dropped", False))
                     is_congested = bool(event.get("congested", False))
+                    drop_cnt = max(1, min(16, int(event.get("dropped_count", 1) or 1))) if is_dropped else 1
+                    self.frames_in_flight = max(0, self.frames_in_flight - drop_cnt)
+                    now_ack = time.perf_counter()
+                    self._last_ack_rx_time = now_ack
                     if event.get("need_keyframe"):
-                        self._force_full_frame = True
-                        if hasattr(self.capture, "invalidate_delta_reference"):
-                            self.capture.invalidate_delta_reference()
-                        if hasattr(self.capture, "set_video_codec_enabled"):
-                            self.capture.set_video_codec_enabled(False)
-                        if getattr(self, "webrtc_manager", None) is not None:
-                            await self.webrtc_manager.close_all()
+                        # Request a clean IDR / full keyframe WITHOUT killing active H.264 GPU codec or WebRTC P2P!
+                        if getattr(self.capture, "video_codec_enabled", False):
+                            if hasattr(self.capture, "request_video_keyframe"):
+                                self.capture.request_video_keyframe()
+                        else:
+                            self._force_full_frame = True
+                            if hasattr(self.capture, "invalidate_delta_reference"):
+                                self.capture.invalidate_delta_reference()
                     if is_congested:
-                        self._pop_inflight_frame()
+                        for _ in range(drop_cnt):
+                            self._pop_inflight_frame()
                         self._on_pipeline_congestion(relay_congested=True)
                     elif is_dropped:
-                        self._pop_inflight_frame()
+                        for _ in range(drop_cnt):
+                            self._pop_inflight_frame()
                     else:
                         popped = self._pop_inflight_frame()
                         if popped is not None:

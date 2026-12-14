@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.8.4';
+    const PWA_VER = '1.8.5';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -5822,17 +5822,23 @@
     return false;
   }
 
+  let smoothedDisplayFps = 0;
+
   function recordRenderedFrameTick() {
     frameCount++;
     const now = performance.now();
     const elapsed = (now - lastFpsUpdate) / 1000;
-    if (elapsed >= 0.45) {
-      let actualFps = Math.max(0, Math.round(frameCount / elapsed));
-      if (currentFpsLimit > 0 && actualFps > currentFpsLimit) {
-        actualFps = currentFpsLimit;
+    if (elapsed >= 0.50) {
+      let instantFps = Math.max(0, frameCount / elapsed);
+      if (currentFpsLimit > 0 && instantFps > currentFpsLimit) {
+        instantFps = currentFpsLimit;
       }
+      smoothedDisplayFps = smoothedDisplayFps <= 0
+        ? instantFps
+        : (smoothedDisplayFps * 0.55 + instantFps * 0.45);
+      const displayVal = Math.max(0, Math.round(smoothedDisplayFps));
       if (metricFps) {
-        metricFps.textContent = actualFps;
+        metricFps.textContent = displayVal;
       }
       frameCount = 0;
       lastFpsUpdate = now;
@@ -7537,6 +7543,8 @@
   let wheelLastCoords = null;
   let wheelFlushTimer = null;
 
+  let lastWheelImmediateMs = 0;
+
   function flushRemoteWheel() {
     wheelFlushTimer = null;
     if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -7544,18 +7552,14 @@
       wheelAccumX = 0;
       return;
     }
-    const dy = Math.round(wheelAccumY);
-    const dx = Math.round(wheelAccumX);
+    const dy = Math.max(-32767, Math.min(32767, Math.round(wheelAccumY)));
+    const dx = Math.max(-32767, Math.min(32767, Math.round(wheelAccumX)));
     const c = wheelLastCoords;
     wheelAccumY = 0;
     wheelAccumX = 0;
     if (dy !== 0 || dx !== 0) {
-      const pkt = { type: 'mouse_wheel', delta_y: dy, delta_x: dx };
-      if (c) {
-        pkt.x = c.x;
-        pkt.y = c.y;
-      }
-      sendFastControl(pkt);
+      lastWheelImmediateMs = performance.now();
+      sendBinaryInput(4, 0, c ? c.x : 0, c ? c.y : 0, dx, dy);
     }
   }
 
@@ -7567,8 +7571,12 @@
     wheelAccumY += -e.deltaY * scaleMult;
     wheelAccumX += e.deltaX * scaleMult;
     wheelLastCoords = getNormalizedCoords(e);
-    if (!wheelFlushTimer) {
-      wheelFlushTimer = setTimeout(flushRemoteWheel, 16);
+    const nowW = performance.now();
+    // Leading-edge 0ms dispatch for the first scroll notch; coalesce rapid bursts every 12ms
+    if (!wheelFlushTimer && (nowW - lastWheelImmediateMs) >= 12) {
+      flushRemoteWheel();
+    } else if (!wheelFlushTimer) {
+      wheelFlushTimer = setTimeout(flushRemoteWheel, 12);
     }
   }, { passive: false });
 

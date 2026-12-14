@@ -73,9 +73,14 @@ class TestRealtimeStreamingAndWebRTC(unittest.TestCase):
         self.assertEqual(pkt1[:4], VIDEO_MAGIC)
         ctx_before = enc._ctx
 
-        # Minor congestion bitrate step (5000 -> 4000) must NOT destroy/reopen encoder context
+        # Minor congestion bitrate step (5000 -> 4000, -20%) must NOT destroy/reopen encoder context
         enc.set_bitrate_kbps(4000)
         self.assertIs(enc._ctx, ctx_before, "Minor ABR step must not stall encoder by reopening context")
+
+        # Cumulative ABR drop across multiple congestion ticks (>=25% below active bitrate) MUST adapt encoder
+        enc._last_bitrate_reopen_ts = 0.0
+        enc.set_bitrate_kbps(3400)
+        self.assertIsNone(enc._ctx, "Cumulative ABR drop >=25% must actually adapt live encoder bitrate")
         enc.close()
 
         # Verify H.264 is prioritized BEFORE HEVC when both are requested (universal 0.5ms GPU WebCodecs decode)
@@ -120,6 +125,28 @@ class TestRealtimeStreamingAndWebRTC(unittest.TestCase):
             svc._on_pipeline_congestion(frame_rtt_ms=340.0, relay_congested=True, queue_delay_ms=220.0)
         self.assertGreaterEqual(svc._congestion_window, 3, "Video mode must never collapse to cwnd=1 (5 FPS stop-and-wait)")
         self.assertLess(svc.capture.video_bitrate_kbps, 6000)
+
+        # Critical regression guard: frame_ack with need_keyframe=True MUST NOT disable H.264 or kill WebRTC P2P!
+        mock_rtc = MagicMock()
+        async def _fail_close():
+            raise AssertionError("need_keyframe must NEVER close active WebRTC P2P connections")
+        mock_rtc.close_all = _fail_close
+        svc.webrtc_manager = mock_rtc
+        asyncio.run(svc.handle_control_event(json.dumps({"type": "frame_ack", "dropped": True, "congested": True, "need_keyframe": True}), MagicMock()))
+        self.assertTrue(svc.capture.video_codec_enabled, "need_keyframe must preserve H.264 video mode")
+
+        # Verify dropped_count batch ACK & stale in-flight reaper eliminate frames_in_flight leaks (0-FPS freeze)
+        svc.frames_in_flight = 5
+        svc._inflight_frame_ts.clear()
+        svc._bytes_in_flight = 0
+        old_ts = time.perf_counter() - 1.0
+        for _ in range(5):
+            svc._record_frame_sent(ts=old_ts, size_bytes=10000)
+        asyncio.run(svc.handle_control_event(json.dumps({"type": "frame_ack", "dropped": True, "dropped_count": 3, "congested": True}), MagicMock()))
+        self.assertEqual(svc.frames_in_flight, 2)
+        reaped = svc._reap_stale_inflight(time.perf_counter(), 0.5)
+        self.assertEqual(reaped, 2)
+        self.assertEqual(svc.frames_in_flight, 0)
 
     def test_mki1_binary_input_and_mka1_opus_encoding(self):
         svc = HostService(relay_url="ws://127.0.0.1:8080", room_id="BIN-INP", pin="123456")

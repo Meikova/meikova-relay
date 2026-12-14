@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.8.4';
+let APP_VERSION = '1.8.5';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2817,7 +2817,7 @@ wss.on('connection', (ws, req) => {
                 if (client.ws.bufferedAmount > 2 * 1024 * 1024) {
                   continue;
                 }
-                if (client.latestPendingFrame || client.ws.bufferedAmount > 64 * 1024) {
+                if (client.latestPendingFrame || client.ws.bufferedAmount > 128 * 1024) {
                   continue;
                 }
                 if (nowMs - (client._lastMkr0FwdMs || 0) < 15) {
@@ -2842,18 +2842,26 @@ wss.on('connection', (ws, req) => {
                 } else {
                   client.latestPendingFrame = message;
                 }
+                client._pendingDroppedCount = (client._pendingDroppedCount || 0) + 1;
                 if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (needsKeyframeOnDrop || (nowMs - (client._lastDropAckMs || 0) >= 60))) {
-                  client._lastDropAckMs = nowMs;
-                  try {
-                    room.hostWs.send(JSON.stringify({
-                      type: 'frame_ack',
-                      dropped: true,
-                      congested: true,
-                      need_keyframe: needsKeyframeOnDrop,
-                      buffered: client.ws.bufferedAmount,
-                      ts: nowMs
-                    }));
-                  } catch (_) { }
+                  const sendKfFlag = needsKeyframeOnDrop && (nowMs - (client._lastKfAlertMs || 0) >= 400);
+                  if (sendKfFlag) client._lastKfAlertMs = nowMs;
+                  if (sendKfFlag || (nowMs - (client._lastDropAckMs || 0) >= 60)) {
+                    const dropBatch = Math.max(1, client._pendingDroppedCount || 1);
+                    client._pendingDroppedCount = 0;
+                    client._lastDropAckMs = nowMs;
+                    try {
+                      room.hostWs.send(JSON.stringify({
+                        type: 'frame_ack',
+                        dropped: true,
+                        dropped_count: dropBatch,
+                        congested: true,
+                        need_keyframe: sendKfFlag,
+                        buffered: client.ws.bufferedAmount,
+                        ts: nowMs
+                      }));
+                    } catch (_) { }
+                  }
                 }
                 const flushPendingOnDrain = () => {
                   client._drainScheduled = false;

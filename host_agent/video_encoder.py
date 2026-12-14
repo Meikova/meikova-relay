@@ -187,6 +187,7 @@ class AdaptiveVideoEncoder:
         self._annexb_header: bytes = b""
         self._disabled_codecs: Dict[str, float] = {}
         self._last_bitrate_reopen_ts: float = 0.0
+        self._active_bitrate_kbps: int = self.bitrate_kbps
 
     @property
     def available(self) -> bool:
@@ -207,13 +208,14 @@ class AdaptiveVideoEncoder:
     def set_bitrate_kbps(self, bitrate_kbps: int):
         target = max(500, min(30000, int(bitrate_kbps or 5000)))
         with self._lock:
-            prev = self.bitrate_kbps
             self.bitrate_kbps = target
             if self._ctx is None:
                 return
             now = time.perf_counter()
-            # Avoid destroying/reopening codec context on every small congestion tick (prevents 150-300ms freezes).
-            if abs(target - prev) > max(800, int(prev * 0.50)) and (now - self._last_bitrate_reopen_ts) >= 2.0:
+            active = max(500, int(self._active_bitrate_kbps or self.bitrate_kbps))
+            # Compare against actual active encoder bitrate (not previous request!) so cumulative
+            # ABR drops reliably adapt the live encoder while ignoring small single-tick jitter (<25%).
+            if abs(target - active) >= max(450, int(active * 0.25)) and (now - self._last_bitrate_reopen_ts) >= 1.2:
                 self._last_bitrate_reopen_ts = now
                 self._close_ctx_locked()
                 self._force_keyframe = True
@@ -384,6 +386,8 @@ class AdaptiveVideoEncoder:
                     continue
 
                 self._ctx = ctx
+                self._active_bitrate_kbps = self.bitrate_kbps
+                self._last_bitrate_reopen_ts = now
                 self._codec_name = cname
                 self._codec_id = codec_id
                 self._pix_fmt = pix_fmt
