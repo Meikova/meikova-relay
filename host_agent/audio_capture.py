@@ -56,7 +56,9 @@ class AudioCapture:
         """Cross-platform audio capture via sounddevice for macOS/Linux (falls back cleanly when headless/no device)."""
         try:
             import sounddevice as sd
-        except ImportError:
+        except Exception as err:
+            # Note: missing libportaudio2 on Linux raises OSError('PortAudio library not found'), not ImportError
+            logger.debug("[AudioCapture] sounddevice import unavailable: %s", err)
             return False
         chunk_frames = int(self.sample_rate * 0.02)  # 20ms low-latency frame
         try:

@@ -48,7 +48,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.8.1"
+APP_VERSION = "1.8.2"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""

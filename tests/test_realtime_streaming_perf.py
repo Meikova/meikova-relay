@@ -135,6 +135,18 @@ class TestRealtimeStreamingAndWebRTC(unittest.TestCase):
         self.assertEqual(opus_pkt[:4], MKA1_MAGIC)
         self.assertLess(len(opus_pkt), 1000, "Opus MKA1 packet must be drastically smaller than 3840-byte raw PCM16")
 
+        # Verify AudioCapture._try_sounddevice_loop catches OSError('PortAudio library not found') on minimal Linux
+        from host_agent.audio_capture import AudioCapture
+        import builtins
+        orig_import = builtins.__import__
+        def _fake_import(name, *a, **k):
+            if name == "sounddevice":
+                raise OSError("PortAudio library not found")
+            return orig_import(name, *a, **k)
+        ac = AudioCapture()
+        with patch.dict(sys.modules, {"sounddevice": None}), patch("builtins.__import__", side_effect=_fake_import):
+            self.assertFalse(ac._try_sounddevice_loop())
+
     @unittest.skipUnless(AIORTC_AVAILABLE, "aiortc required")
     def test_webrtc_3plane_isolation_and_turn_credentials(self):
         async def noop(*_a, **_k):
