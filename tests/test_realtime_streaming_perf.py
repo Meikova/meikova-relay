@@ -288,6 +288,30 @@ class TestSecurityInfraAndParity(unittest.TestCase):
             urllib.request.urlopen(req_tun)
         self.assertEqual(ctx_tun.exception.code, 401)
 
+        # 4. Standalone verifier (public key only, no private key, non-prod NODE_ENV) MUST preserve ed25519_public.pem
+        verify_script = (
+            "const fs=require('fs'), path=require('path');"
+            "const origExists=fs.existsSync;"
+            "fs.existsSync=(p)=>String(p).includes('ed25519_private')?false:origExists(p);"
+            "const {UniversalSSO}=require('./universal_sso');"
+            "const pub=fs.readFileSync(path.join(__dirname,'keys','ed25519_public.pem'),'utf8');"
+            "const sso=new UniversalSSO();"
+            "if(sso.privateKeyPem!==null){ console.error('EXPECTED_NULL_PRIV'); process.exit(3); }"
+            "if(sso.publicKeyPem !== pub){ console.error('PUBLIC_KEY_OVERWRITTEN'); process.exit(2); }"
+        )
+        env_ci = os.environ.copy()
+        env_ci["NODE_ENV"] = "development"
+        env_ci.pop("AUTH_PRIVATE_KEY_PEM", None)
+        env_ci.pop("AUTH_PRIVATE_KEY_B64", None)
+        res_sso = subprocess.run(
+            ["node", "-e", verify_script],
+            cwd=str(ROOT / "relay-server"),
+            env=env_ci,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_sso.returncode, 0, f"UniversalSSO clobbered publicKeyPem on CI-like env: {res_sso.stderr}")
+
     def test_render_docker_web_parity_and_desktop_offline_queue(self):
         # Render Singapore & Docker hardening
         self.assertIn("region: singapore", (ROOT / "render.yaml").read_text(encoding="utf-8"))

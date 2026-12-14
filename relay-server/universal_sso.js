@@ -59,8 +59,9 @@ class UniversalSSO {
     this.revokedJtis = new Map(); // jti/hash -> expMs
 
     // Never ship hardcoded private keys in source code (OWASP A02).
-    // In non-production dev/test environments, generate a local runtime keypair under data/.dev_keys/ (gitignored).
-    if (!this.privateKeyPem && process.env.NODE_ENV !== 'production') {
+    // Only generate a local dev keypair when NEITHER private nor public key exists —
+    // never overwrite an existing verifier publicKeyPem (e.g., keys/ed25519_public.pem on CI/Render).
+    if (!this.privateKeyPem && !this.publicKeyPem && process.env.NODE_ENV !== 'production') {
       try {
         const devKeyDir = path.join(__dirname, 'data', '.dev_keys');
         const devPriv = path.join(devKeyDir, 'ed25519_dev_private.pem');
