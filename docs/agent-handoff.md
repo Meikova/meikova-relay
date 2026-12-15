@@ -327,3 +327,12 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Defined `import logging; logger = logging.getLogger("MeikovaGUI")` at module top of `host_agent/gui_agent.py` (AST-verified zero other undefined names in the file).
   - Skipped `self_deploy_if_needed()` and user-tier cleanup for `--system-worker` / `--service` / `--install-admin` / `--uninstall-admin`, guarded `self_deploy_if_needed()` with `is_running_from_permanent_dir()`, and passed `--no-deploy` from `MeikovaRelayService.exe`.
 - **Verification:** `py_compile`, live `csc.exe` compile, AST scan, and `test_all_options_parity` + `test_deployment_manager` (**Exit Code 0**). Bumped to `v1.13.4`, rebuilt `agent-package.zip`, tagged & pushed `[build] [release]`.
+
+
+---
+
+## 20. Fix Python 3.13 / OpenSSL 3.x `VERIFY_X509_STRICT` SSL Error on Virtual Audio & Virtual Display Downloads
+- **Root Cause:** Python 3.13 enables OpenSSL 3.x `VERIFY_X509_STRICT` by default, causing `urllib.request.urlopen` to reject VB-Audio (`download.vb-audio.com`) or CA chains missing the `Authority Key Identifier` X.509v3 extension (`SSL: CERTIFICATE_VERIFY_FAILED: Missing Authority Key Identifier (_ssl.c:1032)`).
+- **Fix:** Added `_make_compat_ssl_context()` (keeps full `CERT_REQUIRED` + `check_hostname=True` TLS verification while clearing `VERIFY_X509_STRICT`) plus Windows native `curl.exe` SChannel fallback and `CREATE_NO_WINDOW` in `host_agent/virtual_audio.py` and `host_agent/virtual_display.py`.
+- **Verification:** `py_compile`, rebuilt `relay-server/agent-package.zip` (`1,013,444 bytes`), `test_all_options_parity` + `test_virtual_display` (**Ran 26 tests in 9.197s — OK, Exit Code 0**).
+- **Release:** Bumped to `v1.13.5`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.5`, pushed `origin main` and `origin v1.13.5` with `[build] [release]`.

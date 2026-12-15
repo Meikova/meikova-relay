@@ -9,6 +9,7 @@ Cross-platform support:
 
 import os
 import sys
+import ssl
 import time
 import shutil
 import zipfile
@@ -21,6 +22,37 @@ from typing import Optional, Dict, Any, List
 logger = logging.getLogger("MeikovaVirtualAudio")
 
 VBCABLE_URL = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip"
+
+
+def _make_compat_ssl_context() -> ssl.SSLContext:
+    """Returns a fully verified TLS context (CERT_REQUIRED + check_hostname=True) with OpenSSL 3.x / Python 3.13
+    VERIFY_X509_STRICT cleared so legitimate certs/CAs without Authority Key Identifier are not falsely rejected."""
+    ctx = ssl.create_default_context()
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    return ctx
+
+
+def _download_file_verified(url: str, dest: Path, timeout: int = 35) -> None:
+    """Downloads url to dest using verified TLS (clearing VERIFY_X509_STRICT), falling back to Windows SChannel curl.exe."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 MeikovaRelay/1.13"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=_make_compat_ssl_context()) as resp, open(dest, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        return
+    except Exception as first_err:
+        if sys.platform == "win32" and shutil.which("curl.exe"):
+            res = subprocess.run(
+                ["curl.exe", "-fsSL", "--connect-timeout", "15", "--max-time", str(timeout), "-o", str(dest), url],
+                capture_output=True,
+                text=True,
+                timeout=timeout + 5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            if res.returncode == 0 and dest.exists() and dest.stat().st_size > 1024:
+                return
+        raise first_err
 
 def is_audio_output_available() -> bool:
     """Checks if host has any active audio playback (render) endpoint across Windows, Linux, and macOS."""
@@ -329,10 +361,7 @@ def download_and_install_vbcable() -> Dict[str, Any]:
         try:
             temp_dir.mkdir(parents=True, exist_ok=True)
             logger.info(f"[VirtualAudio] Downloading VB-CABLE driver from {VBCABLE_URL}...")
-            
-            req = urllib.request.Request(VBCABLE_URL, headers={"User-Agent": "Mozilla/5.0 MeikovaRelay/1.0"})
-            with urllib.request.urlopen(req, timeout=30) as resp, open(zip_path, "wb") as out:
-                shutil.copyfileobj(resp, out)
+            _download_file_verified(VBCABLE_URL, zip_path, timeout=35)
 
             logger.info(f"[VirtualAudio] Download completed ({zip_path.stat().st_size} bytes). Extracting...")
             with zipfile.ZipFile(zip_path, "r") as zf:
@@ -352,14 +381,15 @@ def download_and_install_vbcable() -> Dict[str, Any]:
                 except Exception:
                     return False
 
+            win_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             if _is_admin():
                 logger.info("[VirtualAudio] Running installer directly with current Administrator privileges...")
-                subprocess.run([str(installer_exe), "-i", "-h"], capture_output=True, text=True, timeout=60)
+                subprocess.run([str(installer_exe), "-i", "-h"], capture_output=True, text=True, timeout=60, creationflags=win_no_window)
             else:
                 logger.info("[VirtualAudio] Spawning elevated installer via PowerShell RunAs...")
                 cmd = f'Start-Process -FilePath "{installer_exe}" -ArgumentList "-i -h" -Wait -Verb RunAs'
                 subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-                               capture_output=True, text=True, timeout=60)
+                               capture_output=True, text=True, timeout=60, creationflags=win_no_window)
 
             # Wait and poll for Windows MMDevice registration
             active = False

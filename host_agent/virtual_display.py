@@ -9,6 +9,7 @@ Cross-platform support:
 
 import os
 import sys
+import ssl
 import time
 import io
 import shutil
@@ -21,6 +22,15 @@ from typing import Dict, Any, List, Optional, Tuple
 from PIL import Image, ImageDraw
 
 logger = logging.getLogger("MeikovaVirtualDisplay")
+
+
+def _make_compat_ssl_context() -> ssl.SSLContext:
+    """Fully verified TLS context clearing OpenSSL 3.x / Python 3.13 VERIFY_X509_STRICT (Missing AKI false positives)."""
+    ctx = ssl.create_default_context()
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    return ctx
 
 IDDCX_DRIVER_URL = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/VirtualDisplayDriver-x64.Driver.Only.zip"
 IDDCX_RELEASES_API = "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest"
@@ -165,7 +175,7 @@ def _resolve_latest_vdd_download_url() -> str:
             IDDCX_RELEASES_API,
             headers={"User-Agent": "MeikovaRelay/1.13", "Accept": "application/vnd.github+json"},
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=15, context=_make_compat_ssl_context()) as resp:
             data = _json.loads(resp.read().decode("utf-8", errors="replace"))
         assets = data.get("assets") or []
         for a in assets:
@@ -398,8 +408,19 @@ def download_and_install_virtual_display() -> Dict[str, Any]:
             dl_url = _resolve_latest_vdd_download_url()
             logger.info(f"[VirtualDisplay] Downloading Virtual Display Driver from {dl_url}...")
             req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0 MeikovaRelay/1.13"})
-            with urllib.request.urlopen(req, timeout=45) as resp, open(zip_path, "wb") as out:
-                shutil.copyfileobj(resp, out)
+            try:
+                with urllib.request.urlopen(req, timeout=45, context=_make_compat_ssl_context()) as resp, open(zip_path, "wb") as out:
+                    shutil.copyfileobj(resp, out)
+            except Exception as _ssl_err:
+                if shutil.which("curl.exe"):
+                    c_res = subprocess.run(
+                        ["curl.exe", "-fsSL", "--connect-timeout", "15", "--max-time", "45", "-o", str(zip_path), dl_url],
+                        capture_output=True, text=True, timeout=50, creationflags=win_no_window,
+                    )
+                    if c_res.returncode != 0 or not zip_path.exists() or zip_path.stat().st_size < 1024:
+                        raise _ssl_err
+                else:
+                    raise _ssl_err
 
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(target_dir)

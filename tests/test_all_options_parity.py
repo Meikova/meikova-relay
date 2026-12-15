@@ -459,6 +459,9 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertTrue(IDDCX_DRIVER_URL.endswith(".zip"))
         vdd_src = (REPO_ROOT / "host_agent/virtual_display.py").read_text(encoding="utf-8")
         self.assertIn("UpdateDriverForPlugAndPlayDevicesW", vdd_src)
+        self.assertIn("VERIFY_X509_STRICT", vdd_src)
+        va_src = (REPO_ROOT / "host_agent/virtual_audio.py").read_text(encoding="utf-8")
+        self.assertIn("VERIFY_X509_STRICT", va_src)
         win_eng_src = (REPO_ROOT / "host_agent/engines/windows_engine.py").read_text(encoding="utf-8")
         self.assertIn("ES_AWAYMODE_REQUIRED", win_eng_src)
 
