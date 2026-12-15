@@ -591,6 +591,31 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("pendingWorkletChunks", web_app)
         self.assertEqual(web_app, pub_app, "web-client/js/app.js and relay-server/public/js/app.js must be identical")
 
+    def test_setup_bat_service_conflict_cleanup_and_uninstall_flow(self):
+        """Verifies setup.bat and deployment_manager prevent old MeikovaRelayService from respawning over new configs:
+        1. setup.bat supports --uninstall / /uninstall -> :DO_UNINSTALL_FLOW.
+        2. setup.bat stops pre-existing MeikovaRelayService at [1/4] and removes conflicting service via
+           :CLEANUP_ADMIN_SERVICE (-EncodedCommand UAC-safe) when re-running in user mode (service=0&admin=0).
+        3. deployment_manager.install_admin_tier forwards source_config_path so IT-admin UAC never overwrites --config,
+           and manage_windows_service('uninstall') clears SCM recovery before stop/kill/delete."""
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        dep_src = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
+
+        self.assertIn('if /i "%%~A"=="--uninstall" set "DO_UNINSTALL=1"', server_src)
+        self.assertIn('if "%DO_UNINSTALL%"=="1" goto :DO_UNINSTALL_FLOW', server_src)
+        self.assertIn(":CLEANUP_ADMIN_SERVICE", server_src)
+        self.assertIn(":DO_UNINSTALL_FLOW", server_src)
+        self.assertIn("sc.exe failure MeikovaRelayService reset= 0 actions=", server_src)
+        self.assertIn("-EncodedCommand", server_src)
+        self.assertIn("elseif ($k -eq '--no-service')", server_src)
+        self.assertIn("elseif ($k -eq '--no-admin')", server_src)
+        self.assertIn("elseif ($k -eq '--account'", server_src)
+
+        self.assertIn('manage_windows_service("install", start_type="auto", source_config_path=src_cfg)', dep_src)
+        self.assertIn("sync_config_to_program_data(source_config_path)", dep_src)
+        self.assertIn('["sc.exe", "failure", SERVICE_NAME, "reset=", "0", "actions=", ""]', dep_src)
+        self.assertIn('["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe", "/T"]', dep_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -576,7 +576,7 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
         sync_config_to_program_data(src_cfg)
 
         # Install/upgrade and start Windows Service (LocalSystem -> Session 1 SYSTEM worker)
-        ok, msg = manage_windows_service("install", start_type="auto")
+        ok, msg = manage_windows_service("install", start_type="auto", source_config_path=src_cfg)
         if ok:
             started, start_msg = manage_windows_service("start")
             if not started and "1056" not in (start_msg or ""):
@@ -707,7 +707,7 @@ def is_windows_service_installed() -> bool:
         return False
 
 
-def manage_windows_service(action: str = "install", start_type: str = "auto") -> Tuple[bool, str]:
+def manage_windows_service(action: str = "install", start_type: str = "auto", source_config_path: Optional[Path] = None) -> Tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Only supported on Windows"
 
@@ -738,7 +738,7 @@ def manage_windows_service(action: str = "install", start_type: str = "auto") ->
     sc_start = "demand" if str(start_type).strip().lower() == "demand" else "auto"
 
     if action == "install":
-        sync_config_to_program_data()
+        sync_config_to_program_data(source_config_path)
         try:
             already_exists = is_windows_service_installed()
             if already_exists:
@@ -779,8 +779,33 @@ def manage_windows_service(action: str = "install", start_type: str = "auto") ->
 
     elif action == "uninstall":
         try:
+            # Disable SCM auto-restart recovery FIRST so stopping/killing never respawns the service
+            subprocess.run(
+                ["sc.exe", "failure", SERVICE_NAME, "reset=", "0", "actions=", ""],
+                capture_output=True, check=False, creationflags=WIN_NO_WINDOW
+            )
+            subprocess.run(
+                ["sc.exe", "config", SERVICE_NAME, "start=", "disabled"],
+                capture_output=True, check=False, creationflags=WIN_NO_WINDOW
+            )
             subprocess.run(["sc.exe", "stop", SERVICE_NAME], capture_output=True, check=False, creationflags=WIN_NO_WINDOW)
+            import time as _time
+            _time.sleep(0.5)
+            subprocess.run(
+                ["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe", "/T"],
+                capture_output=True, check=False, creationflags=WIN_NO_WINDOW
+            )
+            subprocess.run(
+                ["taskkill.exe", "/F", "/IM", "MeikovaRelayHost.exe", "/T"],
+                capture_output=True, check=False, creationflags=WIN_NO_WINDOW
+            )
             res = subprocess.run(["sc.exe", "delete", SERVICE_NAME], capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW)
+            try:
+                cfg_file = get_admin_install_dir() / "config.json"
+                if cfg_file.exists():
+                    cfg_file.unlink()
+            except Exception:
+                pass
             if res.returncode == 0:
                 return True, "Windows Service uninstalled"
             return False, res.stderr.strip() or res.stdout.strip()

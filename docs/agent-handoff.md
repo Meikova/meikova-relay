@@ -353,3 +353,22 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `web-client/js/app.js` (synced verbatim to `relay-server/public/js/app.js`): Adaptive jitter buffer (`MeikovaAudioRingProcessor`) with RTT-aware priming (`55–120ms`) + self-healing underrun boost (`+15ms` up to `+60ms`, decaying after 10s glitch-free), 128-sample linear fade-in, smooth underrun fade-out, click-free 64-sample crossfade on backlog trim, `resampleStereoLinear`, `pendingWorkletChunks` startup queue, and zero-copy transferable `ArrayBuffer`s.
 - **Verification:** `node --check` (`web-client/js/app.js`, `relay-server/public/js/app.js`, `relay-server/server.js`), `py_compile`, rebuilt `relay-server/agent-package.zip`, and `unittest tests.test_all_options_parity tests.test_realtime_streaming_perf tests.test_virtual_audio tests.test_extended_features` (**Ran 45 tests in 5.433s — OK, Exit Code 0**).
 - **Release:** Bumped to `v1.13.6`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.6`, pushed `origin main` and `origin v1.13.6` with `[build] [release]`.
+
+
+---
+
+## 22. `setup.bat` Service-Conflict Auto-Cleanup, `--uninstall` & Cross-User `--config` Preservation
+- **Root Cause (Company PC Windows Service Respawn):**
+  1. When `MeikovaRelayService` (`LocalSystem`) was previously installed with wrong/old `C:\ProgramData\MeikovaRelayHost\config.json`, manually killing `MeikovaRelayHost.exe` caused `MeikovaRelayService.exe` + Windows SCM recovery (`sc failure restart/3000`) to respawn it immediately.
+  2. Re-running `setup.bat` in user mode (`service=0&admin=0`) only wrote `%LOCALAPPDATA%\MeikovaRelayHost\config.json` and did not stop/remove the conflicting `MeikovaRelayService`, so the old `SYSTEM` service stayed alive and hijacked the machine.
+  3. In `host_agent/deployment_manager.py`, `manage_windows_service("install")` called `sync_config_to_program_data()` without `source_config_path`, which could overwrite `--config` when UAC elevated under a different IT-admin user profile; and `manage_windows_service("uninstall")` did not clear SCM recovery before stop/kill/delete.
+- **Fixes Applied:**
+  - `relay-server/server.js` (`setup.bat`):
+    - Added `setup.bat --uninstall` / `/uninstall` (`:DO_UNINSTALL_FLOW`) to wipe `MeikovaRelayService` (clears SCM failure recovery, disables, stops, kills `MeikovaRelayService.exe` + `MeikovaRelayHost.exe`, deletes service), Scheduled Task, `HKCU`/`HKLM` Run keys, `C:\ProgramData\MeikovaRelayHost`, `%LOCALAPPDATA%\MeikovaRelayHost`, and `systemprofile\...\MeikovaRelayHost`.
+    - Added pre-update stop of `MeikovaRelayService` at `[1/4]` when elevated, and automatic conflicting-service removal via `:CLEANUP_ADMIN_SERVICE` (using Base64 `-EncodedCommand` for UAC-safe elevation) when running `setup.bat` in user mode (`service=0&admin=0`).
+    - Added CLI override flags `--no-service`, `--no-admin`, `--account`, `--user-id`, `--relay`.
+  - `host_agent/deployment_manager.py`:
+    - Passed `source_config_path=src_cfg` through `install_admin_tier()` -> `manage_windows_service("install", ..., source_config_path=src_cfg)`.
+    - Hardened `manage_windows_service("uninstall")` to clear SCM failure recovery (`sc.exe failure ... reset= 0 actions= ""`), disable service, stop, force-kill `MeikovaRelayService.exe` + `MeikovaRelayHost.exe`, delete service, and delete `ProgramData\MeikovaRelayHost\config.json`.
+- **Verification:** `node --check relay-server/server.js`, PowerShell `PSParser::Tokenize` on `CLEAN_PS` (0 errors), `py_compile`, rebuilt `relay-server/agent-package.zip`, and `unittest tests.test_all_options_parity tests.test_deployment_manager` (**Ran 32 tests in 1.616s — OK, Exit Code 0**).
+- **Release:** Bumped to `v1.13.7`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.7`, pushed `origin main` and `origin v1.13.7` with `[build] [release]`.
