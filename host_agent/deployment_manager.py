@@ -714,18 +714,18 @@ def manage_windows_service(action: str = "install", start_type: str = "auto") ->
             if already_exists:
                 args = [
                     "sc.exe", "config", SERVICE_NAME,
-                    f"binPath= {bin_cmd}",
-                    f"DisplayName= {SERVICE_DISPLAY_NAME}",
-                    f"start= {sc_start}",
-                    "obj= LocalSystem",
+                    "binPath=", bin_cmd,
+                    "DisplayName=", SERVICE_DISPLAY_NAME,
+                    "start=", sc_start,
+                    "obj=", "LocalSystem",
                 ]
             else:
                 args = [
                     "sc.exe", "create", SERVICE_NAME,
-                    f"binPath= {bin_cmd}",
-                    f"DisplayName= {SERVICE_DISPLAY_NAME}",
-                    f"start= {sc_start}",
-                    "obj= LocalSystem",
+                    "binPath=", bin_cmd,
+                    "DisplayName=", SERVICE_DISPLAY_NAME,
+                    "start=", sc_start,
+                    "obj=", "LocalSystem",
                 ]
             res = subprocess.run(args, capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW)
             if res.returncode == 0:

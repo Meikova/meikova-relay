@@ -137,7 +137,7 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("os._exit(42)", updater_py)
 
         dep_py = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
-        self.assertIn("obj= LocalSystem", dep_py)
+        self.assertIn('"obj=", "LocalSystem"', dep_py)
         self.assertIn('"sc.exe", "config", SERVICE_NAME', dep_py)
         self.assertIn('"sc.exe", "failure", SERVICE_NAME', dep_py)
         self.assertIn("def sync_config_to_program_data", dep_py)
@@ -436,6 +436,10 @@ class TestAllOptionsParity(unittest.TestCase):
         idx_mutex = gui_src.index('SingleInstanceLock("MeikovaRelayHost_AppMutex")')
         self.assertLess(idx_install, idx_mutex, "--install-admin must execute before SingleInstanceLock")
         self.assertIn("read_system_worker_state", gui_src)
+        dep_src = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
+        self.assertIn('"binPath=", bin_cmd', dep_src)
+        self.assertIn('"obj=", "LocalSystem"', dep_src)
+        self.assertNotIn('f"binPath= {bin_cmd}"', dep_src)
 
         # 2. Virtual Display URL points to VirtualDrivers Driver.Only.zip & Away Mode keeps PC online when monitor turns off
         self.assertIn("VirtualDrivers/Virtual-Display-Driver", IDDCX_DRIVER_URL)

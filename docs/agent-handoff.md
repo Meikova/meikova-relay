@@ -284,3 +284,10 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Targeted suites (`test_all_options_parity`, `test_virtual_display`, `test_deployment_manager`) -> **Ran 39 tests — OK**, **Exit Code 0**
   - Full suite (`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`) -> **Ran 331 tests — OK (skipped=4)**, **Exit Code 0**
 - **Release:** Bumped to `v1.13.0`, rebuilt `relay-server/agent-package.zip` (`1,007,668 bytes`), tagged `v1.13.0`, pushed `origin main` and `origin v1.13.0` with `[build] [release]`.
+
+
+---
+
+## 16. Hotfix v1.13.1 — Fix `sc.exe` Argument Quoting Bug Blocking `LocalSystem` Service Creation
+- **Root Cause:** `manage_windows_service()` in `host_agent/deployment_manager.py` passed `f"binPath= {bin_cmd}"`, `f"DisplayName= {SERVICE_DISPLAY_NAME}"`, `f"start= {sc_start}"`, and `"obj= LocalSystem"` as single argv tokens containing spaces, causing Python `subprocess.list2cmdline` to wrap them in quotes (`"binPath= ..."`, `"obj= LocalSystem"`). Windows `sc.exe` rejects quoted key-value pairs, silently preventing `MeikovaRelayService` from ever being created!
+- **Fix:** Split every `sc.exe` `create`/`config` option into two distinct argv tokens (`"binPath=", bin_cmd`, `"DisplayName=", SERVICE_DISPLAY_NAME`, `"start=", sc_start`, `"obj=", "LocalSystem"`), updated `tests/test_all_options_parity.py`, bumped to `v1.13.1`, rebuilt `relay-server/agent-package.zip`, tagged & pushed `[build] [release]`.
