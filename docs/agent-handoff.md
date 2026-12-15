@@ -143,3 +143,22 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 ### Các phần còn tồn đọng & Cảnh báo kỹ thuật
 - Các thay đổi của 5 Wave hiện đang nằm trên working tree (`main`), chưa nâng version, chưa commit/push `[build] [release]` (chờ xác nhận từ người dùng).
 - Để thao tác trực tiếp trên Windows Lock Screen (`Winlogon`) và UAC ở máy trạm thực tế, Host cần được cài đặt chạy ở chế độ Windows Service (`LocalSystem`) qua nút nâng quyền hoặc `setup.bat` với `service=1` / `admin=1` (huy hiệu hiển thị `SYSTEM: FULL`).
+
+
+## 9. Phiên Bổ Sung Chống Treo Khung Hình (3-Retry Progressive Backoff) & Ưu Tiên Băng Thông Mạng (Network QoS Engine)
+
+### Mục tiêu hoàn thành
+1. **Chống treo frame khi Host mất mạng đột ngột:**
+   - `relay-server/server.js`: Rút ngắn chu kỳ heartbeat sweep xuống `10s` (`WS_HEARTBEAT_INTERVAL_MS`), chủ động ping socket host im lặng quá `4s` và trả cờ `host_online` trên `pong`.
+   - `web-client/{index.html,css/style.css,js/app.js,js/i18n.js}` (và đồng bộ `relay-server/public/`): Thêm `startHostLivenessWatchdog()` (`3.5s` probe, `6.5s` kích hoạt lớp phủ xoay vòng), thử kết nối lại đúng 3 lần tăng dần `3s -> 6s -> 12s` với đếm ngược từng giây + 3 thanh tiến trình + nút **Ngắt kết nối ngay**, chỉ xác nhận kết nối lại thành công khi nhận khung hình sống thực sự (`markHostSignalAlive()`), và tự động ngắt + xóa sạch phiên (`meikova_active_remote_session`, PIN phiên, canvas/video) sau 3 lần thất bại.
+2. **Động cơ ưu tiên băng thông mạng chống ngắt khi mở YouTube 4K (`host_agent/network_qos.py`):**
+   - Triển khai đa lớp: Socket DSCP EF 46 (`0xB8`) / AF41 34 (`0x88`) + `TCP_NODELAY` + `SIO_KEEPALIVE_VALS` (5s/1s) + giới hạn `SO_SNDBUF` (128KB); Windows qWave (`qwave.dll` — WMM `AC_VO`/`AC_VI` không cần Admin); Windows Policy-Based QoS (`HKLM\SOFTWARE\Policies\Microsoft\Windows\QoS\MeikovaRelayHost` + `Do not use NLA = 1` khi chạy Admin/SYSTEM); Linux `SO_PRIORITY` & macOS `SO_NET_SERVICE_TYPE`; nâng độ ưu tiên tiến trình OS (`HIGH` / `ABOVE_NORMAL`).
+   - Tích hợp lá chắn luồng điều khiển trong `host_agent/host_service.py`: thu gọn `write_limit` (256KB) và `max_buf_wan` (96KB) khi bật QoS tối đa, chủ động xả bớt khung hình video tồn đọng và gửi keepalive mỗi `5s` để WebSocket PING/PONG không bao giờ bị nghẽn khi YouTube 4K chiếm băng thông.
+   - Nối mạch cấu hình `network_qos` / `qos_priority_level` (`max`/`balanced`/`off`) đồng bộ trên Host GUI (`gui_view.html`, `gui_agent.py`), Web Client (`#modalRemoteHostConfig`, `#dlAdvancedConfigPanel`), CLI (`--network-qos`, `--no-network-qos`, `--qos-level`), installer scripts (`server.js`), và `scripts/build.py` (`--hidden-import host_agent.network_qos`).
+
+### Lệnh kiểm tra đã chạy & Exit Code
+- `node --check` trên `relay-server/server.js`, `relay-server/public/js/app.js`, `relay-server/public/js/i18n.js` -> **Exit Code 0**.
+- `.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 335 tests in 97.135s — OK (skipped=1)**, **Exit Code 0**.
+
+### Các phần còn tồn đọng & Cảnh báo kỹ thuật
+- Thay đổi chạm mã nguồn native (`host_agent/network_qos.py`, `host_agent/host_service.py`, `host_agent/gui_agent.py`, `scripts/build.py`) đang trên working tree; khi phát hành cần nâng version (khuyến nghị `v1.10.0` hoặc `v1.9.1`) và push kèm `[build] [release]` + tag để CI/CD biên dịch lại bộ cài đa nền tảng.

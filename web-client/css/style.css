@@ -2151,9 +2151,94 @@ input:-webkit-autofill:active {
 }
 
 .connecting-subtext {
-  font-size: 0.75rem;
+  font-size: 0.78rem;
   color: var(--text-muted);
-  max-width: 280px;
+  max-width: 320px;
+  line-height: 1.45;
+}
+
+.canvas-connecting-overlay.is-reconnecting {
+  pointer-events: auto;
+  background: rgba(5, 7, 12, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.canvas-connecting-overlay.is-reconnecting .connecting-spinner-box {
+  background: rgba(14, 19, 28, 0.94);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  border-radius: 16px;
+  min-width: 290px;
+  max-width: min(400px, calc(100vw - 32px));
+  padding: 24px 26px;
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.58), 0 0 24px -8px rgba(245, 158, 11, 0.28);
+}
+
+.canvas-connecting-overlay.is-reconnecting .connecting-spinner path {
+  stroke: #F59E0B;
+}
+
+.canvas-connecting-overlay.is-reconnecting .connecting-text {
+  color: #FBBF24;
+}
+
+.connecting-retry-steps {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.connecting-retry-steps.hidden {
+  display: none !important;
+}
+
+.retry-step-pill {
+  width: 34px;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  transition: background 0.25s ease, box-shadow 0.25s ease, transform 0.25s ease;
+}
+
+.retry-step-pill.is-active {
+  background: #F59E0B;
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.7);
+  transform: scaleY(1.15);
+}
+
+.retry-step-pill.is-failed {
+  background: rgba(239, 68, 68, 0.65);
+}
+
+.btn-cancel-reconnect {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 6px;
+  padding: 8px 16px;
+  min-height: 36px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.12);
+  color: #FCA5A5;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.btn-cancel-reconnect:hover {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.78);
+  color: #FEE2E2;
+  box-shadow: 0 0 14px -2px rgba(239, 68, 68, 0.45);
+}
+
+.btn-cancel-reconnect.hidden {
+  display: none !important;
 }
 
 /* Fit-to-Screen Mode defined above */

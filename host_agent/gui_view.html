@@ -937,7 +937,7 @@
           <path fill-rule="evenodd" d="M88 71H55L43 59L55 47H70V59H60L57 62H76V38H60V26H88Z"/>
         </g>
       </svg>
-      <span class="titlebar-title">MEIKOVA RELAY HOST <span class="host-version-pill" onclick="triggerManualUpdateCheck(event)" title="Nhấn để kiểm tra &amp; cập nhật phiên bản mới" style="cursor: pointer;" id="txtHostVersion">v1.9.0</span></span>
+      <span class="titlebar-title">MEIKOVA RELAY HOST <span class="host-version-pill" onclick="triggerManualUpdateCheck(event)" title="Nhấn để kiểm tra &amp; cập nhật phiên bản mới" style="cursor: pointer;" id="txtHostVersion">v1.10.0</span></span>
     </div>
     <div class="titlebar-spacer pywebview-drag-region"></div>
     <div class="titlebar-actions">
@@ -1109,6 +1109,11 @@
       <div class="toggle-row" onclick="toggleSwitch('show_tray')">
         <span class="toggle-lbl" id="lblShowTray">Hiện biểu tượng ở khay hệ thống (Tray Icon)</span>
         <div id="swShowTray" class="toggle-switch"><div class="toggle-thumb"></div></div>
+      </div>
+
+      <div class="toggle-row" onclick="toggleSwitch('network_qos')">
+        <span class="toggle-lbl" id="lblNetworkQos">Ưu tiên băng thông mạng (QoS DSCP EF — chống ngắt khi tải nặng/4K)</span>
+        <div id="swNetworkQos" class="toggle-switch on"><div class="toggle-thumb"></div></div>
       </div>
 
       <button class="btn-deck-wide" onclick="minimizeToTray()" style="margin-top: 4px;" id="btnMinimizeTray">
@@ -1305,6 +1310,7 @@
         lbl_close_to_tray: "Thu nhỏ vào khay khi bấm đóng [X]",
         lbl_keepawake: "Chống tắt màn hình / Sleep (Anti-Sleep)",
         lbl_show_tray: "Hiện biểu tượng ở khay hệ thống (Tray Icon)",
+        lbl_network_qos: "Ưu tiên băng thông mạng (QoS DSCP EF — chống ngắt khi tải nặng/4K)",
         lbl_service: "Dịch vụ hệ thống 24/7 (Trước màn hình khóa Lock Screen)",
         lbl_install_tiers: "PHƯƠNG THỨC CÀI ĐẶT MÁY TRẠM:",
         tag_tier_user: "CÀI ĐẶT NGƯỜI DÙNG // USER LEVEL",
@@ -1384,6 +1390,7 @@
         lbl_close_to_tray: "Minimize to tray when clicking close [X]",
         lbl_keepawake: "Prevent sleep & screen shutoff (Anti-Sleep)",
         lbl_show_tray: "Show System Tray Icon",
+        lbl_network_qos: "Prioritize Relay Bandwidth (QoS DSCP EF — prevent drops under 4K load)",
         lbl_service: "24/7 Windows Service (Pre-login & Lock Screen)",
         lbl_install_tiers: "WORKSTATION DEPLOYMENT METHOD:",
         tag_tier_user: "USER-LEVEL INSTALLATION",
@@ -1532,6 +1539,7 @@
       if (document.getElementById('lblCloseToTray')) document.getElementById('lblCloseToTray').innerText = t('lbl_close_to_tray');
       if (document.getElementById('lblKeepawake')) document.getElementById('lblKeepawake').innerText = t('lbl_keepawake');
       if (document.getElementById('lblShowTray')) document.getElementById('lblShowTray').innerText = t('lbl_show_tray');
+      if (document.getElementById('lblNetworkQos')) document.getElementById('lblNetworkQos').innerText = t('lbl_network_qos');
       document.getElementById('txtMinimizeTray').innerText = t('btn_minimize_tray');
       document.getElementById('txtSettingsTitle').innerText = t('settings_title');
       document.getElementById('txtSettingsDesc').innerText = t('settings_desc');
@@ -1736,6 +1744,7 @@
       else if (name === 'keepawake') swId = 'swKeepawake';
       else if (name === 'admin_keepawake') swId = 'swAdminKeepawake';
       else if (name === 'show_tray') swId = 'swShowTray';
+      else if (name === 'network_qos') swId = 'swNetworkQos';
       else if (name === 'stealth_mode') swId = 'swStealthMode';
       else if (name === 'auto_wakeup') swId = 'swAutoWakeup';
       else if (name === 'block_input') swId = 'swBlockInputHost';
@@ -1757,6 +1766,9 @@
         else if (name === 'close_to_tray') window.pywebview.api.toggle_close_to_tray(isOn);
         else if (name === 'keepawake' || name === 'admin_keepawake') window.pywebview.api.toggle_keepawake(isOn);
         else if (name === 'show_tray') window.pywebview.api.toggle_show_tray(isOn);
+        else if (name === 'network_qos' && window.pywebview.api.toggle_network_qos) {
+          window.pywebview.api.toggle_network_qos(isOn);
+        }
         else if (name === 'stealth_mode' && window.pywebview.api.toggle_stealth_mode) {
           window.pywebview.api.toggle_stealth_mode(isOn);
         } else if (name === 'auto_wakeup' && window.pywebview.api.toggle_auto_wakeup) {
@@ -1829,6 +1841,7 @@
       document.getElementById('swKeepawake')?.classList.toggle('on', Boolean(localConfig.keep_awake));
       document.getElementById('swAdminKeepawake')?.classList.toggle('on', Boolean(localConfig.keep_awake));
       document.getElementById('swShowTray')?.classList.toggle('on', localConfig.show_tray_icon !== false);
+      document.getElementById('swNetworkQos')?.classList.toggle('on', localConfig.network_qos !== false);
       document.getElementById('swStealthMode')?.classList.toggle('on', Boolean(localConfig.stealth_mode));
       document.getElementById('swAutoWakeup')?.classList.toggle('on', Boolean(localConfig.auto_wakeup));
       document.getElementById('swBlockInputHost')?.classList.toggle('on', Boolean(localConfig.block_input));

@@ -40,6 +40,18 @@ except Exception:
         inspect_dependencies = lambda: {}
         download_wheelhouse = lambda **kw: {}
         install_into_vendor_packages = lambda **kw: {}
+try:
+    from .network_qos import NetworkQoSManager, normalize_qos_level, get_qos_profile
+except Exception:
+    try:
+        from network_qos import NetworkQoSManager, normalize_qos_level, get_qos_profile
+    except Exception:
+        NetworkQoSManager = None
+        normalize_qos_level = lambda level=None, enabled=None: "off"
+        get_qos_profile = lambda level="off", enabled=None: {
+            "level": "off", "dscp": 0, "dscp_label": "CS0", "tos": 0,
+            "write_limit": 512 * 1024, "max_buf_wan": 256 * 1024, "keepalive_interval_sec": 10.0,
+        }
 import concurrent.futures
 try:
     import websockets
@@ -61,7 +73,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -336,6 +348,8 @@ class HostService:
             "virtual_audio": False,
             "image_clipboard": True,
             "perm_pin": self.perm_pin,
+            "network_qos": True,
+            "qos_priority_level": "max",
         }
         if isinstance(host_config, dict):
             self.host_config.update(host_config)
@@ -355,6 +369,20 @@ class HostService:
                 self.perm_pin = str(host_config["perm_pin"]).strip()
                 self.pin = self.perm_pin
                 self.host_config["perm_pin"] = self.perm_pin
+
+        norm_qos = normalize_qos_level(
+            self.host_config.get("qos_priority_level", "max"),
+            enabled=bool(self.host_config.get("network_qos", True)),
+        )
+        self.host_config["network_qos"] = (norm_qos != "off")
+        self.host_config["qos_priority_level"] = norm_qos
+        self.qos_manager = NetworkQoSManager() if NetworkQoSManager else None
+        self._last_buf_shed_ts: float = 0.0
+        if self.qos_manager:
+            try:
+                self.qos_manager.apply_all(sock=None, enabled=self.host_config["network_qos"], level=norm_qos)
+            except Exception:
+                pass
 
         # Audio Capture & Stream
         self.audio_capture = AudioCapture(on_chunk=self._on_audio_chunk, on_status=self._on_audio_status)
@@ -478,7 +506,33 @@ class HostService:
             "auto_update": bool(self.host_config.get("auto_update", True)),
             "virtual_audio": bool(self.host_config.get("virtual_audio", False)),
             "image_clipboard": bool(self.host_config.get("image_clipboard", True)),
+            "network_qos": bool(self.host_config.get("network_qos", True)),
+            "qos_priority_level": str(self.host_config.get("qos_priority_level", "max")),
+            "qos_status": self.qos_manager.get_status() if getattr(self, "qos_manager", None) else {},
         }
+
+    def apply_network_qos(self, sock: Optional[Any] = None) -> Dict[str, Any]:
+        """Applies configured Network QoS (DSCP EF/AF41, Windows qWave, Policy QoS, OS Priority) to process & active socket."""
+        if not getattr(self, "qos_manager", None):
+            return {}
+        if sock is None and getattr(self, "ws", None) is not None:
+            try:
+                tr = getattr(self.ws, "transport", None)
+                sock = tr.get_extra_info("socket") if tr else None
+            except Exception:
+                sock = None
+        enabled = bool(self.host_config.get("network_qos", True))
+        level = normalize_qos_level(self.host_config.get("qos_priority_level", "max"), enabled=enabled)
+        self.host_config["network_qos"] = (level != "off")
+        self.host_config["qos_priority_level"] = level
+        st = self.qos_manager.apply_all(sock=sock, enabled=self.host_config["network_qos"], level=level)
+        if st.get("enabled"):
+            logger.info(
+                f"[NetworkQoS] Active level={st.get('level')} dscp={st.get('dscp')} "
+                f"qwave={st.get('qwave_active')} policy={st.get('policy_applied')} "
+                f"proc={st.get('process_priority')} max_buf_wan={st.get('max_buf_wan')}"
+            )
+        return st
 
     def get_host_config_dict(self) -> Dict[str, Any]:
         return self.get_host_config_snapshot()
@@ -503,6 +557,7 @@ class HostService:
             ("audio_playback", lambda: self.audio_playback.stop() if getattr(self, "audio_playback", None) else None),
             ("cursor_manager", lambda: self.cursor_manager.stop_listener() if getattr(self, "cursor_manager", None) else None),
             ("clipboard", lambda: self.clipboard.stop_listener() if getattr(self, "clipboard", None) else None),
+            ("qos_manager", lambda: self.qos_manager.close() if getattr(self, "qos_manager", None) else None),
             ("terminal", lambda: self.terminal.stop() if getattr(self, "terminal", None) else None),
             ("file_manager", lambda: self.file_manager.close_all_transfers() if getattr(self, "file_manager", None) and hasattr(self.file_manager, "close_all_transfers") else None),
         )
@@ -1518,8 +1573,13 @@ class HostService:
         last_known_uncapped = getattr(self, "uncapped_fps", False)
 
         while self.running:
+            qos_prof = get_qos_profile(
+                self.host_config.get("qos_priority_level", "max"),
+                enabled=bool(self.host_config.get("network_qos", True)),
+            )
             if not self.has_active_client:
-                if time.time() - last_heartbeat > 10:
+                keepalive_iv = float(qos_prof.get("keepalive_interval_sec", 5.0))
+                if time.time() - last_heartbeat > keepalive_iv:
                     try:
                         await ws.send(json.dumps({"type": "ping", "ts": time.time()}))
                         last_heartbeat = time.time()
@@ -1544,10 +1604,22 @@ class HostService:
                 is_lan = self.is_local_or_lan()
                 transport = getattr(ws, "transport", None)
                 if transport and hasattr(transport, "get_write_buffer_size"):
-                    # Keep TCP write buffer tight (256KB) so stale frames never pile up in OS kernel queues
-                    max_buf = (256 * 1024) if is_lan else (256 * 1024)  # ponytail: 256KB cap — prevents stale frames in TCP buffer
-                    if transport.get_write_buffer_size() > max_buf:
-                        await asyncio.sleep(0.002)
+                    # Keep TCP write buffer strictly bounded (96KB in Max QoS WAN) so WebSocket PING/PONG & control frames
+                    # are never trapped behind video frames when host bandwidth is saturated (e.g., 4K YouTube playback)
+                    max_buf = (256 * 1024) if is_lan else int(qos_prof.get("max_buf_wan", 96 * 1024))
+                    buf_size = transport.get_write_buffer_size()
+                    if buf_size > max_buf:
+                        now_shed = time.perf_counter()
+                        if now_shed - getattr(self, "_last_buf_shed_ts", 0.0) >= 0.6:
+                            self._last_buf_shed_ts = now_shed
+                            self._on_pipeline_congestion(relay_congested=True)
+                        # Drain stale queued video frames so control-plane PONGs flush cleanly
+                        while self.frame_queue is not None and not self.frame_queue.empty():
+                            try:
+                                self.frame_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        await asyncio.sleep(0.01)
                         continue
 
                 try:
@@ -1702,7 +1774,8 @@ class HostService:
                         else:
                             next_send_qpc = max(next_send_qpc, now_after)
 
-                if time.time() - last_heartbeat > 10:
+                keepalive_iv = float(qos_prof.get("keepalive_interval_sec", 5.0))
+                if time.time() - last_heartbeat > keepalive_iv:
                     try:
                         await ws.send(json.dumps({"type": "ping", "ts": time.time()}))
                         last_heartbeat = time.time()
@@ -2254,6 +2327,15 @@ class HostService:
                             self.audio_capture.stop()
                     if "image_clipboard" in updates:
                         self.host_config["image_clipboard"] = bool(updates["image_clipboard"])
+                    if "network_qos" in updates or "qos_priority_level" in updates:
+                        nq_enabled = updates.get("network_qos", self.host_config.get("network_qos", True))
+                        nq_level = updates.get("qos_priority_level", self.host_config.get("qos_priority_level", "max"))
+                        if "network_qos" in updates and bool(updates["network_qos"]) and str(nq_level).lower() == "off":
+                            nq_level = "max"
+                        norm_nq = normalize_qos_level(nq_level, enabled=bool(nq_enabled))
+                        self.host_config["network_qos"] = (norm_nq != "off")
+                        self.host_config["qos_priority_level"] = norm_nq
+                        self.apply_network_qos()
                     if "perm_pin" in updates:
                         new_pp = str(updates.get("perm_pin") or "").strip()
                         if 4 <= len(new_pp) <= 32:
@@ -3500,11 +3582,15 @@ class HostService:
 
                 try:
                     logger.info(f"Connecting to Relay Server at {self.relay_url} (insecure_ssl={self._allow_insecure_ssl}) ...")
+                    qos_prof_conn = get_qos_profile(
+                        self.host_config.get("qos_priority_level", "max"),
+                        enabled=bool(self.host_config.get("network_qos", True)),
+                    )
                     connect_kwargs = {
-                        "ping_interval": 25,
-                        "ping_timeout": 30,
+                        "ping_interval": 15,
+                        "ping_timeout": 25,
                         "max_size": 32 * 1024 * 1024,
-                        "write_limit": 2 * 1024 * 1024,
+                        "write_limit": int(qos_prof_conn.get("write_limit", 256 * 1024)),
                         "compression": None,
                         "user_agent_header": browser_ua,
                         "origin": origin_header,
@@ -3522,6 +3608,7 @@ class HostService:
                             sock = tr.get_extra_info("socket") if tr else None
                             if sock is not None:
                                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            self.apply_network_qos(sock=sock)
                         except Exception:
                             pass
                         init_pkt = json.dumps({
@@ -3731,6 +3818,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-virtual-audio", dest="virtual_audio", action="store_false", help="Disable workstation audio loopback streaming")
     parser.add_argument("--image-clipboard", dest="image_clipboard", action="store_true", default=None, help="Enable image & file clipboard synchronization")
     parser.add_argument("--no-image-clipboard", dest="image_clipboard", action="store_false", help="Disable image & file clipboard synchronization")
+    parser.add_argument("--network-qos", dest="network_qos", action="store_true", default=None, help="Prioritize Meikova Relay bandwidth via OS QoS (DSCP EF, Windows qWave/Policy QoS, High Process Priority)")
+    parser.add_argument("--no-network-qos", dest="network_qos", action="store_false", help="Disable OS Network QoS bandwidth prioritization")
+    parser.add_argument("--qos-level", dest="qos_level", default="", choices=["", "off", "balanced", "max"], help="Network QoS priority level: max (DSCP EF 46), balanced (DSCP AF41 34), or off")
     parser.add_argument("--headless", action="store_true", help="Run headless background Host Service")
     parser.add_argument("--gui", action="store_true", help="Launch Desktop GUI shell")
     parser.add_argument("--install-virtual-audio", action="store_true", help="Download and install VB-Audio Virtual Cable for headless audio")
@@ -3821,6 +3911,9 @@ def main():
     auto_update = cfg_data.get("auto_update", True) if getattr(args, "auto_update", None) is None else bool(args.auto_update)
     virtual_audio = cfg_data.get("virtual_audio", cfg_data.get("audio_enabled", False)) if getattr(args, "virtual_audio", None) is None else bool(args.virtual_audio)
     image_clipboard = cfg_data.get("image_clipboard", True) if getattr(args, "image_clipboard", None) is None else bool(args.image_clipboard)
+    nq_enabled_raw = cfg_data.get("network_qos", True) if getattr(args, "network_qos", None) is None else bool(args.network_qos)
+    nq_level_raw = getattr(args, "qos_level", "") or cfg_data.get("qos_priority_level", "max")
+    norm_qos_lvl = normalize_qos_level(nq_level_raw, enabled=bool(nq_enabled_raw))
     autostart_val = False if getattr(args, "no_autostart", False) else bool(args.autostart or cfg_data.get("autostart", False))
     auto_wake_en = False if getattr(args, "no_auto_wakeup", False) else bool(args.auto_wakeup or cfg_data.get("auto_wakeup", False))
     auto_wake_time = str(getattr(args, "auto_wakeup_time", "") or args.auto_wakeup or cfg_data.get("auto_wakeup_time", "08:00"))
@@ -3847,6 +3940,8 @@ def main():
         "virtual_audio": bool(virtual_audio),
         "image_clipboard": bool(image_clipboard),
         "perm_pin": perm_pin,
+        "network_qos": (norm_qos_lvl != "off"),
+        "qos_priority_level": norm_qos_lvl,
     }
 
     if getattr(args, "sas_event", ""):

@@ -48,7 +48,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -2580,6 +2580,24 @@ class HostApi:
         state_str = "HIỂN THỊ" if is_on else "ẨN (CHẠY NGẦM HOÀN TOÀN)"
         self._log(f"Khay hệ thống: {state_str}")
 
+    def toggle_network_qos(self, is_on: bool, level: str = "max"):
+        enabled = bool(is_on)
+        lvl = str(level or "max").strip().lower() if enabled else "off"
+        if lvl not in ("off", "balanced", "max"):
+            lvl = "max" if enabled else "off"
+        self._config["network_qos"] = enabled
+        self._config["qos_priority_level"] = lvl
+        self._save_config()
+        status = {}
+        if self._host_service:
+            self._host_service.host_config["network_qos"] = enabled
+            self._host_service.host_config["qos_priority_level"] = lvl
+            if hasattr(self._host_service, "apply_network_qos"):
+                status = self._host_service.apply_network_qos()
+        state_str = f"BẬT ({lvl.upper()} · DSCP {status.get('dscp', 46 if lvl == 'max' else 34)})" if enabled else "TẮT"
+        self._log(f"Ưu tiên băng thông mạng (Network QoS): {state_str}")
+        return {"success": True, "network_qos": enabled, "qos_priority_level": lvl, "qos_status": status}
+
     def show_window(self):
         """Brings the GUI window to the foreground cross-platform."""
         self._resolve_hwnd()
@@ -2620,9 +2638,13 @@ class HostApi:
                         sm = HostService._normalize_stream_mode(data["stream_mode"])
                         self._host_service.stream_mode = sm
                         self._host_service.host_config["stream_mode"] = sm
-                    for hk in ("idle_fps_saver", "auto_lock_on_disconnect", "dpi_aware", "auto_update", "virtual_audio", "image_clipboard"):
+                    for hk in ("idle_fps_saver", "auto_lock_on_disconnect", "dpi_aware", "auto_update", "virtual_audio", "image_clipboard", "network_qos"):
                         if hk in data:
                             self._host_service.host_config[hk] = bool(data[hk])
+                    if "qos_priority_level" in data and data["qos_priority_level"]:
+                        self._host_service.host_config["qos_priority_level"] = str(data["qos_priority_level"]).strip().lower()
+                    if ("network_qos" in data or "qos_priority_level" in data) and hasattr(self._host_service, "apply_network_qos"):
+                        self._host_service.apply_network_qos()
                 need_reconnect = (
                     (self._config.get("relay") != prev_relay)
                     or (self._config.get("room_id") != prev_room)
@@ -3240,6 +3262,22 @@ def main():
             initial_config["auto_lock_on_disconnect"] = True; cli_dirty = True
         elif arg == "--idle-fps-saver":
             initial_config["idle_fps_saver"] = True; cli_dirty = True
+        elif arg == "--network-qos":
+            initial_config["network_qos"] = True
+            if str(initial_config.get("qos_priority_level", "off")).lower() == "off":
+                initial_config["qos_priority_level"] = "max"
+            cli_dirty = True
+        elif arg == "--no-network-qos":
+            initial_config["network_qos"] = False
+            initial_config["qos_priority_level"] = "off"
+            cli_dirty = True
+        elif arg == "--qos-level" and i + 1 < len(argv):
+            lvl = str(argv[i + 1]).strip().lower()
+            if lvl in ("off", "balanced", "max"):
+                initial_config["qos_priority_level"] = lvl
+                initial_config["network_qos"] = (lvl != "off")
+                cli_dirty = True
+            i += 1
         elif arg == "--block-input":
             initial_config["block_input"] = True; cli_dirty = True
         elif arg == "--no-block-input":

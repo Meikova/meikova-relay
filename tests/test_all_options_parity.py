@@ -187,6 +187,35 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("if (!payload || payload.is_local) return;", gui_html)
         self.assertIn("if (_bridgeInitDone) return;", gui_html)
 
+    def test_progressive_3_retry_reconnect_watchdog_and_session_purge(self):
+        """Verifies 3 progressive backoff retries (3s->6s->12s), host-stall watchdog, spinner overlay, and full session purge."""
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "web-client/index.html").read_text(encoding="utf-8")
+        css = (REPO_ROOT / "web-client/css/style.css").read_text(encoding="utf-8")
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+
+        # Progressive 3-retry backoff delays strictly increasing
+        self.assertIn("const AUTO_RECONNECT_DELAYS_MS = [3000, 6000, 12000];", app_js)
+        self.assertIn("const MAX_AUTO_RECONNECT_ATTEMPTS = AUTO_RECONNECT_DELAYS_MS.length;", app_js)
+        # Silent frozen-frame host liveness watchdog & live-frame confirmation
+        self.assertIn("function startHostLivenessWatchdog()", app_js)
+        self.assertIn("function markHostSignalAlive()", app_js)
+        self.assertIn("isAwaitingReconnectLiveFrame", app_js)
+        self.assertIn("handleAutoReconnecting('host_stall')", app_js)
+        # Continue retrying when host is still offline instead of aborting on attempt 1
+        self.assertIn("handleAutoReconnecting('host_offline')", app_js)
+        # Disconnect purges active session storage and pointers
+        self.assertIn("sessionStorage.removeItem('meikova_active_remote_session');", app_js)
+        self.assertIn("sessionStorage.removeItem('meikova_relay_pin_' + roomToPurge);", app_js)
+        # Overlay spinner, retry pills, and immediate cancel button
+        for el_id in ("connectingOverlayTitle", "connectingOverlaySubtext", "connectingRetrySteps", "btnCancelReconnect"):
+            self.assertIn(f'id="{el_id}"', html)
+        self.assertIn(".canvas-connecting-overlay.is-reconnecting", css)
+        self.assertIn(".retry-step-pill.is-active", css)
+        # Relay server faster heartbeat & host_online feedback on pong
+        self.assertIn("WS_HEARTBEAT_INTERVAL_MS", server_js)
+        self.assertIn("pongPayload.host_online = hostOnline", server_js)
+
 
 if __name__ == "__main__":
     unittest.main()

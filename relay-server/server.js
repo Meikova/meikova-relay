@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.9.0';
+let APP_VERSION = '1.10.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -1671,6 +1671,9 @@ const server = http.createServer(async (req, res) => {
       const autoUpdate = targetUrl.searchParams.get('autoUpdate') !== '0' && targetUrl.searchParams.get('auto_update') !== '0';
       const virtualAudio = targetUrl.searchParams.get('virtualAudio') !== '0' && targetUrl.searchParams.get('virtual_audio') !== '0';
       const imageClipboard = targetUrl.searchParams.get('imageClipboard') !== '0' && targetUrl.searchParams.get('image_clipboard') !== '0';
+      const networkQos = targetUrl.searchParams.get('networkQos') !== '0' && targetUrl.searchParams.get('network_qos') !== '0';
+      const qosLevelRaw = sanitizeToken(targetUrl.searchParams.get('qosLevel') || targetUrl.searchParams.get('qos_priority_level') || (networkQos ? 'max' : 'off'), 16).toLowerCase();
+      const qosPriorityLevel = ['off', 'balanced', 'max'].includes(qosLevelRaw) ? qosLevelRaw : (networkQos ? 'max' : 'off');
       const closeToTray = targetUrl.searchParams.get('closeToTray') !== '0';
       const audioEnabled = targetUrl.searchParams.get('audio') !== '0';
       const headless = targetUrl.searchParams.get('headless') === '1' || targetUrl.searchParams.get('silent') === '1' || targetUrl.searchParams.get('mode') === 'headless' || targetUrl.searchParams.get('tray') === '0' || stealth || service;
@@ -1706,6 +1709,8 @@ const server = http.createServer(async (req, res) => {
         auto_update: autoUpdate,
         virtual_audio: virtualAudio,
         image_clipboard: imageClipboard,
+        network_qos: networkQos && qosPriorityLevel !== 'off',
+        qos_priority_level: networkQos ? qosPriorityLevel : 'off',
         close_to_tray: closeToTray,
         audio_enabled: audioEnabled,
         headless: headless
@@ -1744,6 +1749,8 @@ const server = http.createServer(async (req, res) => {
         auto_update: cfg.auto_update,
         virtual_audio: cfg.virtual_audio,
         image_clipboard: cfg.image_clipboard,
+        network_qos: cfg.network_qos,
+        qos_priority_level: cfg.qos_priority_level,
         close_to_tray: cfg.close_to_tray,
         audio_enabled: cfg.audio_enabled,
         headless: cfg.headless
@@ -1937,6 +1944,8 @@ echo   "autostart": ${cfg.autostart},
 echo   "auto_update": ${cfg.auto_update},
 echo   "virtual_audio": ${cfg.virtual_audio},
 echo   "image_clipboard": ${cfg.image_clipboard},
+echo   "network_qos": ${cfg.network_qos},
+echo   "qos_priority_level": "${cfg.qos_priority_level}",
 echo   "close_to_tray": ${cfg.close_to_tray},
 echo   "audio_enabled": ${cfg.audio_enabled},
 echo   "headless": %HEADLESS_BOOL%
@@ -1945,7 +1954,7 @@ echo }
 
 if not "%~1"=="" (
     echo [*] Ghi de tham so tu dong lenh CLI: %*
-    powershell -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $a = @($args); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif ($k -eq '--perm-pin' -and ($i+1) -lt $a.Count) { $p = $a[++$i]; $c.perm_pin = $p; $c.pin = $p } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; $c | ConvertTo-Json -Depth 5 | Set-Content 'config.json' -Encoding UTF8" %*
+    powershell -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $a = @($args); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif ($k -eq '--perm-pin' -and ($i+1) -lt $a.Count) { $p = $a[++$i]; $c.perm_pin = $p; $c.pin = $p } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--network-qos') { $c.network_qos = $true; if ($c.qos_priority_level -eq 'off') { $c.qos_priority_level = 'max' } } elseif ($k -eq '--no-network-qos') { $c.network_qos = $false; $c.qos_priority_level = 'off' } elseif ($k -eq '--qos-level' -and ($i+1) -lt $a.Count) { $ql = $a[++$i]; $c.qos_priority_level = $ql; $c.network_qos = ($ql -ne 'off') } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; $c | ConvertTo-Json -Depth 5 | Set-Content 'config.json' -Encoding UTF8" %*
 )
 
 for /f "usebackq delims=" %%V in (\`powershell -ExecutionPolicy Bypass -Command "(Get-Content 'config.json' -Raw | ConvertFrom-Json).autostart"\`) do set "FINAL_AUTOSTART=%%V"
@@ -2167,6 +2176,8 @@ cat << EOF > config.json
   "auto_update": ${cfg.auto_update},
   "virtual_audio": ${cfg.virtual_audio},
   "image_clipboard": ${cfg.image_clipboard},
+  "network_qos": ${cfg.network_qos},
+  "qos_priority_level": "${cfg.qos_priority_level}",
   "close_to_tray": ${cfg.close_to_tray},
   "audio_enabled": ${cfg.audio_enabled},
   "headless": ${cfg.headless}
@@ -2228,6 +2239,14 @@ try:
         elif a == '--no-virtual-audio': c['virtual_audio'] = False
         elif a == '--image-clipboard': c['image_clipboard'] = True
         elif a == '--no-image-clipboard': c['image_clipboard'] = False
+        elif a == '--network-qos':
+            c['network_qos'] = True
+            if c.get('qos_priority_level') == 'off': c['qos_priority_level'] = 'max'
+        elif a == '--no-network-qos':
+            c['network_qos'] = False
+            c['qos_priority_level'] = 'off'
+        elif a == '--qos-level' and i+1 < len(args):
+            ql = args[i+1]; c['qos_priority_level'] = ql; c['network_qos'] = (ql != 'off'); i += 1
         elif a == '--headless': c['headless'] = True
         elif a == '--gui': c['headless'] = False
         i += 1
@@ -2339,6 +2358,8 @@ cat << EOF > config.json
   "auto_update": ${cfg.auto_update},
   "virtual_audio": ${cfg.virtual_audio},
   "image_clipboard": ${cfg.image_clipboard},
+  "network_qos": ${cfg.network_qos},
+  "qos_priority_level": "${cfg.qos_priority_level}",
   "close_to_tray": ${cfg.close_to_tray},
   "audio_enabled": ${cfg.audio_enabled},
   "headless": ${cfg.headless}
@@ -2400,6 +2421,14 @@ try:
         elif a == '--no-virtual-audio': c['virtual_audio'] = False
         elif a == '--image-clipboard': c['image_clipboard'] = True
         elif a == '--no-image-clipboard': c['image_clipboard'] = False
+        elif a == '--network-qos':
+            c['network_qos'] = True
+            if c.get('qos_priority_level') == 'off': c['qos_priority_level'] = 'max'
+        elif a == '--no-network-qos':
+            c['network_qos'] = False
+            c['qos_priority_level'] = 'off'
+        elif a == '--qos-level' and i+1 < len(args):
+            ql = args[i+1]; c['qos_priority_level'] = ql; c['network_qos'] = (ql != 'off'); i += 1
         elif a == '--headless': c['headless'] = True
         elif a == '--gui': c['headless'] = False
         i += 1
@@ -2801,6 +2830,7 @@ wss.on('connection', (ws, req) => {
   securityShield.initTokenBucket(ws);
 
   ws.isAlive = true;
+  ws.lastActivityAt = Date.now();
   ws.clientIp = rawIp;
   ws.clientDevice = parseClientDevice(req.headers['user-agent']);
   ws.connectTime = Date.now();
@@ -2809,13 +2839,17 @@ wss.on('connection', (ws, req) => {
 
 
 
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('pong', () => {
+    ws.isAlive = true;
+    ws.lastActivityAt = Date.now();
+  });
   ws.on('error', (err) => { console.warn(`[WS Socket Error] (${ws.sessionId || ws.machineId || 'client'}):`, err.message); });
 
 
 
   ws.on('message', async (message, isBinary) => {
     ws.isAlive = true;
+    ws.lastActivityAt = Date.now();
 
     // 1. Forward raw binary frames (Screen frames to ALL active clients)
 
@@ -3584,12 +3618,28 @@ wss.on('connection', (ws, req) => {
 
     if (type === 'ping') {
       ws.isAlive = true;
-      try { ws.send(JSON.stringify({ type: 'pong', ts: data.ts })); } catch (e) { }
+      ws.lastActivityAt = Date.now();
+      let hostOnline = undefined;
+      if (role === 'client' && currentRoomId) {
+        const room = rooms.get(currentRoomId);
+        const hasOpenHost = Boolean(room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
+        hostOnline = hasOpenHost;
+        // Proactively probe silent half-open host socket so dead hosts are detected rapidly
+        if (hasOpenHost && (Date.now() - (room.hostWs.lastActivityAt || 0) > 4000)) {
+          try { room.hostWs.ping(); } catch (_) { }
+        }
+      }
+      try {
+        const pongPayload = { type: 'pong', ts: data.ts };
+        if (typeof hostOnline === 'boolean') pongPayload.host_online = hostOnline;
+        ws.send(JSON.stringify(pongPayload));
+      } catch (e) { }
       return;
     }
 
     if (type === 'pong') {
       ws.isAlive = true;
+      ws.lastActivityAt = Date.now();
       return;
     }
 
@@ -4063,15 +4113,16 @@ wss.on('connection', (ws, req) => {
 
 
 
-// Heartbeat sweep
+// Heartbeat sweep (10s default for rapid dead-host / half-open TCP detection)
 
+const WS_HEARTBEAT_INTERVAL_MS = Math.max(3000, parseInt(process.env.WS_HEARTBEAT_MS, 10) || 10000);
 setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) return ws.terminate();
     ws.isAlive = false;
-    ws.ping();
+    try { ws.ping(); } catch (_) { }
   });
-}, 30000);
+}, WS_HEARTBEAT_INTERVAL_MS);
 
 
 

@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.9.0';
+    const PWA_VER = '1.10.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -805,15 +805,34 @@
   let restartReconnectTimer = null;
   let restartAttemptCount = 0;
 
-  // Resilient Session Auto-Reconnect State
+  // Resilient Session Auto-Reconnect State (3 progressive retries: 3s -> 6s -> 12s, then disconnect & purge session)
   let isAutoReconnecting = false;
+  let isAwaitingReconnectLiveFrame = false;
   let autoReconnectTimer = null;
+  let autoReconnectCountdownTimer = null;
+  let autoReconnectHandshakeTimer = null;
   let autoReconnectAttempts = 0;
-  const MAX_AUTO_RECONNECT_ATTEMPTS = 12;
+  const AUTO_RECONNECT_DELAYS_MS = [3000, 6000, 12000];
+  const MAX_AUTO_RECONNECT_ATTEMPTS = AUTO_RECONNECT_DELAYS_MS.length;
+  const RECONNECT_HANDSHAKE_TIMEOUT_MS = 5500;
+  const HOST_STALL_PROBE_MS = 3500;
+  const HOST_STALL_TIMEOUT_MS = 6500;
+  let lastHostActivityTime = 0;
+  let lastHostStallProbeTime = 0;
+  let lastObservedRtpVideoFrames = 0;
+  let hostLivenessWatchdogId = null;
   let lastSessionRelay = '';
   let lastSessionRoom = '';
   let lastSessionPin = '';
   let isUserInitiatedDisconnect = false;
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && isConnected) {
+      // Grace period after returning from a background tab so browser throttling does not trigger false stall
+      lastHostActivityTime = performance.now();
+      lastHostStallProbeTime = 0;
+    }
+  });
 
   // Zoom & Pan
   let scale = 1.0;
@@ -2562,9 +2581,10 @@
     const connOverlay = document.getElementById('canvasConnectingOverlay');
     const guardOverlay = document.getElementById('unconnectedScreenGuard');
     const isActivelyConnecting = Boolean(
-      !isConnected && (ws || isAutoReconnecting || isAwaitingRemoteRestart) && currentRoom
+      ((!isConnected && (ws || isAutoReconnecting || isAwaitingRemoteRestart)) || isAwaitingReconnectLiveFrame) &&
+      (currentRoom || lastSessionRoom)
     );
-    if (isConnected) {
+    if (isConnected && !isAwaitingReconnectLiveFrame) {
       connOverlay?.classList.add('hidden');
       guardOverlay?.classList.add('hidden');
     } else if (isActivelyConnecting) {
@@ -3407,6 +3427,10 @@
       (opts.image_clipboard !== undefined ? (opts.image_clipboard ? '1' : '0') : getBool('imageClipboard', 'dlAdvImageClipboard'));
     if (imageClipboard !== null) params.set('imageClipboard', imageClipboard);
 
+    const networkQos = opts.networkQos !== undefined ? (opts.networkQos ? '1' : '0') :
+      (opts.network_qos !== undefined ? (opts.network_qos ? '1' : '0') : getBool('networkQos', 'dlAdvNetworkQos'));
+    if (networkQos !== null) params.set('networkQos', networkQos);
+
     return `${origin}/api/download/${endpoint}?${params.toString()}`;
   }
 
@@ -3940,6 +3964,7 @@
   function startRemoteSession(relayUrl, roomId, pin, isAutoReconnect = false) {
     if (!isAutoReconnect) {
       stopAutoReconnect();
+      setConnectingOverlayMode('default');
       resetSessionMetrics();
     }
     isUserInitiatedDisconnect = false;
@@ -3974,7 +3999,9 @@
     if (isMobileDevice) {
       setDisplayScaleMode(true);
     }
-    roStatus.textContent = `${roomId} // ${t('ro.connecting')}`;
+    if (!isAutoReconnect) {
+      roStatus.textContent = `${roomId} // ${t('ro.connecting')}`;
+    }
     const connOverlay = document.getElementById('canvasConnectingOverlay');
     if (connOverlay) connOverlay.classList.remove('hidden');
     const guardOverlay = document.getElementById('unconnectedScreenGuard');
@@ -3982,7 +4009,13 @@
     updateRoStatus();
 
     if (ws) {
-      ws.close();
+      try {
+        ws.onopen = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        ws.close();
+      } catch (_) {}
       ws = null;
     }
 
@@ -3994,6 +4027,10 @@
       };
       syncRemoteStageOverlays();
     } catch (err) {
+      if (isAutoReconnect) {
+        handleAutoReconnecting('ws_construct_error');
+        return;
+      }
       showToast(t('toast.ws_error', { error: err.message }), 'error');
       return;
     }
@@ -4030,6 +4067,7 @@
     ws.onmessage = async (event) => {
       // 1. Binary = Video frame
       if (event.data instanceof Blob || event.data instanceof ArrayBuffer) {
+        markHostSignalAlive();
         handleIncomingFrame(event.data);
         return;
       }
@@ -4096,9 +4134,25 @@
 
         if (msg.status === 'ok' && msg.role === 'client') {
           isConnected = true;
+          lastHostActivityTime = performance.now();
+          lastHostStallProbeTime = 0;
+          lastObservedRtpVideoFrames = 0;
           if (isAutoReconnecting) {
-            stopAutoReconnect();
-            showToast(t('toast.auto_reconnected') || 'Đã kết nối lại thành công!', 'success', 2500);
+            // Keep spinner up until first live frame / host signal confirms the host is truly alive (not a half-open TCP ghost)
+            isAwaitingReconnectLiveFrame = true;
+            const curAttempt = Math.max(1, autoReconnectAttempts);
+            setConnectingOverlayMode('reconnecting', {
+              attempt: curAttempt,
+              max: MAX_AUTO_RECONNECT_ATTEMPTS,
+              subtext: t('deck.reconnecting_waiting_frame', { attempt: curAttempt, max: MAX_AUTO_RECONNECT_ATTEMPTS })
+            });
+            if (autoReconnectHandshakeTimer) clearTimeout(autoReconnectHandshakeTimer);
+            autoReconnectHandshakeTimer = setTimeout(() => {
+              autoReconnectHandshakeTimer = null;
+              if (isAutoReconnecting && isAwaitingReconnectLiveFrame) {
+                handleAutoReconnecting('no_live_frame');
+              }
+            }, 4500);
           }
           mySessionId = msg.session_id || null;
           try {
@@ -4135,6 +4189,7 @@
             }
           }
           startPingLoop();
+          startHostLivenessWatchdog();
           if (!hasCompletedInitialSync && msg.hostMeta) {
             hasCompletedInitialSync = true;
             syncDisplayProfileWithHost(true);
@@ -4142,6 +4197,20 @@
         } else if (msg.status === 'error') {
           if (isAwaitingRemoteRestart) {
             console.log('[MeikovaRelay] Host is restarting, waiting before retry:', msg.message);
+            return;
+          }
+          if (isAutoReconnecting) {
+            if (msg.code === 'RELAY_RATE_LIMITED' || msg.code === 'RELAY_SELF_LOOP') {
+              stopAutoReconnect();
+              const translatedFatal = (msg.code && typeof t === 'function' && t(msg.code) !== msg.code)
+                ? t(msg.code)
+                : (msg.message || 'Lỗi kết nối');
+              showToast(t('toast.generic_error', { message: translatedFatal }), 'error');
+              disconnect();
+              return;
+            }
+            // Host still offline during progressive retry -> continue to next backoff attempt instead of aborting on attempt 1
+            handleAutoReconnecting('host_offline');
             return;
           }
           const translatedError = (msg.code && typeof t === 'function' && t(msg.code) !== msg.code)
@@ -4173,6 +4242,7 @@
           refreshSessionManagerList();
           loadDeviceFleet(true);
         } else if (msg.type === 'host_ready') {
+          markHostSignalAlive();
           updateHostResolution(msg.width, msg.height);
           if (msg.monitors) populateMonitors(msg.monitors, msg.active_id);
           if (msg.deviceName) {
@@ -4416,6 +4486,10 @@
           const rtt = Math.max(1, Math.round(performance.now() - lastPingSend));
           metricPing.textContent = rtt;
           recordPingSample(rtt);
+          if (msg.host_online === false && isConnected && !isAwaitingRemoteRestart && !isUserInitiatedDisconnect) {
+            handleAutoReconnecting('host_offline');
+            return;
+          }
           if (ws && ws.readyState === WebSocket.OPEN) {
             try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
           }
@@ -4586,8 +4660,8 @@
             handleRemoteRestartReconnecting();
             return;
           }
-          // Host transient offline - try to auto-reconnect for up to 30s instead of immediately booting user
-          handleAutoReconnecting();
+          // Host disconnected or lost network -> run 3 progressive retries (3s -> 6s -> 12s), then disconnect & purge session
+          handleAutoReconnecting('host_disconnected');
         }
       } catch (err) {
         console.error('WS parse error:', err);
@@ -4650,23 +4724,154 @@
     restartAttemptCount = 0;
   }
 
+  function setConnectingOverlayMode(mode, opts = {}) {
+    const connOverlay = document.getElementById('canvasConnectingOverlay');
+    const titleEl = document.getElementById('connectingOverlayTitle') || connOverlay?.querySelector('.connecting-text');
+    const subEl = document.getElementById('connectingOverlaySubtext') || connOverlay?.querySelector('.connecting-subtext');
+    const stepsEl = document.getElementById('connectingRetrySteps');
+    const cancelBtn = document.getElementById('btnCancelReconnect');
+    if (!connOverlay) return;
+
+    if (mode === 'reconnecting') {
+      const attempt = Math.max(1, Number(opts.attempt || 1));
+      const max = Math.max(1, Number(opts.max || MAX_AUTO_RECONNECT_ATTEMPTS));
+      connOverlay.classList.add('is-reconnecting');
+      connOverlay.classList.remove('hidden');
+      if (titleEl) {
+        titleEl.textContent = opts.title || t('deck.reconnecting_title', { attempt, max });
+      }
+      if (subEl && typeof opts.subtext === 'string') {
+        subEl.textContent = opts.subtext;
+      }
+      if (stepsEl) {
+        stepsEl.classList.remove('hidden');
+        stepsEl.querySelectorAll('.retry-step-pill').forEach((pill) => {
+          const stepNum = parseInt(pill.dataset.retryStep || '0', 10);
+          pill.classList.remove('is-active', 'is-failed');
+          if (stepNum > 0 && stepNum < attempt) {
+            pill.classList.add('is-failed');
+          } else if (stepNum === attempt) {
+            pill.classList.add('is-active');
+          }
+        });
+      }
+      if (cancelBtn) cancelBtn.classList.remove('hidden');
+    } else {
+      connOverlay.classList.remove('is-reconnecting');
+      if (titleEl) titleEl.textContent = t('deck.waiting_signal');
+      if (subEl) subEl.textContent = t('deck.waiting_hint');
+      if (stepsEl) {
+        stepsEl.classList.add('hidden');
+        stepsEl.querySelectorAll('.retry-step-pill').forEach((pill) => pill.classList.remove('is-active', 'is-failed'));
+      }
+      if (cancelBtn) cancelBtn.classList.add('hidden');
+    }
+  }
+
+  function markHostSignalAlive() {
+    lastHostActivityTime = performance.now();
+    lastHostStallProbeTime = 0;
+    if (isAutoReconnecting && isAwaitingReconnectLiveFrame) {
+      stopAutoReconnect();
+      syncRemoteStageOverlays();
+      const targetRoom = currentRoom || lastSessionRoom || 'ROOM';
+      roStatus.textContent = `${targetRoom} // ${t('ro.connected')}`;
+      updateRoStatus();
+      showToast(t('toast.auto_reconnected') || 'Đã kết nối lại máy trạm thành công!', 'success', 2500);
+    }
+  }
+
+  function stopHostLivenessWatchdog() {
+    if (hostLivenessWatchdogId) {
+      clearInterval(hostLivenessWatchdogId);
+      hostLivenessWatchdogId = null;
+    }
+  }
+
+  function startHostLivenessWatchdog() {
+    stopHostLivenessWatchdog();
+    lastHostActivityTime = performance.now();
+    lastHostStallProbeTime = 0;
+    lastObservedRtpVideoFrames = 0;
+    hostLivenessWatchdogId = setInterval(() => {
+      if (!isConnected || isAutoReconnecting || isAwaitingRemoteRestart || isUserInitiatedDisconnect) {
+        return;
+      }
+      if (document.hidden) {
+        lastHostActivityTime = performance.now();
+        return;
+      }
+      const now = performance.now();
+      // Account for WebRTC RTP <video> stream frames when P2P video track is active
+      const rvEl = document.getElementById('remoteVideo');
+      if (rvEl && !rvEl.classList.contains('hidden') && rvEl.srcObject) {
+        const quality = typeof rvEl.getVideoPlaybackQuality === 'function' ? rvEl.getVideoPlaybackQuality() : null;
+        const decoded = quality ? (quality.totalVideoFrames || 0) : (rvEl.webkitDecodedFrameCount || 0);
+        if (decoded > lastObservedRtpVideoFrames) {
+          lastObservedRtpVideoFrames = decoded;
+          lastHostActivityTime = now;
+          return;
+        }
+      }
+      const silenceMs = now - lastHostActivityTime;
+      if (silenceMs >= HOST_STALL_PROBE_MS && (now - lastHostStallProbeTime) >= 2500) {
+        lastHostStallProbeTime = now;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() }));
+            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          } catch (_) {}
+        }
+      }
+      if (currentView === 'remote' && silenceMs >= HOST_STALL_TIMEOUT_MS) {
+        handleAutoReconnecting('host_stall');
+      }
+    }, 1000);
+  }
+
   function stopAutoReconnect() {
     if (autoReconnectTimer) {
       clearTimeout(autoReconnectTimer);
       autoReconnectTimer = null;
     }
+    if (autoReconnectCountdownTimer) {
+      clearInterval(autoReconnectCountdownTimer);
+      autoReconnectCountdownTimer = null;
+    }
+    if (autoReconnectHandshakeTimer) {
+      clearTimeout(autoReconnectHandshakeTimer);
+      autoReconnectHandshakeTimer = null;
+    }
     isAutoReconnecting = false;
+    isAwaitingReconnectLiveFrame = false;
     autoReconnectAttempts = 0;
+    setConnectingOverlayMode('default');
   }
 
-  function handleAutoReconnecting() {
+  function handleAutoReconnecting(reason = 'disconnect') {
     if (isUserInitiatedDisconnect || !lastSessionRoom) {
       disconnect();
       return;
     }
+    if (isAwaitingRemoteRestart) {
+      handleRemoteRestartReconnecting();
+      return;
+    }
     if (isAutoReconnecting && autoReconnectTimer) return;
 
+    if (autoReconnectHandshakeTimer) {
+      clearTimeout(autoReconnectHandshakeTimer);
+      autoReconnectHandshakeTimer = null;
+    }
+    if (autoReconnectCountdownTimer) {
+      clearInterval(autoReconnectCountdownTimer);
+      autoReconnectCountdownTimer = null;
+    }
+    stopHostLivenessWatchdog();
+    setNetworkSyncOverlay(false);
+
     isAutoReconnecting = true;
+    isAwaitingReconnectLiveFrame = false;
     isConnected = false;
 
     if (ws) {
@@ -4679,44 +4884,132 @@
       } catch {}
       ws = null;
     }
+    closeWebRTCPeer();
 
-    const connOverlay = document.getElementById('canvasConnectingOverlay');
-    if (connOverlay) {
-      connOverlay.classList.remove('hidden');
-      const connMsg = connOverlay.querySelector('p');
-      if (connMsg) {
-        connMsg.textContent = t('toast.auto_reconnecting') || 'Mất kết nối tạm thời. Đang tự động kết nối lại...';
-      }
+    // All 3 progressive retries exhausted -> disconnect and permanently clear the session
+    if (autoReconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) {
+      stopAutoReconnect();
+      showToast(
+        t('toast.auto_reconnect_failed') || 'Không thể kết nối lại máy trạm sau 3 lần thử. Đã ngắt kết nối và xóa phiên.',
+        'error',
+        4500
+      );
+      disconnect();
+      return;
     }
 
+    const attemptIndex = autoReconnectAttempts;
+    const nextAttempt = attemptIndex + 1;
+    const delayMs = AUTO_RECONNECT_DELAYS_MS[attemptIndex] || 12000;
     const targetRoom = lastSessionRoom || currentRoomId || 'ROOM';
-    roStatus.textContent = `${targetRoom} // ${t('ro.reconnecting')} (${autoReconnectAttempts + 1}/${MAX_AUTO_RECONNECT_ATTEMPTS})`;
 
-    if (autoReconnectAttempts === 0) {
-      showToast(t('toast.auto_reconnecting') || 'Mất kết nối tạm thời. Đang tự động kết nối lại...', 'warning', 3000);
+    if (attemptIndex === 0) {
+      showToast(t('toast.auto_reconnecting') || 'Mất kết nối máy trạm. Đang tự động thử kết nối lại (tối đa 3 lần)...', 'warning', 3200);
     }
+
+    let remainingSec = Math.max(1, Math.ceil(delayMs / 1000));
+    const renderCountdown = () => {
+      setConnectingOverlayMode('reconnecting', {
+        attempt: nextAttempt,
+        max: MAX_AUTO_RECONNECT_ATTEMPTS,
+        subtext: t('deck.reconnecting_countdown', {
+          attempt: nextAttempt,
+          max: MAX_AUTO_RECONNECT_ATTEMPTS,
+          seconds: remainingSec
+        })
+      });
+      roStatus.textContent = `${targetRoom} // ${t('ro.reconnecting')} (${nextAttempt}/${MAX_AUTO_RECONNECT_ATTEMPTS} · ${remainingSec}s)`;
+    };
+    renderCountdown();
+
+    autoReconnectCountdownTimer = setInterval(() => {
+      remainingSec = Math.max(0, remainingSec - 1);
+      if (remainingSec <= 0) {
+        clearInterval(autoReconnectCountdownTimer);
+        autoReconnectCountdownTimer = null;
+        return;
+      }
+      renderCountdown();
+    }, 1000);
 
     autoReconnectTimer = setTimeout(() => {
       autoReconnectTimer = null;
+      if (autoReconnectCountdownTimer) {
+        clearInterval(autoReconnectCountdownTimer);
+        autoReconnectCountdownTimer = null;
+      }
       if (!isAutoReconnecting || isUserInitiatedDisconnect) return;
 
-      autoReconnectAttempts++;
-      if (autoReconnectAttempts > MAX_AUTO_RECONNECT_ATTEMPTS) {
-        stopAutoReconnect();
-        showToast(t('toast.auto_reconnect_failed') || 'Không thể kết nối lại sau 12 lần thử. Đã ngắt kết nối.', 'error', 4000);
-        disconnect();
-        return;
-      }
+      autoReconnectAttempts = nextAttempt;
+      setConnectingOverlayMode('reconnecting', {
+        attempt: nextAttempt,
+        max: MAX_AUTO_RECONNECT_ATTEMPTS,
+        subtext: t('deck.reconnecting_attempting', {
+          attempt: nextAttempt,
+          max: MAX_AUTO_RECONNECT_ATTEMPTS
+        })
+      });
+      roStatus.textContent = `${targetRoom} // ${t('ro.reconnecting')} (${nextAttempt}/${MAX_AUTO_RECONNECT_ATTEMPTS})`;
 
-      roStatus.textContent = `${targetRoom} // ${t('ro.reconnecting')} (${autoReconnectAttempts}/${MAX_AUTO_RECONNECT_ATTEMPTS})`;
+      // Guard against hanging TCP/WS handshakes during retry
+      autoReconnectHandshakeTimer = setTimeout(() => {
+        autoReconnectHandshakeTimer = null;
+        if (isAutoReconnecting && (!isConnected || isAwaitingReconnectLiveFrame)) {
+          handleAutoReconnecting('handshake_timeout');
+        }
+      }, RECONNECT_HANDSHAKE_TIMEOUT_MS);
+
       startRemoteSession(lastSessionRelay || defaultWsUrl, targetRoom, lastSessionPin, true);
-    }, autoReconnectAttempts === 0 ? 800 : 2500);
+    }, delayMs);
   }
 
+  document.getElementById('btnCancelReconnect')?.addEventListener('click', () => {
+    isUserInitiatedDisconnect = true;
+    stopAutoReconnect();
+    disconnect();
+  });
+
   function disconnect() {
+    const roomToPurge = currentRoom || currentRoomId || lastSessionRoom || '';
+    const prevSessionId = mySessionId;
     stopAutoReconnect();
     stopRestartReconnectPolling();
+    stopHostLivenessWatchdog();
+    setNetworkSyncOverlay(false);
     isConnected = false;
+
+    // Purge saved active session & local session pointers so disconnected sessions never resurrect
+    try {
+      sessionStorage.removeItem('meikova_active_remote_session');
+      if (roomToPurge) {
+        sessionStorage.removeItem('meikova_relay_pin_' + roomToPurge);
+      }
+    } catch (_) {}
+    lastSessionRoom = '';
+    lastSessionPin = '';
+    lastSessionRelay = '';
+    mySessionId = null;
+    roomSessions = [];
+
+    const btnSessionCfg = document.getElementById('btnOpenSessionConfig');
+    if (btnSessionCfg) {
+      const span = btnSessionCfg.querySelector('span');
+      if (span) span.textContent = t('topbar.session_cfg') || 'Phiên';
+    }
+    document.getElementById('badgeTelemetry')?.classList.add('hidden');
+    document.getElementById('deckTelemetryHost')?.classList.add('hidden');
+    document.getElementById('secureDesktopBanner')?.classList.add('hidden');
+
+    if (ws && ws.readyState === WebSocket.OPEN && roomToPurge) {
+      try {
+        ws.send(JSON.stringify({
+          type: 'client_leave',
+          room_id: roomToPurge,
+          session_id: prevSessionId
+        }));
+      } catch (_) {}
+    }
+
     resetSessionMetrics();
     updateTerminalStatusBadge();
     currentRoom = null;
@@ -4787,11 +5080,15 @@
       window.history.replaceState({ view: 'dashboard' }, '', '/dashboard');
     }
     switchView('dashboard', true);
+    if (authToken && typeof loadDeviceFleet === 'function') {
+      loadDeviceFleet(true);
+    }
   }
 
     // --- HOST MASTER CAPABILITIES (Remote Host Config, Emergency Unstick, Unlock Workstation, Telemetry) ---
   function handleTelemetryPulse(msg) {
     if (!msg) return;
+    markHostSignalAlive();
     const badge = document.getElementById('badgeTelemetry') || document.getElementById('deckTelemetryHost');
     const cpuEl = document.getElementById('deckCpuLabel');
     const ramEl = document.getElementById('deckRamLabel');
@@ -5708,6 +6005,7 @@
           rvEl.classList.remove('hidden');
           rvEl.play().catch(() => {});
           updateTransportBadge('p2p', 'RTP');
+          markHostSignalAlive();
           if (!remoteOverlaysHiddenAfterFrame) {
             remoteOverlaysHiddenAfterFrame = true;
             syncRemoteStageOverlays();
@@ -5875,6 +6173,7 @@
 
   function handleIncomingFrame(data) {
     const now = performance.now();
+    markHostSignalAlive();
     const frameSize = data instanceof ArrayBuffer ? data.byteLength : (data && data.size ? data.size : 0);
 
     // Fast-Path for 4-byte MKR0 cached static frame tick: zero network congestion & zero decode CPU!
@@ -8795,7 +9094,8 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   if (btnMobileImmersiveExit) {
     btnMobileImmersiveExit.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (isConnected) {
+      if (isConnected || isAutoReconnecting) {
+        isUserInitiatedDisconnect = true;
         disconnect();
       } else {
         switchView(authToken ? 'dashboard' : 'landing', true);
@@ -12812,6 +13112,23 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       if (chkImgClip && (currentHostConfigState.image_clipboard !== undefined || currentHostConfigState.imageClipboard !== undefined)) {
         chkImgClip.checked = Boolean(currentHostConfigState.image_clipboard ?? currentHostConfigState.imageClipboard);
       }
+      const chkNetQos = document.getElementById('chkHostNetworkQos');
+      const selQosLvl = document.getElementById('selHostQosLevel');
+      const txtQosStatus = document.getElementById('txtHostQosStatus');
+      const nqEnabled = currentHostConfigState.network_qos !== undefined ? Boolean(currentHostConfigState.network_qos) : true;
+      const nqLevel = String(currentHostConfigState.qos_priority_level || (nqEnabled ? 'max' : 'off')).toLowerCase();
+      if (chkNetQos) chkNetQos.checked = nqEnabled && nqLevel !== 'off';
+      if (selQosLvl && ['max', 'balanced', 'off'].includes(nqLevel)) {
+        selQosLvl.value = nqEnabled ? nqLevel : 'off';
+      }
+      if (txtQosStatus && currentHostConfigState.qos_status && currentHostConfigState.qos_status.dscp_label) {
+        const qs = currentHostConfigState.qos_status;
+        const badges = [qs.dscp_label];
+        if (qs.qwave_active) badges.push('qWave');
+        if (qs.policy_applied) badges.push('Policy QoS');
+        if (qs.process_priority && qs.process_priority !== 'NORMAL') badges.push(qs.process_priority);
+        txtQosStatus.textContent = badges.join(' · ');
+      }
       const svcVal = currentHostConfigState.service_mode ?? currentHostConfigState.run_as_service;
       if (chkSvc && svcVal !== undefined) chkSvc.checked = Boolean(svcVal);
       if (chkBlk && currentHostConfigState.block_input !== undefined) chkBlk.checked = Boolean(currentHostConfigState.block_input);
@@ -12969,6 +13286,18 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     }
   });
 
+  document.getElementById('chkHostNetworkQos')?.addEventListener('change', (e) => {
+    const sel = document.getElementById('selHostQosLevel');
+    if (!sel) return;
+    if (!e.target.checked) sel.value = 'off';
+    else if (sel.value === 'off') sel.value = 'max';
+  });
+
+  document.getElementById('selHostQosLevel')?.addEventListener('change', (e) => {
+    const chk = document.getElementById('chkHostNetworkQos');
+    if (chk) chk.checked = String(e.target.value || 'max') !== 'off';
+  });
+
   document.getElementById('btnSaveRemoteHostConfig')?.addEventListener('click', () => {
     if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
       showToast(t('toast.not_connected'), 'info');
@@ -12984,6 +13313,12 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     const virtualAudioEl = document.getElementById('chkHostVirtualAudio');
     const virtualAudioVal = virtualAudioEl ? Boolean(virtualAudioEl.checked) : Boolean(currentHostConfigState.virtual_audio);
     const imageClipboardVal = Boolean(document.getElementById('chkHostImageClipboard')?.checked);
+    const networkQosEl = document.getElementById('chkHostNetworkQos');
+    const selQosEl = document.getElementById('selHostQosLevel');
+    const networkQosChecked = networkQosEl ? Boolean(networkQosEl.checked) : true;
+    let qosLevelVal = selQosEl ? String(selQosEl.value || 'max') : (networkQosChecked ? 'max' : 'off');
+    if (!networkQosChecked) qosLevelVal = 'off';
+    else if (qosLevelVal === 'off') qosLevelVal = 'max';
     const keepAwakeVal = Boolean(document.getElementById('chkHostAntiSleep')?.checked);
     const permPinRaw = (document.getElementById('inpHostPermPin')?.value || '').trim();
 
@@ -13005,7 +13340,9 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       dpi_aware: dpiAwareVal,
       auto_update: autoUpdateVal,
       virtual_audio: virtualAudioVal,
-      image_clipboard: imageClipboardVal
+      image_clipboard: imageClipboardVal,
+      network_qos: qosLevelVal !== 'off',
+      qos_priority_level: qosLevelVal
     };
     if (permPinRaw) {
       cfgPayload.perm_pin = permPinRaw;
