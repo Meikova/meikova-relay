@@ -731,10 +731,10 @@ class MeikovaRelayHostGUI:
         cfg_file = self._get_config_path()
         if cfg_file.exists():
             try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
+                with open(cfg_file, "r", encoding="utf-8-sig") as f:
                     self.config.update(json.load(f))
-            except Exception:
-                pass
+            except Exception as err:
+                logger.warning("[Config] Failed to parse %s: %s", cfg_file, err)
         self.lang = self.config.get("lang", "vi")
         if self.lang not in ("vi", "en"):
             self.lang = "vi"
@@ -1923,10 +1923,10 @@ def _load_initial_config(cfg_file: Path) -> dict:
     }
     if cfg_file.exists():
         try:
-            with open(cfg_file, "r", encoding="utf-8") as f:
+            with open(cfg_file, "r", encoding="utf-8-sig") as f:
                 config.update(json.load(f))
-        except Exception:
-            pass
+        except Exception as err:
+            logger.warning("[Config] Failed to parse %s: %s", cfg_file, err)
     if config.get("lang") not in ("vi", "en"):
         config["lang"] = "vi"
     return config

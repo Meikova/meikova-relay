@@ -872,7 +872,7 @@ class HostService:
             existing = {}
             if cfg_path.exists():
                 try:
-                    with open(cfg_path, "r", encoding="utf-8") as f:
+                    with open(cfg_path, "r", encoding="utf-8-sig") as f:
                         existing = json.load(f)
                 except Exception:
                     existing = {}

@@ -138,6 +138,121 @@ class TestDownloadEndpoints(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"cmd.exe check failed ({proc.returncode}): {proc.stdout} {proc.stderr}")
 
+    def test_setup_bat_end_to_end_offline_and_download_fallback_in_cmd(self):
+        """On Windows, runs the real rendered Setup-MeikovaHost.bat inside cmd.exe across --offline,
+        download-failure fallback, and --uninstall flows without touching host system directories."""
+        import json
+        import os
+        import shutil
+        import sys
+        if sys.platform != "win32":
+            raise unittest.SkipTest("cmd.exe batch test only runs on Windows")
+        csc = next(Path(os.environ.get("WINDIR", r"C:\Windows"), "Microsoft.NET", "Framework64").rglob("csc.exe"), None)
+        if csc is None:
+            raise unittest.SkipTest("csc.exe unavailable for benign Win32 stub compilation")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            sc_cs = td_path / "sc.cs"
+            sc_cs.write_text('class P { static int Main(string[] a) { return (a.Length > 0 && a[0] == "query") ? 1 : 0; } }')
+            subprocess.run([str(csc), "/nologo", f"/out:{fake_bin / 'sc.exe'}", str(sc_cs)], check=True)
+            noop_cs = td_path / "noop.cs"
+            noop_cs.write_text('class P { static int Main(string[] a) { return 0; } }')
+            noop_exe = fake_bin / "reg.exe"
+            subprocess.run([str(csc), "/nologo", f"/out:{noop_exe}", str(noop_cs)], check=True)
+            for name in ("taskkill.exe", "schtasks.exe", "timeout.exe", "net.exe"):
+                shutil.copy2(noop_exe, fake_bin / name)
+            fail_cs = td_path / "fail.cs"
+            fail_cs.write_text('class P { static int Main(string[] a) { return 22; } }')
+            subprocess.run([str(csc), "/nologo", f"/out:{fake_bin / 'curl.exe'}", str(fail_cs)], check=True)
+
+            marker = td_path / "launched.txt"
+            stub_cs = td_path / "stub.cs"
+            stub_cs.write_text(
+                f'using System; using System.IO;\n'
+                f'class P {{ static int Main(string[] a) {{ File.WriteAllText(@"{marker}", string.Join(" ", a)); return 0; }} }}\n'
+            )
+            local_app = td_path / "localapp"
+            app_dir = local_app / "MeikovaRelayHost"
+            app_dir.mkdir(parents=True)
+            prog_data = td_path / "progdata"
+            prog_data.mkdir(parents=True)
+            dl_dir = td_path / "dl"
+            dl_dir.mkdir()
+            stub_exe = dl_dir / "MeikovaRelayHost.exe"
+            subprocess.run([str(csc), "/nologo", f"/out:{stub_exe}", str(stub_cs)], check=True)
+            with open(stub_exe, "ab") as f:
+                f.write(b"\x00" * 20_500_000 + b"MEI\x0c\x0b\x0a\x0b\x0e" + b"\x00" * 64)
+
+            env = {
+                **os.environ,
+                "LOCALAPPDATA": str(local_app),
+                "ProgramData": str(prog_data),
+                "PATH": f"{fake_bin};{os.environ['PATH']}",
+            }
+            bat_file = dl_dir / "Setup-MeikovaHost.bat"
+
+            # 1. --offline with CLI override --fps 90 (co-located EXE)
+            url_off = f"http://127.0.0.1:{self.port}/api/download/setup.bat?account=kiempham1256%40gmail.com&userId=usr123&autostart=0"
+            with urllib.request.urlopen(url_off, timeout=5) as resp:
+                bat_file.write_bytes(resp.read())
+            res1 = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline", "--fps", "90"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res1.returncode, 0, f"stdout={res1.stdout}\nstderr={res1.stderr}")
+            self.assertEqual(res1.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res1.stderr}")
+            raw_cfg = (app_dir / "config.json").read_bytes()
+            self.assertFalse(raw_cfg.startswith(b"\xef\xbb\xbf"), "config.json must be UTF-8 without BOM")
+            cfg1 = json.loads(raw_cfg.decode("utf-8"))
+            self.assertEqual(cfg1["fps"], 90)
+            for _ in range(25):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists(), "Co-located MeikovaRelayHost.exe was not launched in --offline mode")
+            launched1 = marker.read_text(encoding="utf-8")
+            self.assertIn("--fps 90", launched1)
+            self.assertNotIn("--offline", launched1)
+
+            # 2. Online download fails (fake curl + unreachable port 19999) -> falls back to existing EXE
+            marker.unlink()
+            req_dead = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/download/setup.bat?account=kiempham1256%40gmail.com&userId=usr123&autostart=0",
+                headers={"Host": "127.0.0.1:19999"},
+            )
+            with urllib.request.urlopen(req_dead, timeout=5) as resp:
+                bat_file.write_bytes(resp.read())
+            res2 = subprocess.run(["cmd.exe", "/c", str(bat_file)], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res2.returncode, 0, f"stdout={res2.stdout}\nstderr={res2.stderr}")
+            self.assertEqual(res2.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res2.stderr}")
+            for _ in range(25):
+                if marker.exists():
+                    break
+                time.sleep(0.1)
+            self.assertTrue(marker.exists(), "Existing MeikovaRelayHost.exe was not reused when download failed")
+
+            # 3. admin=1&service=1 --offline -> invokes --install-admin --config cleanly without UAC/BOM
+            marker.unlink()
+            url_svc = (
+                f"http://127.0.0.1:{self.port}/api/download/setup.bat"
+                "?account=kiempham1256%40gmail.com&userId=usr123&admin=1&service=1&autostart=0"
+            )
+            with urllib.request.urlopen(url_svc, timeout=5) as resp:
+                bat_file.write_bytes(resp.read())
+            res_svc = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res_svc.returncode, 0, f"stdout={res_svc.stdout}\nstderr={res_svc.stderr}")
+            self.assertEqual(res_svc.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res_svc.stderr}")
+            self.assertTrue(marker.exists(), "--install-admin stub was not invoked")
+            launched_svc = marker.read_text(encoding="utf-8")
+            self.assertIn("--install-admin", launched_svc)
+            self.assertIn("--config", launched_svc)
+
+            # 4. --uninstall cleans isolated TARGET_DIR cleanly
+            res3 = subprocess.run(["cmd.exe", "/c", str(bat_file), "--uninstall"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res3.returncode, 0, f"stdout={res3.stdout}\nstderr={res3.stderr}")
+            self.assertEqual(res3.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res3.stderr}")
+            self.assertFalse(app_dir.exists(), "--uninstall must remove isolated TARGET_DIR")
+
     def test_setup_linux_download_with_account_and_user_id(self):
         url = f"http://127.0.0.1:{self.port}/api/download/setup-linux.sh?account=LinuxUser&userId=usr_linux99"
         req = urllib.request.Request(url, method="GET")

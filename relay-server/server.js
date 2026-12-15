@@ -1875,6 +1875,10 @@ title Meikova Relay Host - Cai dat may tram tu dong
 chcp 65001 >nul 2>&1
 
 set "SCRIPT_DIR=%~dp0"
+set "ADMIN_BASE=%ProgramData%"
+if "%ADMIN_BASE%"=="" set "ADMIN_BASE=C:\\ProgramData"
+set "ADMIN_DIR=%ADMIN_BASE%\\MeikovaRelayHost"
+set "TARGET_DIR=%LOCALAPPDATA%\\MeikovaRelayHost"
 set "HEADLESS_MODE=${cfg.headless ? '1' : '0'}"
 set "DO_UNINSTALL=0"
 set "SKIP_DOWNLOAD=0"
@@ -1911,7 +1915,6 @@ if "%HEADLESS_MODE%"=="1" (
     set "HEADLESS_BOOL=false"
 )
 
-set "TARGET_DIR=%LOCALAPPDATA%\\MeikovaRelayHost"
 if not exist "%TARGET_DIR%" mkdir "%TARGET_DIR%"
 cd /d "%TARGET_DIR%"
 
@@ -1957,7 +1960,7 @@ if "%CUR_VER%"=="${setupTargetVer}" set "NEED_DL=0"
 :CHECK_EXISTING_DONE
 
 if "%SKIP_DOWNLOAD%"=="1" (
-    echo [i] Che do offline (--skip-download) - Bo qua tai mang, su dung file .exe dang co.
+    echo [i] Che do offline --skip-download - Bo qua tai mang, su dung file .exe dang co.
     goto :AFTER_EXE_DL
 )
 
@@ -1972,7 +1975,7 @@ where curl.exe >nul 2>&1
 if errorlevel 1 goto :PS_DL
 curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 1 -A "MeikovaRelaySetup/${setupTargetVer}" "${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
 if errorlevel 1 (
-    echo [!] curl.exe khong tai duoc - thu lai bang PowerShell (ho tro Proxy/CA cong ty)...
+    echo [!] curl.exe khong tai duoc - thu lai bang PowerShell ho tro Proxy/CA cong ty...
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
     goto :PS_DL
 )
@@ -2030,12 +2033,12 @@ if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
 )
 
 :TRY_PROGRAMDATA_EXE
-if not exist "C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
-set "CHK_TARGET=C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe"
+if not exist "%ADMIN_DIR%\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
+set "CHK_TARGET=%ADMIN_DIR%\\MeikovaRelayHost.exe"
 call :CHECK_PYINSTALLER_EXE
 if errorlevel 1 goto :CHECK_STANDALONE_DONE
-echo [i] Tim thay MeikovaRelayHost.exe dang co trong C:\\ProgramData\\MeikovaRelayHost - Dang su dung ban nay...
-copy /y "C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+echo [i] Tim thay MeikovaRelayHost.exe dang co trong %ADMIN_DIR% - Dang su dung ban nay...
+copy /y "%ADMIN_DIR%\\MeikovaRelayHost.exe" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" set "USE_STANDALONE=1"
 
 :CHECK_STANDALONE_DONE
@@ -2122,7 +2125,8 @@ echo }
 
 if not "%~1"=="" (
     echo [*] Ghi de tham so tu dong lenh CLI: %*
-    powershell -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $a = @($args); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif ($k -eq '--perm-pin' -and ($i+1) -lt $a.Count) { $p = $a[++$i]; $c.perm_pin = $p; $c.pin = $p } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--account' -and ($i+1) -lt $a.Count) { $c.account = $a[++$i] } elseif ($k -eq '--user-id' -and ($i+1) -lt $a.Count) { $c.user_id = $a[++$i] } elseif ($k -eq '--relay' -and ($i+1) -lt $a.Count) { $c.relay = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--no-service') { $c.service_mode = $false } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--no-admin') { $c.admin_elevated = $false } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--network-qos') { $c.network_qos = $true; if ($c.qos_priority_level -eq 'off') { $c.qos_priority_level = 'max' } } elseif ($k -eq '--no-network-qos') { $c.network_qos = $false; $c.qos_priority_level = 'off' } elseif ($k -eq '--qos-level' -and ($i+1) -lt $a.Count) { $ql = $a[++$i]; $c.qos_priority_level = $ql; $c.network_qos = ($ql -ne 'off') } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; $c | ConvertTo-Json -Depth 5 | Set-Content 'config.json' -Encoding UTF8" %*
+    set "MEIKOVA_CLI_ARGS=%*"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $raw = [string]$env:MEIKOVA_CLI_ARGS; $pat = [char]34 + '([^' + [char]34 + ']*)' + [char]34 + '|(\\S+)'; $a = @([regex]::Matches($raw, $pat) | ForEach-Object { if ($_.Groups[1].Success) { $_.Groups[1].Value } else { $_.Groups[2].Value } }); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif ($k -eq '--perm-pin' -and ($i+1) -lt $a.Count) { $p = $a[++$i]; $c.perm_pin = $p; $c.pin = $p } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--account' -and ($i+1) -lt $a.Count) { $c.account = $a[++$i] } elseif ($k -eq '--user-id' -and ($i+1) -lt $a.Count) { $c.user_id = $a[++$i] } elseif ($k -eq '--relay' -and ($i+1) -lt $a.Count) { $c.relay = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--no-service') { $c.service_mode = $false } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--no-admin') { $c.admin_elevated = $false } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--network-qos') { $c.network_qos = $true; if ($c.qos_priority_level -eq 'off') { $c.qos_priority_level = 'max' } } elseif ($k -eq '--no-network-qos') { $c.network_qos = $false; $c.qos_priority_level = 'off' } elseif ($k -eq '--qos-level' -and ($i+1) -lt $a.Count) { $ql = $a[++$i]; $c.qos_priority_level = $ql; $c.network_qos = ($ql -ne 'off') } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; [IO.File]::WriteAllText((Join-Path $PWD 'config.json'), ($c | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding $false))"
 )
 
 for /f "usebackq delims=" %%V in (\`powershell -ExecutionPolicy Bypass -Command "(Get-Content 'config.json' -Raw | ConvertFrom-Json).autostart"\`) do set "FINAL_AUTOSTART=%%V"
@@ -2133,21 +2137,23 @@ echo [4/4] Khoi chay tien trinh Meikova Relay Host...
 if "%USE_STANDALONE%"=="1" (
     powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300"
     if /i "%FINAL_AUTOSTART%"=="True" (
-        reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "\\\"%TARGET_DIR%\\MeikovaRelayHost.exe\\\" --autostart" /f >nul 2>&1
+        reg.exe add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "\\\"%TARGET_DIR%\\MeikovaRelayHost.exe\\\" --autostart" /f >nul 2>&1
     ) else (
-        reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
+        reg.exe delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
     )
     if /i "%FINAL_SERVICE%"=="True" (
-        net session >nul 2>&1 && (
+        net session >nul 2>&1
+        if not errorlevel 1 (
             "%TARGET_DIR%\\MeikovaRelayHost.exe" --install-admin --config "%TARGET_DIR%\\config.json"
-        ) || (
-            powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
+        ) else (
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
         )
     ) else if /i "%FINAL_ADMIN%"=="True" (
-        net session >nul 2>&1 && (
+        net session >nul 2>&1
+        if not errorlevel 1 (
             "%TARGET_DIR%\\MeikovaRelayHost.exe" --install-admin --config "%TARGET_DIR%\\config.json"
-        ) || (
-            powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
+        ) else (
+            powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
         )
     ) else (
         sc.exe query MeikovaRelayService >nul 2>&1
@@ -2156,24 +2162,26 @@ if "%USE_STANDALONE%"=="1" (
             set "CLEANUP_PURGE_ALL=0"
             call :CLEANUP_ADMIN_SERVICE
         )
-        powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
+        set "MEIKOVA_APP_ARGS=%APP_FLAGS% %*"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = [string]$env:MEIKOVA_APP_ARGS; $pat = [char]34 + '([^' + [char]34 + ']*)' + [char]34 + '|(\\S+)'; $toks = @([regex]::Matches($raw, $pat) | ForEach-Object { $_.Value } | Where-Object { $_ -notin @('--offline','--no-download','--skip-download','--uninstall','/uninstall') }); $a = ($toks -join ' ').Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
     )
 ) else (
     if /i "%FINAL_AUTOSTART%"=="True" (
-        reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "pythonw.exe \\\"%TARGET_DIR%\\gui_agent.py\\\" --autostart" /f >nul 2>&1
+        reg.exe add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "pythonw.exe \\\"%TARGET_DIR%\\gui_agent.py\\\" --autostart" /f >nul 2>&1
     ) else (
-        reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
+        reg.exe delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
     )
-    powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath 'pythonw.exe' -ArgumentList ('\"%TARGET_DIR%\\gui_agent.py\" ' + $a) -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath 'pythonw.exe' -ArgumentList '\"%TARGET_DIR%\\gui_agent.py\"' -WorkingDirectory '%TARGET_DIR%' }"
+    set "MEIKOVA_APP_ARGS=%APP_FLAGS% %*"
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "$raw = [string]$env:MEIKOVA_APP_ARGS; $pat = [char]34 + '([^' + [char]34 + ']*)' + [char]34 + '|(\\S+)'; $toks = @([regex]::Matches($raw, $pat) | ForEach-Object { $_.Value } | Where-Object { $_ -notin @('--offline','--no-download','--skip-download','--uninstall','/uninstall') }); $a = ($toks -join ' ').Trim(); $q = [char]34; $pyArg = $q + '%TARGET_DIR%\\gui_agent.py' + $q; if ($a) { $pyArg = $pyArg + ' ' + $a }; Start-Process -FilePath 'pythonw.exe' -ArgumentList $pyArg -WorkingDirectory '%TARGET_DIR%'"
 )
 
 if "%HEADLESS_MODE%"=="1" (
     echo.
     echo ==============================================================
-    echo   [THANH CONG] MAY TRAM DA KHOI CHAY NGAM (HEADLESS SERVICE)
+    echo   [THANH CONG] MAY TRAM DA KHOI CHAY NGAM - HEADLESS SERVICE
     echo   Tai khoan:  ${cfg.account}
     echo   Room ID:    %CONF_ROOM%   ^|   PIN: %CONF_PIN%
-    echo   Che do:     Dich vu chay ngam (Headless Service)
+    echo   Che do:     Dich vu chay ngam - Headless Service
     echo ==============================================================
     timeout /t 2 /nobreak >nul 2>&1
     exit /b 0
@@ -2197,10 +2205,10 @@ exit /b %ERRORLEVEL%
 :CLEANUP_ADMIN_SERVICE
 set "CLEAN_PS=& cmd.exe /c ('sc.exe failure MeikovaRelayService reset= 0 actions= ' + [char]34 + [char]34) 2>$null | Out-Null; sc.exe config MeikovaRelayService start= disabled 2>$null | Out-Null; Stop-Service -Name MeikovaRelayService -Force -ErrorAction SilentlyContinue; sc.exe stop MeikovaRelayService 2>$null | Out-Null; Start-Sleep -Milliseconds 800; taskkill.exe /F /IM MeikovaRelayService.exe /T 2>$null | Out-Null; taskkill.exe /F /IM MeikovaRelayHost.exe /T 2>$null | Out-Null; sc.exe delete MeikovaRelayService 2>$null | Out-Null; schtasks.exe /Delete /TN MeikovaRelayHost /F 2>$null | Out-Null; Remove-ItemProperty -Path 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'MeikovaRelayHost' -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500; taskkill.exe /F /IM MeikovaRelayService.exe /T 2>$null | Out-Null; taskkill.exe /F /IM MeikovaRelayHost.exe /T 2>$null | Out-Null"
 if "%CLEANUP_PURGE_ALL%"=="1" goto :CLEANUP_APPEND_PURGE
-set "CLEAN_PS=%CLEAN_PS%; Remove-Item -Path 'C:\\ProgramData\\MeikovaRelayHost\\config.json' -Force -ErrorAction SilentlyContinue"
+set "CLEAN_PS=%CLEAN_PS%; Remove-Item -Path (Join-Path $env:ADMIN_DIR 'config.json') -Force -ErrorAction SilentlyContinue"
 goto :CLEANUP_EXEC
 :CLEANUP_APPEND_PURGE
-set "CLEAN_PS=%CLEAN_PS%; Remove-Item -Path 'C:\\ProgramData\\MeikovaRelayHost' -Recurse -Force -ErrorAction SilentlyContinue; $sp = Join-Path $env:WINDIR 'System32\\config\\systemprofile\\AppData\\Local\\MeikovaRelayHost'; Remove-Item -Path $sp -Recurse -Force -ErrorAction SilentlyContinue"
+set "CLEAN_PS=%CLEAN_PS%; Remove-Item -Path $env:ADMIN_DIR -Recurse -Force -ErrorAction SilentlyContinue; $sp = Join-Path $env:WINDIR 'System32\\config\\systemprofile\\AppData\\Local\\MeikovaRelayHost'; Remove-Item -Path $sp -Recurse -Force -ErrorAction SilentlyContinue"
 :CLEANUP_EXEC
 net session >nul 2>&1
 if not errorlevel 1 (
@@ -2219,14 +2227,14 @@ set "CLEANUP_PURGE_ALL=1"
 sc.exe query MeikovaRelayService >nul 2>&1
 if not errorlevel 1 (
     call :CLEANUP_ADMIN_SERVICE
-) else if exist "C:\\ProgramData\\MeikovaRelayHost" (
+) else if exist "%ADMIN_DIR%" (
     call :CLEANUP_ADMIN_SERVICE
 ) else (
     taskkill.exe /F /IM MeikovaRelayHost.exe /T >nul 2>&1
     schtasks.exe /Delete /TN "MeikovaRelayHost" /F >nul 2>&1
 )
-reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
-powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Remove-Item -Path (Join-Path $env:LOCALAPPDATA 'MeikovaRelayHost') -Recurse -Force -ErrorAction SilentlyContinue"
+reg.exe delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
+powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Remove-Item -Path $env:TARGET_DIR -Recurse -Force -ErrorAction SilentlyContinue"
 echo.
 echo [OK] Da go cai dat va don sach 100%% Meikova Relay Host ^& Windows Service!
 timeout /t 2 /nobreak >nul 2>&1

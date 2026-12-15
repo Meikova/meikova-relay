@@ -616,6 +616,27 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn(":TRY_PROGRAMDATA_EXE", server_src)
         self.assertIn("goto :PS_DL", server_src)
         self.assertIn("$tail=[Math]::Min(65536,$len)", server_src)
+        self.assertIn("MEIKOVA_CLI_ARGS", server_src)
+        self.assertIn("MEIKOVA_APP_ARGS", server_src)
+        self.assertIn("ADMIN_DIR", server_src)
+        self.assertIn("reg.exe delete", server_src)
+        self.assertNotIn("Set-Content 'config.json' -Encoding UTF8", server_src, "Must write UTF-8 without BOM so Python json.load() never fails")
+
+        # Verify ZERO unquoted ')' inside any cmd.exe if (...) block in setup.bat (prevents '- was unexpected at this time')
+        bat_start = server_src.index("const batContent = `@echo off")
+        bat_end = server_src.index("`;\n\n      res.writeHead(200", bat_start)
+        bat_body = server_src[bat_start:bat_end]
+        depth = 0
+        for lineno, raw_line in enumerate(bat_body.splitlines(), 1):
+            s = raw_line.strip()
+            if not s or s.startswith("::") or s.lower().startswith("rem "):
+                continue
+            if s == ")" or s.startswith(") "):
+                depth = max(0, depth - 1)
+            if depth > 0 and s.lower().startswith("echo "):
+                self.assertNotIn(")", s, f"Unescaped ')' in echo inside batch if-block at relative line {lineno}: {s}")
+            if s.endswith("(") and not s.startswith('"'):
+                depth += 1
 
         self.assertIn('manage_windows_service("install", start_type="auto", source_config_path=src_cfg)', dep_src)
         self.assertIn("sync_config_to_program_data(source_config_path)", dep_src)
