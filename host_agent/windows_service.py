@@ -89,14 +89,13 @@ def read_system_worker_state() -> Optional[dict]:
         if pid <= 0:
             return None
         if sys.platform == "win32":
-            kernel32 = ctypes.windll.kernel32
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            hproc = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not hproc:
                 return None
-            exit_code = ctypes.c_uint32(0)
-            ok = kernel32.GetExitCodeProcess(hproc, ctypes.byref(exit_code))
-            kernel32.CloseHandle(hproc)
+            exit_code = wintypes.DWORD(0)
+            ok = _kernel32.GetExitCodeProcess(hproc, ctypes.byref(exit_code))
+            _kernel32.CloseHandle(hproc)
             if not ok or exit_code.value != 259:  # STILL_ACTIVE = 259
                 return None
         return data
@@ -109,33 +108,27 @@ def is_running_as_system() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        from ctypes import wintypes
-        advapi32 = ctypes.windll.advapi32
-        kernel32 = ctypes.windll.kernel32
-
         h_token = wintypes.HANDLE()
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
+        if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_token)):
             return False
         try:
             needed = wintypes.DWORD(0)
-            advapi32.GetTokenInformation(h_token, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
+            _advapi32.GetTokenInformation(h_token, TOKEN_USER_CLASS, None, 0, ctypes.byref(needed))
             if needed.value <= 0:
                 return False
             buf = ctypes.create_string_buffer(needed.value)
-            if not advapi32.GetTokenInformation(h_token, TOKEN_USER_CLASS, buf, needed.value, ctypes.byref(needed)):
+            if not _advapi32.GetTokenInformation(h_token, TOKEN_USER_CLASS, buf, needed.value, ctypes.byref(needed)):
                 return False
             # TOKEN_USER starts with PSID User.Sid pointer
             sid_ptr = ctypes.c_void_p.from_buffer_copy(buf.raw[:ctypes.sizeof(ctypes.c_void_p)])
             str_sid = wintypes.LPWSTR()
-            advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
-            advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
-            if advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid)):
+            if _advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_sid)):
                 try:
                     return str(str_sid.value or "").strip().upper() == "S-1-5-18"
                 finally:
-                    kernel32.LocalFree(str_sid)
+                    _kernel32.LocalFree(str_sid)
         finally:
-            kernel32.CloseHandle(h_token)
+            _kernel32.CloseHandle(h_token)
     except Exception:
         return False
     return False
@@ -253,6 +246,59 @@ if sys.platform == "win32":
             ("dwThreadId", wintypes.DWORD),
         ]
 
+    # Configure explicit 64-bit-safe ctypes signatures on advapi32 & kernel32.
+    # CRITICAL: Without explicit restype = wintypes.HANDLE on 64-bit Windows, ctypes truncates
+    # SERVICE_STATUS_HANDLE / HANDLE pointers to 32-bit signed c_int, causing SetServiceStatus()
+    # to fail and Start-Service to hang until Error 1053 timeout!
+    _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _kernel32.GetCurrentProcess.argtypes = []
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    _kernel32.TerminateProcess.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+    _kernel32.CreateEventW.argtypes = [ctypes.POINTER(SECURITY_ATTRIBUTES), wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateEventW.restype = wintypes.HANDLE
+    _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
+    _kernel32.SetEvent.restype = wintypes.BOOL
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    _kernel32.WTSGetActiveConsoleSessionId.argtypes = []
+    _kernel32.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
+
+    _advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    _advapi32.OpenProcessToken.restype = wintypes.BOOL
+    _advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    _advapi32.GetTokenInformation.restype = wintypes.BOOL
+    _advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    _advapi32.DuplicateTokenEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)
+    ]
+    _advapi32.DuplicateTokenEx.restype = wintypes.BOOL
+    _advapi32.SetTokenInformation.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    _advapi32.SetTokenInformation.restype = wintypes.BOOL
+    _advapi32.CreateProcessAsUserW.argtypes = [
+        wintypes.HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+        wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    _advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+    _advapi32.RegisterServiceCtrlHandlerExW.argtypes = [wintypes.LPCWSTR, SERVICE_CTRL_HANDLER_EX, ctypes.c_void_p]
+    _advapi32.RegisterServiceCtrlHandlerExW.restype = wintypes.HANDLE
+    _advapi32.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]
+    _advapi32.SetServiceStatus.restype = wintypes.BOOL
+    _advapi32.StartServiceCtrlDispatcherW.argtypes = [ctypes.POINTER(SERVICE_TABLE_ENTRYW)]
+    _advapi32.StartServiceCtrlDispatcherW.restype = wintypes.BOOL
+
 
 def spawn_session_system_worker(
     session_id: int,
@@ -267,8 +313,8 @@ def spawn_session_system_worker(
     if sys.platform != "win32":
         return None, 0
 
-    advapi32 = ctypes.windll.advapi32
-    kernel32 = ctypes.windll.kernel32
+    advapi32 = _advapi32
+    kernel32 = _kernel32
 
     h_self_token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
@@ -276,7 +322,7 @@ def spawn_session_system_worker(
         TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT,
         ctypes.byref(h_self_token),
     ):
-        logger.error("[WinService] OpenProcessToken failed: %s", kernel32.GetLastError())
+        logger.error("[WinService] OpenProcessToken failed: %s", ctypes.get_last_error())
         return None, 0
 
     h_dup_token = wintypes.HANDLE()
@@ -289,7 +335,7 @@ def spawn_session_system_worker(
             TOKEN_PRIMARY,
             ctypes.byref(h_dup_token),
         ):
-            logger.error("[WinService] DuplicateTokenEx failed: %s", kernel32.GetLastError())
+            logger.error("[WinService] DuplicateTokenEx failed: %s", ctypes.get_last_error())
             return None, 0
 
         sid_dw = wintypes.DWORD(int(session_id))
@@ -299,7 +345,7 @@ def spawn_session_system_worker(
             ctypes.byref(sid_dw),
             ctypes.sizeof(sid_dw),
         ):
-            logger.error("[WinService] SetTokenInformation(TokenSessionId=%s) failed: %s", session_id, kernel32.GetLastError())
+            logger.error("[WinService] SetTokenInformation(TokenSessionId=%s) failed: %s", session_id, ctypes.get_last_error())
             kernel32.CloseHandle(h_dup_token)
             return None, 0
 
@@ -334,7 +380,7 @@ def spawn_session_system_worker(
             ctypes.byref(pi),
         )
         if not ok:
-            logger.error("[WinService] CreateProcessAsUserW failed (session=%s): err=%s", session_id, kernel32.GetLastError())
+            logger.error("[WinService] CreateProcessAsUserW failed (session=%s): err=%s", session_id, ctypes.get_last_error())
             kernel32.CloseHandle(h_dup_token)
             return None, 0
 
@@ -388,17 +434,16 @@ class WindowsSCMService:
         )
         st.dwWin32ExitCode = int(exit_code)
         st.dwWaitHint = int(wait_hint)
-        ctypes.windll.advapi32.SetServiceStatus(self._status_handle, ctypes.byref(st))
+        _advapi32.SetServiceStatus(self._status_handle, ctypes.byref(st))
 
     def _terminate_worker(self):
         if sys.platform != "win32":
             return
         if self._worker_proc:
             try:
-                kernel32 = ctypes.windll.kernel32
-                kernel32.TerminateProcess(self._worker_proc, 0)
-                kernel32.WaitForSingleObject(self._worker_proc, 2500)
-                kernel32.CloseHandle(self._worker_proc)
+                _kernel32.TerminateProcess(self._worker_proc, 0)
+                _kernel32.WaitForSingleObject(self._worker_proc, 2500)
+                _kernel32.CloseHandle(self._worker_proc)
             except Exception:
                 pass
             self._worker_proc = None
@@ -410,9 +455,8 @@ class WindowsSCMService:
     def _sas_listener_loop(self):
         if sys.platform != "win32" or not self._sas_event_handle:
             return
-        kernel32 = ctypes.windll.kernel32
         while not self._stop_event.is_set():
-            res = kernel32.WaitForSingleObject(self._sas_event_handle, 500)
+            res = _kernel32.WaitForSingleObject(self._sas_event_handle, 500)
             if res == WAIT_OBJECT_0 and not self._stop_event.is_set():
                 logger.info("[WinService] Inherited SAS event signaled -> invoking SendSAS(False) in Session 0")
                 trigger_local_send_sas()
@@ -429,7 +473,7 @@ class WindowsSCMService:
         return exe_path, cfg_path, script_path
 
     def _supervise_loop(self):
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _kernel32
         sa = SECURITY_ATTRIBUTES()
         sa.nLength = ctypes.sizeof(SECURITY_ATTRIBUTES)
         sa.lpSecurityDescriptor = None
@@ -501,8 +545,18 @@ class WindowsSCMService:
         """Connects to Windows SCM. Returns True if hosted by SCM, False if launched interactively."""
         if sys.platform != "win32":
             return False
-        advapi32 = ctypes.windll.advapi32
-        kernel32 = ctypes.windll.kernel32
+        advapi32 = _advapi32
+
+        # Attach lightweight file logger in ProgramData so Session-0 SCM startup & errors are always diagnosable
+        try:
+            log_path = get_program_data_dir() / "service.log"
+            if not any(isinstance(h, logging.FileHandler) for h in logger.handlers):
+                fh = logging.FileHandler(str(log_path), encoding="utf-8")
+                fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+                logger.addHandler(fh)
+                logger.setLevel(logging.INFO)
+        except Exception:
+            pass
 
         def _ctrl_handler(control, event_type, event_data, context):
             if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
@@ -524,11 +578,15 @@ class WindowsSCMService:
                 self.service_name, handler_cb, None
             )
             if not self._status_handle:
+                logger.error("[WinService] RegisterServiceCtrlHandlerExW failed: err=%s", ctypes.get_last_error())
                 return
             self._report_status(SERVICE_START_PENDING, wait_hint=4000)
             self._report_status(SERVICE_RUNNING)
+            logger.info("[WinService] Reported SERVICE_RUNNING to SCM (handle=%s)", self._status_handle)
             try:
                 self._supervise_loop()
+            except Exception as sup_err:
+                logger.exception("[WinService] Supervise loop error: %s", sup_err)
             finally:
                 if self._exit_for_update:
                     # Report non-zero exit so Windows SCM recovery restarts the service with the new binary
@@ -545,7 +603,7 @@ class WindowsSCMService:
 
         ok = advapi32.StartServiceCtrlDispatcherW(ctypes.byref(table))
         if not ok:
-            err = int(kernel32.GetLastError() or 0)
+            err = int(ctypes.get_last_error() or 0)
             if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT:
                 return False
             logger.error("[WinService] StartServiceCtrlDispatcherW failed: err=%s", err)

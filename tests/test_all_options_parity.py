@@ -131,6 +131,14 @@ class TestAllOptionsParity(unittest.TestCase):
         build_py = (REPO_ROOT / "scripts/build.py").read_text(encoding="utf-8")
         self.assertIn('"host_agent.windows_service"', build_py)
 
+        # Verify 64-bit HANDLE restype/argtypes so SetServiceStatus never truncates SERVICE_STATUS_HANDLE on x64 Windows
+        ws_py = (REPO_ROOT / "host_agent/windows_service.py").read_text(encoding="utf-8")
+        self.assertIn("_advapi32.RegisterServiceCtrlHandlerExW.restype = wintypes.HANDLE", ws_py)
+        self.assertIn("_advapi32.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]", ws_py)
+        self.assertIn("_kernel32.CreateEventW.restype = wintypes.HANDLE", ws_py)
+        gui_py = (REPO_ROOT / "host_agent/gui_agent.py").read_text(encoding="utf-8")
+        self.assertLess(gui_py.index("_fast_run_scm"), gui_py.index("import tkinter"), "SCM fast-path must run before importing tkinter")
+
     def test_auto_updater_deployment_and_auto_wakeup_xml(self):
         updater_py = (REPO_ROOT / "host_agent/auto_updater.py").read_text(encoding="utf-8")
         self.assertIn('if "--system-worker" in raw_args:', updater_py)

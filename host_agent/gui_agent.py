@@ -1,5 +1,27 @@
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+import sys
+
+# Fast-path Windows SCM Session-0 Bootstrap: connect to StartServiceCtrlDispatcherW in <100ms
+# BEFORE importing tkinter, pywebview, pystray, OpenCV, PyAV, or aiortc (avoids 30s SCM Error 1053 timeout!).
+if (
+    __name__ == "__main__"
+    and sys.platform == "win32"
+    and "--service" in sys.argv[1:]
+    and "--system-worker" not in sys.argv[1:]
+    and "--gui" not in sys.argv[1:]
+    and os.environ.get("MEIKOVA_TEST_MODE") != "1"
+):
+    try:
+        try:
+            from host_agent.windows_service import run_windows_scm_service as _fast_run_scm
+        except ImportError:
+            from windows_service import run_windows_scm_service as _fast_run_scm
+        if _fast_run_scm():
+            sys.exit(0)
+    except Exception:
+        pass
+
 import secrets
 
 def generate_secure_room_id() -> str:
@@ -50,7 +72,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.13.1"
+APP_VERSION = "1.13.2"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""

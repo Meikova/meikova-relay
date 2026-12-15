@@ -291,3 +291,13 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 ## 16. Hotfix v1.13.1 — Fix `sc.exe` Argument Quoting Bug Blocking `LocalSystem` Service Creation
 - **Root Cause:** `manage_windows_service()` in `host_agent/deployment_manager.py` passed `f"binPath= {bin_cmd}"`, `f"DisplayName= {SERVICE_DISPLAY_NAME}"`, `f"start= {sc_start}"`, and `"obj= LocalSystem"` as single argv tokens containing spaces, causing Python `subprocess.list2cmdline` to wrap them in quotes (`"binPath= ..."`, `"obj= LocalSystem"`). Windows `sc.exe` rejects quoted key-value pairs, silently preventing `MeikovaRelayService` from ever being created!
 - **Fix:** Split every `sc.exe` `create`/`config` option into two distinct argv tokens (`"binPath=", bin_cmd`, `"DisplayName=", SERVICE_DISPLAY_NAME`, `"start=", sc_start`, `"obj=", "LocalSystem"`), updated `tests/test_all_options_parity.py`, bumped to `v1.13.1`, rebuilt `relay-server/agent-package.zip`, tagged & pushed `[build] [release]`.
+
+
+---
+
+## 17. Hotfix v1.13.2 — Fix 64-Bit `ctypes` `SERVICE_STATUS_HANDLE` Truncation & Instant SCM Session-0 Boot
+- **Root Cause:** `Start-Service MeikovaRelayService` hung for 30s (SCM Error 1053) because:
+  1. `host_agent/windows_service.py` left `advapi32.RegisterServiceCtrlHandlerExW`, `SetServiceStatus`, `StartServiceCtrlDispatcherW`, `CreateProcessAsUserW`, `CreateEventW`, etc. without explicit `argtypes`/`restype` — on 64-bit Windows, `ctypes` defaulted `restype` to 32-bit `c_int`, truncating the 64-bit `SERVICE_STATUS_HANDLE` pointer so `SetServiceStatus(SERVICE_RUNNING)` failed.
+  2. `host_agent/gui_agent.py` imported `tkinter`, `pywebview`, `pystray`, `cv2`, `av`, and `aiortc` in Session 0 before invoking `StartServiceCtrlDispatcherW`.
+- **Fix:** Declared explicit 64-bit-safe `argtypes`/`restype = wintypes.HANDLE` on all 19 Win32 SCM/Token/Process/Event APIs via `ctypes.WinDLL(..., use_last_error=True)`, added Session-0 `service.log` diagnostics, and added an immediate top-of-file SCM fast-path in `host_agent/gui_agent.py` before any GUI/media imports.
+- **Verification:** `py_compile`, live import check (`is_running_as_system()`, `read_system_worker_state()`), and `test_all_options_parity` + `test_deployment_manager` (**Ran 30 tests in 1.454s — OK, Exit Code 0**). Bumped to `v1.13.2`, rebuilt `relay-server/agent-package.zip`, tagged & pushed `[build] [release]`.
