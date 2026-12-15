@@ -17,7 +17,7 @@ import argparse
 import subprocess
 from pathlib import Path
 
-VERSION = "1.8.7"
+VERSION = "1.9.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
@@ -406,6 +406,7 @@ def run_pyinstaller(target_os: str, dist_dir: Path) -> Path:
         "--hidden-import", "host_agent.auto_updater",
         "--hidden-import", "host_agent.telemetry",
         "--hidden-import", "host_agent.deployment_manager",
+        "--hidden-import", "host_agent.windows_service",
         "--hidden-import", "host_agent.video_encoder",
         "--hidden-import", "host_agent.webrtc_bridge",
         "--hidden-import", "av",

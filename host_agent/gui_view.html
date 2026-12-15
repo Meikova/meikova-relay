@@ -937,7 +937,7 @@
           <path fill-rule="evenodd" d="M88 71H55L43 59L55 47H70V59H60L57 62H76V38H60V26H88Z"/>
         </g>
       </svg>
-      <span class="titlebar-title">MEIKOVA RELAY HOST <span class="host-version-pill" onclick="triggerManualUpdateCheck(event)" title="Nhấn để kiểm tra &amp; cập nhật phiên bản mới" style="cursor: pointer;" id="txtHostVersion">v1.8.7</span></span>
+      <span class="titlebar-title">MEIKOVA RELAY HOST <span class="host-version-pill" onclick="triggerManualUpdateCheck(event)" title="Nhấn để kiểm tra &amp; cập nhật phiên bản mới" style="cursor: pointer;" id="txtHostVersion">v1.9.0</span></span>
     </div>
     <div class="titlebar-spacer pywebview-drag-region"></div>
     <div class="titlebar-actions">
@@ -1822,17 +1822,17 @@
         document.getElementById('inpWakeupTime').value = localConfig.auto_wakeup_time || '08:00';
       }
       
-      if (autostartOn && document.getElementById('swAutostart')) document.getElementById('swAutostart').classList.add('on');
-      if (localConfig.open_on_boot && document.getElementById('swOpenOnBoot')) document.getElementById('swOpenOnBoot').classList.add('on');
-      if (localConfig.close_to_tray !== false && document.getElementById('swCloseToTray')) document.getElementById('swCloseToTray').classList.add('on');
-      if (serviceOn && document.getElementById('swService')) document.getElementById('swService').classList.add('on');
-      if (localConfig.keep_awake && document.getElementById('swKeepawake')) document.getElementById('swKeepawake').classList.add('on');
-      if (localConfig.keep_awake && document.getElementById('swAdminKeepawake')) document.getElementById('swAdminKeepawake').classList.add('on');
-      if (localConfig.show_tray_icon !== false && document.getElementById('swShowTray')) document.getElementById('swShowTray').classList.add('on');
-      if (localConfig.stealth_mode && document.getElementById('swStealthMode')) document.getElementById('swStealthMode').classList.add('on');
-      if (localConfig.auto_wakeup && document.getElementById('swAutoWakeup')) document.getElementById('swAutoWakeup').classList.add('on');
-      if (localConfig.block_input && document.getElementById('swBlockInputHost')) document.getElementById('swBlockInputHost').classList.add('on');
-      if (localConfig.privacy_curtain && document.getElementById('swPrivacyCurtainHost')) document.getElementById('swPrivacyCurtainHost').classList.add('on');
+      document.getElementById('swAutostart')?.classList.toggle('on', Boolean(autostartOn));
+      document.getElementById('swOpenOnBoot')?.classList.toggle('on', Boolean(localConfig.open_on_boot));
+      document.getElementById('swCloseToTray')?.classList.toggle('on', localConfig.close_to_tray !== false);
+      document.getElementById('swService')?.classList.toggle('on', Boolean(serviceOn));
+      document.getElementById('swKeepawake')?.classList.toggle('on', Boolean(localConfig.keep_awake));
+      document.getElementById('swAdminKeepawake')?.classList.toggle('on', Boolean(localConfig.keep_awake));
+      document.getElementById('swShowTray')?.classList.toggle('on', localConfig.show_tray_icon !== false);
+      document.getElementById('swStealthMode')?.classList.toggle('on', Boolean(localConfig.stealth_mode));
+      document.getElementById('swAutoWakeup')?.classList.toggle('on', Boolean(localConfig.auto_wakeup));
+      document.getElementById('swBlockInputHost')?.classList.toggle('on', Boolean(localConfig.block_input));
+      document.getElementById('swPrivacyCurtainHost')?.classList.toggle('on', Boolean(localConfig.privacy_curtain));
       
       if (dep) {
         updateDeploymentUI(dep);
@@ -2023,7 +2023,7 @@
     }
 
     window.__onIncomingChat = function(payload) {
-      if (!payload) return;
+      if (!payload || payload.is_local) return;
       const sender = payload.sender || 'Kỹ thuật viên';
       const text = payload.text || '';
       appendHostChatMessage(sender, text, false);
@@ -2050,8 +2050,11 @@
     }
 
     // Pull pattern initialization: safe from UI deadlocks
+    let _bridgeInitDone = false;
     async function initBridgeData() {
+      if (_bridgeInitDone) return;
       if (window.pywebview && window.pywebview.api && window.pywebview.api.get_initial_data) {
+        _bridgeInitDone = true;
         try {
           const res = await window.pywebview.api.get_initial_data();
           if (res) {

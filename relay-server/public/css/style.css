@@ -2605,6 +2605,11 @@ input:-webkit-autofill:active {
   display: flex;
   align-items: center;
   gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
   padding: 8px 10px;
   border-radius: 8px;
   background: transparent;
@@ -2685,6 +2690,11 @@ input:-webkit-autofill:active {
 }
 
 .power-menu-item {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
   padding: 8px 14px;
   border-radius: 8px;
   font-size: var(--step--1);
@@ -2873,6 +2883,9 @@ input:-webkit-autofill:active {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+  padding-right: 4px;
   flex: 1 1 auto;
   min-height: 0;
   max-height: 380px;
@@ -2881,10 +2894,23 @@ input:-webkit-autofill:active {
   -webkit-overflow-scrolling: touch;
 }
 
+#deckAdminGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
 .quality-menu-item {
   display: flex;
   align-items: center;
   gap: 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  flex-shrink: 0;
   padding: 7px 10px;
   border-radius: 8px;
   background: transparent;
@@ -2957,8 +2983,30 @@ input:-webkit-autofill:active {
 
 .shortcuts-menu,
 .tools-menu {
-  min-width: 360px;
+  width: min(410px, calc(100vw - 24px));
+  min-width: 340px;
   max-width: 420px;
+}
+
+.secure-desktop-banner {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 42;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: #fde68a;
+  font-size: 0.76rem;
+  max-width: calc(100% - 24px);
 }
 
 .quality-menu-item:hover {
@@ -9127,6 +9175,7 @@ body.is-desktop-shell #desktopWinControls {
 
 /* 3. Quick Snippets Popover */
 .snippets-menu {
+  width: min(390px, calc(100vw - 24px));
   min-width: 340px;
   max-width: 400px;
 }

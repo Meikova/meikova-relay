@@ -48,7 +48,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.8.7"
+APP_VERSION = "1.9.0"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -2259,13 +2259,33 @@ class HostApi:
         if self._is_running:
             self._log(self.t("log_disconnected"))
 
+    def _sync_live_service_credentials(self, reconnect: bool = False):
+        try:
+            from host_agent.deployment_manager import sync_config_to_program_data
+            sync_config_to_program_data(self._config_path)
+        except Exception:
+            pass
+        if self._host_service:
+            self._host_service.room_id = self._config.get("room_id", self._host_service.room_id)
+            eff_pin = str(self._config.get("perm_pin") or "").strip() or self._config.get("pin", self._host_service.pin)
+            self._host_service.perm_pin = str(self._config.get("perm_pin") or "").strip()
+            self._host_service.pin = eff_pin
+            self._host_service.device_name = self._config.get("device_name", self._host_service.device_name)
+            self._host_service.relay_url = self._config.get("relay") or self._config.get("relay_url") or self._host_service.relay_url
+            if reconnect and self._is_running:
+                try:
+                    self.stop_service()
+                    time.sleep(0.25)
+                    self.start_service()
+                except Exception:
+                    pass
+
     def renew_room(self) -> str:
         rand_id = generate_secure_room_id()
         self._config["room_id"] = rand_id
         self._save_config()
         self._log(self.t("log_new_room", room_id=rand_id))
-        if self._is_running:
-            self._log(self.t("log_restart_req"))
+        self._sync_live_service_credentials(reconnect=True)
         return rand_id
 
     def renew_pin(self) -> str:
@@ -2273,6 +2293,7 @@ class HostApi:
         self._config["pin"] = rand_pin
         self._save_config()
         self._log(self.t("log_new_pin", pin=rand_pin))
+        self._sync_live_service_credentials(reconnect=not bool(self._config.get("perm_pin")))
         return rand_pin
 
     def open_chat_window(self):
@@ -2421,6 +2442,11 @@ class HostApi:
                 self._tray_icon.visible = not bool(is_on)
             except Exception:
                 pass
+        if is_on and self._window:
+            try:
+                self._window.hide()
+            except Exception:
+                pass
         if self._host_service:
             self._host_service.host_config["stealth_mode"] = bool(is_on)
             self._host_service.host_config["show_tray_icon"] = not bool(is_on)
@@ -2451,26 +2477,33 @@ class HostApi:
         return {"success": ok, "blocked": bool(is_on) if ok else False, "message": msg}
 
     def toggle_privacy_curtain(self, is_on: bool) -> dict:
-        """Enables or disables Privacy Curtain on the host."""
+        """Enables or disables Privacy Curtain on the host without overriding explicit block_input."""
         from host_agent.privacy_curtain import privacy_curtain
         from host_agent.input_injector import InputInjector
         if is_on:
             res = privacy_curtain.enable()
-            InputInjector.set_block_input(True)
         else:
             res = privacy_curtain.disable()
-            InputInjector.set_block_input(False)
+            if not self._config.get("block_input", False):
+                InputInjector.set_block_input(False)
         self._config["privacy_curtain"] = bool(privacy_curtain.is_active)
         self._save_config()
+        if self._host_service:
+            self._host_service.host_config["privacy_curtain"] = bool(privacy_curtain.is_active)
         self._log(res.get("message", "Cập nhật Màn hình riêng tư"))
         return res
 
-    def toggle_autostart(self, is_on: bool):
+    def toggle_autostart(self, is_on: bool) -> dict:
         ok, detail = _get_engine_for_current_platform().set_autostart(bool(is_on), config_path=self._config_path)
         if ok:
+            self._config["autostart"] = bool(is_on)
+            self._save_config()
+            if self._host_service:
+                self._host_service.host_config["autostart"] = bool(is_on)
             self._log(f"{self.t('log_autostart_on' if is_on else 'log_autostart_off')} ({detail})")
         else:
             self._log(f"Autostart Error: {detail}")
+        return {"success": bool(ok), "autostart": bool(is_on) if ok else bool(self._config.get("autostart", False)), "message": str(detail)}
 
     def install_user_tier(self) -> dict:
         ok, msg = install_user_tier(self._config_path)
@@ -2496,8 +2529,17 @@ class HostApi:
         return get_deployment_status()
 
     def toggle_service(self, is_on: bool) -> dict:
+        from host_agent.deployment_manager import sync_config_to_program_data
         action = "install" if is_on else "uninstall"
+        if is_on:
+            sync_config_to_program_data(self._config_path)
         ok, msg = manage_windows_service(action)
+        if ok and is_on:
+            manage_windows_service("start")
+        self._config["service_mode"] = bool(is_on) if ok else bool(is_windows_service_installed())
+        self._save_config()
+        if self._host_service:
+            self._host_service.host_config["service_mode"] = self._config["service_mode"]
         status_msg = f"Windows Service {action}: {msg}"
         self._log(status_msg)
         return {"success": ok, "message": msg, "installed": is_windows_service_installed()}
@@ -2509,6 +2551,8 @@ class HostApi:
         self._config["keep_awake"] = bool(is_on)
         self._save_config()
         PowerManager.prevent_sleep(bool(is_on))
+        if self._host_service:
+            self._host_service.host_config["keep_awake"] = bool(is_on)
         state_str = "ON" if (is_on and self._lang == "en") else ("BẬT" if is_on else ("OFF" if self._lang == "en" else "TẮT"))
         self._log(self.t("log_keepawake", state=state_str))
 
@@ -2553,12 +2597,39 @@ class HostApi:
         try:
             data = json.loads(json_str)
             if isinstance(data, dict):
+                prev_relay = self._config.get("relay") or self._config.get("relay_url")
+                prev_room = self._config.get("room_id")
+                prev_pin = self._config.get("pin")
+                prev_perm_pin = self._config.get("perm_pin")
                 for k, v in data.items():
                     self._config[k] = v
                 if "relay_url" in data:
                     self._config["relay"] = data["relay_url"]
+                if data.get("perm_pin"):
+                    self._config["perm_pin"] = str(data["perm_pin"]).strip()
 
                 self._save_config()
+                if self._host_service:
+                    if "fps" in data:
+                        try:
+                            fv = int(data["fps"])
+                            self._host_service._apply_fps_target(fv, uncapped=(fv <= 0))
+                        except Exception:
+                            pass
+                    if "stream_mode" in data:
+                        sm = HostService._normalize_stream_mode(data["stream_mode"])
+                        self._host_service.stream_mode = sm
+                        self._host_service.host_config["stream_mode"] = sm
+                    for hk in ("idle_fps_saver", "auto_lock_on_disconnect", "dpi_aware", "auto_update", "virtual_audio", "image_clipboard"):
+                        if hk in data:
+                            self._host_service.host_config[hk] = bool(data[hk])
+                need_reconnect = (
+                    (self._config.get("relay") != prev_relay)
+                    or (self._config.get("room_id") != prev_room)
+                    or (self._config.get("pin") != prev_pin)
+                    or (self._config.get("perm_pin") != prev_perm_pin)
+                )
+                self._sync_live_service_credentials(reconnect=need_reconnect)
                 self._log(self.t("log_saved_relay"))
         except Exception as e:
             self._log(f"Config Save Error: {e}")
@@ -2845,22 +2916,25 @@ def launch_webview_app(autostart: bool = False):
             return "OK:SHOWN"
         elif c == "STOP":
             api._is_quitting = True
-            safely_remove_tray_icon(api._tray_icon)
-            if window:
+            def _graceful_shutdown():
+                time.sleep(0.15)
+                safely_remove_tray_icon(api._tray_icon)
+                if window:
+                    try:
+                        window.hide()
+                    except Exception:
+                        pass
                 try:
-                    window.hide()
+                    api.stop_service()
                 except Exception:
                     pass
-            try:
-                api.stop_service()
-            except Exception:
-                pass
-            if window:
-                try:
-                    window.destroy()
-                except Exception:
-                    pass
-            sys.exit(0)
+                if window:
+                    try:
+                        window.destroy()
+                    except Exception:
+                        pass
+                os._exit(0)
+            threading.Thread(target=_graceful_shutdown, daemon=True, name="MeikovaIPCStop").start()
             return "OK:STOPPING"
         elif c == "STATUS":
             status = "RUNNING" if api._is_running else "STOPPED"
@@ -2876,31 +2950,78 @@ def launch_webview_app(autostart: bool = False):
         icon=icon_str,
     )
 
-def run_service_headless():
-    """Runs the host service headless in background (for Windows Service or CLI daemon)."""
+def run_service_headless(config_override_path: Optional[Path] = None, is_system_worker: bool = False):
+    """Runs the host service headless in background (for Windows Service Session-1 SYSTEM worker or CLI daemon)."""
     global _single_instance_lock
+    mutex_name = "MeikovaRelayHost_SystemWorkerMutex" if is_system_worker else "MeikovaRelayHost_AppMutex"
     if _single_instance_lock is None:
-        _single_instance_lock = SingleInstanceLock("MeikovaRelayHost_AppMutex")
+        _single_instance_lock = SingleInstanceLock(mutex_name)
     if not _single_instance_lock.acquire():
-        logger.warning("[SingleInstance] Another MeikovaRelayHost instance is already active. Terminating duplicate headless service.")
+        logger.warning("[SingleInstance] Another %s instance is already active. Terminating duplicate headless service.", mutex_name)
         sys.exit(0)
 
-    cfg_file = _get_default_config_path()
+    cfg_file = config_override_path if (config_override_path and config_override_path.exists()) else _get_default_config_path()
     config = _load_initial_config(cfg_file)
     relay_url = config.get("relay") or config.get("relay_url") or "wss://meikova-relay.onrender.com"
     room_id = config.get("room_id") or generate_secure_room_id()
-    pin = config.get("pin") or generate_secure_pin()
+    perm_pin = str(config.get("perm_pin") or "").strip()
+    pin = perm_pin or config.get("pin") or generate_secure_pin()
     account = config.get("account") or ""
     device_name = config.get("device_name") or os.environ.get("COMPUTERNAME", "Workstation")
+    fps_val = int(config.get("fps", 120) if config.get("fps") is not None else 120)
+    uncapped_val = bool(config.get("uncapped", False) or fps_val == 0)
+    quality_val = int(config.get("quality", 70) or 70)
+    stream_mode_val = HostService._normalize_stream_mode(config.get("stream_mode", "adaptive_vfr"))
+    color_filter_val = str(config.get("color_filter", "normal") or "normal")
+    auto_lock_val = bool(config.get("auto_lock_on_disconnect", False))
+    idle_saver_val = bool(config.get("idle_fps_saver", False))
+    keep_awake_val = bool(config.get("keep_awake", True))
 
-    PowerManager.prevent_sleep(True)
+    if keep_awake_val:
+        PowerManager.prevent_sleep(True)
+    host_cfg = dict(config)
+    host_cfg["stream_mode"] = stream_mode_val
+    host_cfg["keep_awake"] = keep_awake_val
+    host_cfg["perm_pin"] = perm_pin
+
     service = HostService(
         relay_url=relay_url,
         room_id=room_id,
         pin=pin,
         device_name=device_name,
-        account=account, user_id=config.get("user_id")
+        account=account,
+        user_id=config.get("user_id"),
+        fps=fps_val,
+        fps_limit=0 if uncapped_val else fps_val,
+        uncapped_fps=uncapped_val,
+        quality=quality_val,
+        host_config=host_cfg,
+        stream_mode=stream_mode_val,
+        color_filter=color_filter_val,
+        auto_lock_on_disconnect=auto_lock_val,
+        idle_fps_saver=idle_saver_val,
     )
+    if config.get("virtual_audio") or config.get("audio_enabled"):
+        service.audio_enabled = True
+    res_raw = str(config.get("resolution", "") or "").strip().lower()
+    if res_raw and "x" in res_raw and res_raw != "0x0":
+        try:
+            rw, rh = [int(x) for x in res_raw.split("x", 1)]
+            if rw > 0 and rh > 0:
+                service.custom_resolution_lock = (rw, rh)
+                service.capture.set_custom_resolution(rw, rh)
+                service.capture.max_width = rw
+        except Exception:
+            pass
+    preset_raw = str(config.get("preset", "") or "").strip()
+    if preset_raw and preset_raw != "auto_sync":
+        service.apply_quality_preset(preset_raw)
+    if config.get("auto_wakeup") and is_current_user_admin():
+        PowerManager.configure_auto_wakeup(True, str(config.get("auto_wakeup_time", "08:00")))
+    if config.get("block_input") and is_current_user_admin():
+        InputInjector.set_block_input(True)
+    if config.get("privacy_curtain") and is_current_user_admin():
+        privacy_curtain.enable()
     chat_window = None
     if HostChatWindow:
         try:
@@ -3016,11 +3137,40 @@ def main():
         parser.print_help()
         sys.exit(0)
 
-    cfg_file = _get_default_config_path()
+    argv = sys.argv[1:]
+
+    # 0. Windows SCM Service Entry Point: if launched by Windows Service Manager with --service,
+    # host the real Win32 SCM dispatcher (Session 0 -> Session 1 NT AUTHORITY\SYSTEM worker).
+    if (
+        sys.platform == "win32"
+        and "--service" in argv
+        and "--system-worker" not in argv
+        and "--gui" not in argv
+        and "unittest" not in sys.modules
+        and os.environ.get("MEIKOVA_TEST_MODE") != "1"
+    ):
+        try:
+            try:
+                from host_agent.windows_service import run_windows_scm_service
+            except ImportError:
+                from windows_service import run_windows_scm_service
+            if run_windows_scm_service():
+                return
+        except Exception as scm_err:
+            logger.warning("[SCM] Windows service dispatcher fallback: %s", scm_err)
+
+    explicit_cfg_path = None
+    for idx, arg in enumerate(argv):
+        nxt = argv[idx + 1] if idx + 1 < len(argv) and not argv[idx + 1].startswith("--") else ""
+        if arg == "--config" and nxt:
+            explicit_cfg_path = Path(nxt)
+        elif arg == "--sas-event" and nxt:
+            os.environ["MEIKOVA_SAS_EVENT_HANDLE"] = nxt
+
+    cfg_file = explicit_cfg_path if explicit_cfg_path else _get_default_config_path()
     initial_config = _load_initial_config(cfg_file)
 
-    # Apply direct CLI parameter overrides (--relay, --room, --pin, --fps, --uncapped, --stealth, --admin, etc.)
-    argv = sys.argv[1:]
+    # Apply direct CLI parameter overrides (full 31-key parity with HostService & setup installers)
     cli_dirty = False
     for arg in argv:
         if arg.startswith("meikova-relay://") or arg.startswith("meikova-relay:"):
@@ -3038,53 +3188,88 @@ def main():
     for idx, arg in enumerate(argv):
         nxt = argv[idx + 1] if idx + 1 < len(argv) and not argv[idx + 1].startswith("--") else ""
         if arg == "--relay" and nxt:
-            initial_config["relay"] = nxt
-            cli_dirty = True
-        elif arg == "--room" and nxt:
-            initial_config["room_id"] = nxt
-            cli_dirty = True
-        elif arg in ("--pin", "--perm-pin") and nxt:
-            initial_config["pin"] = nxt
-            initial_config["perm_pin"] = nxt
-            cli_dirty = True
-        elif arg == "--name" and nxt:
-            initial_config["device_name"] = nxt
-            cli_dirty = True
+            initial_config["relay"] = nxt; cli_dirty = True
+        elif arg in ("--room", "--room-id") and nxt:
+            initial_config["room_id"] = nxt; cli_dirty = True
+        elif arg == "--pin" and nxt:
+            initial_config["pin"] = nxt; cli_dirty = True
+        elif arg == "--perm-pin" and nxt:
+            initial_config["perm_pin"] = nxt; initial_config["pin"] = nxt; cli_dirty = True
+        elif arg in ("--name", "--device-name") and nxt:
+            initial_config["device_name"] = nxt; cli_dirty = True
         elif arg == "--account" and nxt:
-            initial_config["account"] = nxt
-            cli_dirty = True
-        elif arg == "--fps" and nxt:
+            initial_config["account"] = nxt; cli_dirty = True
+        elif arg in ("--fps", "--fps-limit") and nxt:
             try:
-                initial_config["fps"] = int(nxt)
-                cli_dirty = True
+                initial_config["fps"] = int(nxt); cli_dirty = True
             except ValueError:
                 pass
+        elif arg == "--quality" and nxt:
+            try:
+                initial_config["quality"] = int(nxt); cli_dirty = True
+            except ValueError:
+                pass
+        elif arg == "--preset" and nxt:
+            initial_config["preset"] = nxt; cli_dirty = True
+        elif arg == "--resolution" and nxt:
+            initial_config["resolution"] = nxt; cli_dirty = True
+        elif arg == "--stream-mode" and nxt:
+            initial_config["stream_mode"] = HostService._normalize_stream_mode(nxt); cli_dirty = True
+        elif arg == "--color-filter" and nxt:
+            initial_config["color_filter"] = nxt; cli_dirty = True
         elif arg == "--uncapped":
-            initial_config["fps"] = 0
-            cli_dirty = True
+            initial_config["fps"] = 0; initial_config["uncapped"] = True; cli_dirty = True
+        elif arg == "--no-uncapped":
+            initial_config["uncapped"] = False; cli_dirty = True
         elif arg == "--stealth":
-            initial_config["stealth_mode"] = True
-            initial_config["show_tray_icon"] = False
-            cli_dirty = True
-        elif arg == "--keep-awake":
-            initial_config["keep_awake"] = True
-            cli_dirty = True
-        elif arg == "--no-keep-awake":
-            initial_config["keep_awake"] = False
-            cli_dirty = True
-        elif arg == "--auto-wakeup" and nxt:
+            initial_config["stealth_mode"] = True; initial_config["show_tray_icon"] = False; cli_dirty = True
+        elif arg in ("--keep-awake", "--anti-sleep"):
+            initial_config["keep_awake"] = True; cli_dirty = True
+        elif arg in ("--no-keep-awake", "--no-anti-sleep"):
+            initial_config["keep_awake"] = False; cli_dirty = True
+        elif arg == "--auto-wakeup":
             initial_config["auto_wakeup"] = True
-            initial_config["auto_wakeup_time"] = nxt
+            if nxt:
+                initial_config["auto_wakeup_time"] = nxt
             cli_dirty = True
+        elif arg == "--auto-wakeup-time" and nxt:
+            initial_config["auto_wakeup_time"] = nxt; cli_dirty = True
+        elif arg == "--no-auto-wakeup":
+            initial_config["auto_wakeup"] = False; cli_dirty = True
+        elif arg in ("--auto-lock-disconnect", "--auto-lock"):
+            initial_config["auto_lock_on_disconnect"] = True; cli_dirty = True
+        elif arg == "--idle-fps-saver":
+            initial_config["idle_fps_saver"] = True; cli_dirty = True
         elif arg == "--block-input":
-            initial_config["block_input"] = True
-            cli_dirty = True
-        elif arg == "--curtain":
-            initial_config["privacy_curtain"] = True
-            cli_dirty = True
-        elif arg == "--admin":
-            initial_config["admin_elevated"] = True
-            cli_dirty = True
+            initial_config["block_input"] = True; cli_dirty = True
+        elif arg == "--no-block-input":
+            initial_config["block_input"] = False; cli_dirty = True
+        elif arg in ("--curtain", "--privacy-curtain"):
+            initial_config["privacy_curtain"] = True; cli_dirty = True
+        elif arg in ("--admin", "--require-admin"):
+            initial_config["admin_elevated"] = True; cli_dirty = True
+        elif arg == "--autostart":
+            initial_config["autostart"] = True; cli_dirty = True
+        elif arg == "--no-autostart":
+            initial_config["autostart"] = False; cli_dirty = True
+        elif arg == "--dpi-aware":
+            initial_config["dpi_aware"] = True; cli_dirty = True
+        elif arg == "--no-dpi-aware":
+            initial_config["dpi_aware"] = False; cli_dirty = True
+        elif arg == "--auto-update":
+            initial_config["auto_update"] = True; cli_dirty = True
+        elif arg == "--no-auto-update":
+            initial_config["auto_update"] = False; cli_dirty = True
+        elif arg == "--virtual-audio":
+            initial_config["virtual_audio"] = True; cli_dirty = True
+        elif arg == "--no-virtual-audio":
+            initial_config["virtual_audio"] = False; cli_dirty = True
+        elif arg == "--image-clipboard":
+            initial_config["image_clipboard"] = True; cli_dirty = True
+        elif arg == "--no-image-clipboard":
+            initial_config["image_clipboard"] = False; cli_dirty = True
+        elif arg == "--service":
+            initial_config["service_mode"] = True; cli_dirty = True
     if cli_dirty:
         try:
             with open(cfg_file, "w", encoding="utf-8") as f:
@@ -3107,8 +3292,11 @@ def main():
             except Exception:
                 pass
 
+    if "--system-worker" in sys.argv:
+        run_service_headless(config_override_path=cfg_file, is_system_worker=True)
+        return
+
     # Chế độ headless cho background daemon / Windows service
-    # Chạy headless khi có cờ CLI chỉ định (--headless, --service-headless, --service, --service-mode)
     if (
         (
             "--headless" in sys.argv or
@@ -3119,7 +3307,7 @@ def main():
         "--gui" not in sys.argv and
         "--window" not in sys.argv
     ):
-        run_service_headless()
+        run_service_headless(config_override_path=cfg_file, is_system_worker=False)
         return
 
     if "--version" in sys.argv or "-v" in sys.argv:

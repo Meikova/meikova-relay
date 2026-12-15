@@ -110,3 +110,36 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 ### Các phần còn tồn đọng & Cảnh báo kỹ thuật
 - Các thay đổi hiện đang ở trạng thái working tree chưa commit/bump version/tạo tag phát hành (chờ lệnh commit `[build]` hoặc bump & release phiên bản `v1.8.0`/`v2.0.0` từ người dùng).
 - Khi deploy trên Render hoặc Docker, cần cấu hình `CF_TURN_TOKEN_ID` + `CF_TURN_API_TOKEN` (Cloudflare Calls TURN) để tối đa hóa tỷ lệ xuyên NAT CGNAT/4G độ trễ thấp tại Việt Nam.
+
+
+## 8. Phiên Nâng Cấp Toàn Diện Parity Mọi Tùy Chọn, Sửa Lỗi Độ Rộng Option Box & Windows Lock Screen (Winlogon / SYSTEM Service)
+
+### Mục tiêu hoàn thành
+1. **Wave 1 (UI Option Box Width & Web Client Protocol Parity):**
+   - Khắc phục triệt để lỗi hộp tùy chọn dài ngắn không đều trong `#moreToolsMenuDropdown` (`#deckAdminGroup` dùng `display: flex; flex-direction: column; width: 100%`, chuẩn hóa `.quality-menu-item`, `.power-menu-item`, `.deck-mode-item`, `.tools-menu`, `.shortcuts-menu`, `.snippets-menu`).
+   - Sửa `#btnDropdownUnlockWorkstation` gửi đúng `{ type: 'unlock_workstation', password }`, thêm xử lý `unlock_workstation_response`, `WINLOGON_SYSTEM_REQUIRED`, `secure_desktop_locked` + banner `#secureDesktopBanner` và huy hiệu 3 trạng thái `SYSTEM: FULL` / `ADMIN: ACTIVE` / `STANDARD USER`.
+   - Đồng bộ đủ 12 preset chất lượng, sửa `stream_mode_applied`, `host_config_response`, `file_search_request/response`, `wake_on_lan_request/response`, `auto_wakeup_response`, `.btn-delete-device`, `consumeFpsLimitToken`, `hasExplicitFpsOverride`, Terminal `Ctrl+C` + `terminal_resize`, và các trường còn thiếu trong `#dlAdvancedConfigPanel` & `#modalRemoteHostConfig`.
+2. **Wave 2 (Media Pipeline, Codec Preset & Desktop Boundary Capture):**
+   - Thêm `set_encoding_profile(bitrate_kbps, target_fps, qmin, qmax)` với `ctx.time_base` động trong `host_agent/video_encoder.py`.
+   - Tách độc lập `custom_resolution_lock` khỏi `client_connected`/`sync_display_profile`, sửa `DEVMODEW` (`dmSize = 220`), thêm Pillow `.convert("L")` grayscale fallback, sửa `continuous_cfr` stale delta, kích hoạt `idle_fps_saver` thực sự, `keep_awake_permanent`, `power_action: sleep`, `clipboard_pull` ảnh/tệp.
+   - Kiểm tra desktop mỗi khung hình bằng `OpenInputDesktop` + `GetUserObjectInformationW(UOI_NAME)`, bypass DXGI khi chuyển sang `Winlogon`/UAC, làm mới `DC` và xóa bộ đệm delta/keyframe, báo `secure_desktop_locked` nếu `ERROR_ACCESS_DENIED (5)`.
+3. **Wave 3 (Windows SCM `NT AUTHORITY\SYSTEM` Service, Winlogon PIN Unlock, Host GUI & Installers):**
+   - Tạo mới `host_agent/windows_service.py` (SCM thuần `ctypes` + Session-0 -> Session-1 `SYSTEM` broker với anonymous inheritable Kernel Event cho `SendSAS(False)`), khai báo `--hidden-import host_agent.windows_service` trong `scripts/build.py`.
+   - Thêm `_Win32DesktopInputWorker` đồng bộ `SetThreadDesktop` trước `SendInput` và `unlock_workstation_with_status` dùng SAS Event + `LockApp` Space + hardware scancode (`VkKeyScanW`) trong `host_agent/input_injector.py`.
+   - Nâng cấp `deployment_manager.py` (`sync_config_to_program_data`, `sc.exe config` tránh lỗi 1073, `obj= LocalSystem`, `sc.exe failure`), `auto_updater.py` (exit code 42 cho `--system-worker`), `windows_engine.py` (`<WakeToRun>true</WakeToRun>`), `gui_agent.py`/`gui_view.html` (31 khóa CLI/config & live IPC), và `relay-server/server.js` (`perm_pin`, `setup.bat`, `setup-linux.sh`/`setup-macos.sh`).
+4. **Wave 4 (Linux X11 Curtain, WebRTC Visual Parity & Advanced Tunnel Controls):**
+   - Thêm cửa sổ đen fullscreen topmost `tkinter` cho Linux X11 trong `host_agent/privacy_curtain.py`.
+   - Đồng bộ bộ lọc màu, PiP và ghi hình cho `#remoteVideo` (WebRTC) cùng điều khiển nâng cao trong `#modalTunnel` (Restart, Protocol, Edge IP, Named Tunnel).
+5. **Wave 5 (Đồng bộ tài nguyên tĩnh & Kiểm thử tự động):**
+   - Đồng bộ trọn bộ `web-client/` -> `relay-server/public/` và đóng gói `relay-server/agent-package.zip`.
+   - Bổ sung bộ test `tests/test_all_options_parity.py` (9 kịch bản mới bao phủ toàn bộ 5 Wave).
+
+### Lệnh kiểm tra đã chạy & Exit Code
+- `node --check relay-server/server.js` -> **Exit Code 0**.
+- `node --check relay-server/public/js/app.js` -> **Exit Code 0**.
+- `node --check relay-server/public/js/i18n.js` -> **Exit Code 0**.
+- `.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 330 tests in 89.664s — OK (skipped=1)**, **Exit Code 0**.
+
+### Các phần còn tồn đọng & Cảnh báo kỹ thuật
+- Các thay đổi của 5 Wave hiện đang nằm trên working tree (`main`), chưa nâng version, chưa commit/push `[build] [release]` (chờ xác nhận từ người dùng).
+- Để thao tác trực tiếp trên Windows Lock Screen (`Winlogon`) và UAC ở máy trạm thực tế, Host cần được cài đặt chạy ở chế độ Windows Service (`LocalSystem`) qua nút nâng quyền hoặc `setup.bat` với `service=1` / `admin=1` (huy hiệu hiển thị `SYSTEM: FULL`).

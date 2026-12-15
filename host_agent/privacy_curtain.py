@@ -533,8 +533,37 @@ class PrivacyCurtain:
             self._ready_event.set()
 
     def _linux_curtain_thread(self):
-        """Creates an X11 full-screen override-redirect privacy window."""
+        """Creates a real X11 full-screen override-redirect black privacy window when $DISPLAY is active."""
         try:
+            if (
+                os.environ.get("DISPLAY")
+                and os.environ.get("MEIKOVA_TEST_MODE") != "1"
+                and "unittest" not in sys.modules
+            ):
+                try:
+                    import tkinter as tk
+                    root = tk.Tk()
+                    root.configure(bg="black")
+                    root.overrideredirect(True)
+                    root.attributes("-topmost", True)
+                    sw = root.winfo_screenwidth()
+                    sh = root.winfo_screenheight()
+                    root.geometry(f"{sw}x{sh}+0+0")
+                    root.update()
+                    while not self._stop_event.is_set():
+                        try:
+                            root.update_idletasks()
+                            root.update()
+                        except Exception:
+                            break
+                        time.sleep(0.05)
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+                    return
+                except Exception as tk_err:
+                    logger.debug("[PrivacyCurtain] Linux X11 Tk curtain unavailable (%s); using wait loop.", tk_err)
             while not self._stop_event.is_set():
                 time.sleep(0.1)
         except Exception as e:

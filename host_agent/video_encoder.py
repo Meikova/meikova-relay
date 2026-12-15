@@ -170,11 +170,17 @@ class AdaptiveVideoEncoder:
         prefer_vp8: bool = True,
         bitrate_kbps: int = 5000,
         prefer_hevc: bool = False,
+        target_fps: int = 60,
+        qmin: int = 14,
+        qmax: int = 30,
     ):
         self.prefer_h264 = bool(prefer_h264)
         self.prefer_vp8 = bool(prefer_vp8)
         self.prefer_hevc = bool(prefer_hevc)
         self.bitrate_kbps = max(500, min(30000, int(bitrate_kbps or 5000)))
+        self.target_fps = max(15, min(240, int(target_fps or 60)))
+        self.qmin = max(6, min(36, int(qmin or 14)))
+        self.qmax = max(self.qmin + 4, min(46, int(qmax or 30)))
         self._lock = threading.Lock()
         self._ctx = None
         self._codec_name: str = ""
@@ -204,6 +210,21 @@ class AdaptiveVideoEncoder:
     def request_keyframe(self):
         with self._lock:
             self._force_keyframe = True
+
+    def set_encoding_profile(self, bitrate_kbps: int, target_fps: int = 60, qmin: int = 14, qmax: int = 30):
+        """Updates bitrate, dynamic time_base FPS, and preset quantizer bounds."""
+        new_fps = max(15, min(240, int(target_fps or 60)))
+        new_qmin = max(6, min(36, int(qmin or 14)))
+        new_qmax = max(new_qmin + 4, min(46, int(qmax or 30)))
+        with self._lock:
+            changed = (abs(new_fps - self.target_fps) >= 15) or (new_qmin != self.qmin) or (new_qmax != self.qmax)
+            self.target_fps = new_fps
+            self.qmin = new_qmin
+            self.qmax = new_qmax
+            if changed and self._ctx is not None:
+                self._close_ctx_locked()
+                self._force_keyframe = True
+        self.set_bitrate_kbps(bitrate_kbps)
 
     def set_bitrate_kbps(self, bitrate_kbps: int):
         target = max(500, min(30000, int(bitrate_kbps or 5000)))
@@ -310,7 +331,7 @@ class AdaptiveVideoEncoder:
                     "tune": "zerolatency",
                     "profile": "high",
                     "rc-lookahead": "0",
-                    "qpmax": "32",
+                    "qpmax": str(self.qmax),
                     "maxrate": f"{int(self.bitrate_kbps * 1.25)}k",
                     "bufsize": f"{max(2000, self.bitrate_kbps)}k",
                 }))
@@ -364,13 +385,13 @@ class AdaptiveVideoEncoder:
                 try:
                     ctx.rc_max_rate = int(self.bitrate_kbps * 1250)
                     ctx.rc_buffer_size = max(450_000, int((self.bitrate_kbps * 1000) // 2))
-                    ctx.qmax = 30
-                    ctx.qmin = 14
+                    ctx.qmax = self.qmax
+                    ctx.qmin = self.qmin
                 except Exception:
                     pass
-                ctx.gop_size = 120
+                ctx.gop_size = max(60, self.target_fps * 2)
                 ctx.max_b_frames = 0
-                ctx.time_base = Fraction(1, 60)
+                ctx.time_base = Fraction(1, max(30, min(240, self.target_fps)))
                 if cname in ("libx264", "libvpx"):
                     try:
                         ctx.thread_count = 4

@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.8.7';
+let APP_VERSION = '1.9.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -1625,8 +1625,10 @@ const server = http.createServer(async (req, res) => {
       const userIdParam = targetUrl.searchParams.get('userId') || targetUrl.searchParams.get('user_id') || (currentSession ? currentSession.id : '');
       const relayWs = targetUrl.searchParams.get('relay') || origin.replace(/^http/, 'ws');
       const deviceName = targetUrl.searchParams.get('name') || targetUrl.searchParams.get('deviceName') || targetUrl.searchParams.get('device_name') || '';
-      const roomId = targetUrl.searchParams.get('room') || targetUrl.searchParams.get('roomId') || targetUrl.searchParams.get('room_id') || '';
-      const pin = targetUrl.searchParams.get('pin') || '';
+      const sanitizeToken = (val, maxLen = 64) => String(val || '').replace(/[^A-Za-z0-9._:@/-]/g, '').slice(0, maxLen);
+      const roomId = sanitizeToken(targetUrl.searchParams.get('room') || targetUrl.searchParams.get('roomId') || targetUrl.searchParams.get('room_id') || '', 48);
+      const pin = sanitizeToken(targetUrl.searchParams.get('pin') || '', 32);
+      const permPin = sanitizeToken(targetUrl.searchParams.get('permPin') || targetUrl.searchParams.get('perm_pin') || '', 32);
 
       let fps = 0;
       if (targetUrl.searchParams.has('fps')) {
@@ -1680,7 +1682,8 @@ const server = http.createServer(async (req, res) => {
         user_id: userIdParam,
         device_name: deviceName,
         room_id: roomId,
-        pin: pin,
+        pin: permPin || pin,
+        perm_pin: permPin,
         fps: fps,
         quality: quality,
         preset: preset,
@@ -1718,6 +1721,7 @@ const server = http.createServer(async (req, res) => {
         device_name: cfg.device_name || 'Workstation',
         room_id: cfg.room_id || `RD-${crypto.randomInt(1000, 10000)}`,
         pin: cfg.pin || String(crypto.randomInt(100000, 1000000)),
+        perm_pin: cfg.perm_pin || '',
         fps: cfg.fps,
         quality: cfg.quality,
         preset: cfg.preset,
@@ -1910,6 +1914,7 @@ echo   "user_id": "${cfg.user_id}",
 echo   "device_name": "%CONF_NAME%",
 echo   "room_id": "%CONF_ROOM%",
 echo   "pin": "%CONF_PIN%",
+echo   "perm_pin": "${cfg.perm_pin}",
 echo   "fps": ${cfg.fps},
 echo   "quality": ${cfg.quality},
 echo   "preset": "${cfg.preset}",
@@ -1940,16 +1945,34 @@ echo }
 
 if not "%~1"=="" (
     echo [*] Ghi de tham so tu dong lenh CLI: %*
-    powershell -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $a = @($args); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; $c | ConvertTo-Json -Depth 5 | Set-Content 'config.json' -Encoding UTF8" %*
+    powershell -ExecutionPolicy Bypass -Command "$c = Get-Content 'config.json' -Raw | ConvertFrom-Json; $a = @($args); for ($i=0; $i -lt $a.Count; $i++) { $k = $a[$i]; if (($k -eq '--fps' -or $k -eq '--fps-limit') -and ($i+1) -lt $a.Count) { $c.fps = [int]$a[++$i] } elseif ($k -eq '--quality' -and ($i+1) -lt $a.Count) { $c.quality = [int]$a[++$i] } elseif (($k -eq '--room' -or $k -eq '--room-id') -and ($i+1) -lt $a.Count) { $c.room_id = $a[++$i] } elseif ($k -eq '--pin' -and ($i+1) -lt $a.Count) { $c.pin = $a[++$i] } elseif ($k -eq '--perm-pin' -and ($i+1) -lt $a.Count) { $p = $a[++$i]; $c.perm_pin = $p; $c.pin = $p } elseif (($k -eq '--name' -or $k -eq '--device-name') -and ($i+1) -lt $a.Count) { $c.device_name = $a[++$i] } elseif ($k -eq '--preset' -and ($i+1) -lt $a.Count) { $c.preset = $a[++$i] } elseif ($k -eq '--stream-mode' -and ($i+1) -lt $a.Count) { $c.stream_mode = $a[++$i] } elseif ($k -eq '--resolution' -and ($i+1) -lt $a.Count) { $c.resolution = $a[++$i] } elseif ($k -eq '--color-filter' -and ($i+1) -lt $a.Count) { $c.color_filter = $a[++$i] } elseif ($k -eq '--uncapped') { $c.uncapped = $true } elseif ($k -eq '--no-uncapped') { $c.uncapped = $false } elseif ($k -eq '--dpi-aware') { $c.dpi_aware = $true } elseif ($k -eq '--no-dpi-aware') { $c.dpi_aware = $false } elseif ($k -eq '--keep-awake' -or $k -eq '--anti-sleep') { $c.keep_awake = $true } elseif ($k -eq '--no-keep-awake' -or $k -eq '--no-anti-sleep') { $c.keep_awake = $false } elseif ($k -eq '--auto-wakeup') { $c.auto_wakeup = $true } elseif ($k -eq '--no-auto-wakeup') { $c.auto_wakeup = $false } elseif ($k -eq '--auto-wakeup-time' -and ($i+1) -lt $a.Count) { $c.auto_wakeup_time = $a[++$i] } elseif ($k -eq '--auto-lock-disconnect' -or $k -eq '--auto-lock') { $c.auto_lock_on_disconnect = $true } elseif ($k -eq '--idle-fps-saver') { $c.idle_fps_saver = $true } elseif ($k -eq '--block-input') { $c.block_input = $true } elseif ($k -eq '--no-block-input') { $c.block_input = $false } elseif ($k -eq '--curtain' -or $k -eq '--privacy-curtain') { $c.privacy_curtain = $true } elseif ($k -eq '--stealth') { $c.stealth_mode = $true } elseif ($k -eq '--service') { $c.service_mode = $true } elseif ($k -eq '--admin' -or $k -eq '--require-admin') { $c.admin_elevated = $true } elseif ($k -eq '--autostart') { $c.autostart = $true } elseif ($k -eq '--no-autostart') { $c.autostart = $false } elseif ($k -eq '--auto-update') { $c.auto_update = $true } elseif ($k -eq '--no-auto-update') { $c.auto_update = $false } elseif ($k -eq '--virtual-audio') { $c.virtual_audio = $true } elseif ($k -eq '--no-virtual-audio') { $c.virtual_audio = $false } elseif ($k -eq '--image-clipboard') { $c.image_clipboard = $true } elseif ($k -eq '--no-image-clipboard') { $c.image_clipboard = $false } elseif ($k -eq '--headless') { $c.headless = $true } elseif ($k -eq '--gui') { $c.headless = $false } }; $c | ConvertTo-Json -Depth 5 | Set-Content 'config.json' -Encoding UTF8" %*
 )
+
+for /f "usebackq delims=" %%V in (\`powershell -ExecutionPolicy Bypass -Command "(Get-Content 'config.json' -Raw | ConvertFrom-Json).autostart"\`) do set "FINAL_AUTOSTART=%%V"
+for /f "usebackq delims=" %%V in (\`powershell -ExecutionPolicy Bypass -Command "(Get-Content 'config.json' -Raw | ConvertFrom-Json).service_mode"\`) do set "FINAL_SERVICE=%%V"
+for /f "usebackq delims=" %%V in (\`powershell -ExecutionPolicy Bypass -Command "(Get-Content 'config.json' -Raw | ConvertFrom-Json).admin_elevated"\`) do set "FINAL_ADMIN=%%V"
 
 echo [4/4] Khoi chay tien trinh Meikova Relay Host...
 if "%USE_STANDALONE%"=="1" (
     powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 300"
-    reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "\\\"%TARGET_DIR%\\MeikovaRelayHost.exe\\\" --autostart" /f >nul 2>&1
-    powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
+    if /i "%FINAL_AUTOSTART%"=="True" (
+        reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "\\\"%TARGET_DIR%\\MeikovaRelayHost.exe\\\" --autostart" /f >nul 2>&1
+    ) else (
+        reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
+    )
+    if /i "%FINAL_SERVICE%"=="True" (
+        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin' -Verb RunAs -Wait"
+    ) else if /i "%FINAL_ADMIN%"=="True" (
+        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin' -Verb RunAs -Wait"
+    ) else (
+        powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
+    )
 ) else (
-    reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "pythonw.exe \\\"%TARGET_DIR%\\gui_agent.py\\\" --autostart" /f >nul 2>&1
+    if /i "%FINAL_AUTOSTART%"=="True" (
+        reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /t REG_SZ /d "pythonw.exe \\\"%TARGET_DIR%\\gui_agent.py\\\" --autostart" /f >nul 2>&1
+    ) else (
+        reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
+    )
     powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath 'pythonw.exe' -ArgumentList ('\"%TARGET_DIR%\\gui_agent.py\" ' + $a) -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath 'pythonw.exe' -ArgumentList '\"%TARGET_DIR%\\gui_agent.py\"' -WorkingDirectory '%TARGET_DIR%' }"
 )
 
@@ -2220,8 +2243,9 @@ echo "  MEIKOVA RELAY HOST (LINUX) READY!"
 echo "  Account: $ACCOUNT | Room ID: $CONF_ROOM | PIN: $CONF_PIN"
 echo "=============================================================="
 
-if [ -f "gui_agent.py" ] && [ -n "$DISPLAY" ] && [ "${cfg.headless}" != "true" ]; then
-    nohup python3 gui_agent.py --gui "$@" > meikova-agent.log 2>&1 &
+FINAL_HEADLESS=$(python3 -c "import json; c=json.load(open('config.json')); print('true' if (c.get('headless') or c.get('service_mode')) else 'false')" 2>/dev/null || echo "${cfg.headless}")
+if [ -f "gui_agent.py" ] && [ -n "$DISPLAY" ] && [ "$FINAL_HEADLESS" != "true" ]; then
+    nohup python3 gui_agent.py --config config.json --gui "$@" > meikova-agent.log 2>&1 &
 else
     nohup python3 host_service.py --config config.json "$@" > meikova-agent.log 2>&1 &
 fi
@@ -2391,8 +2415,9 @@ echo "  MEIKOVA RELAY HOST (macOS) READY!"
 echo "  Account: $ACCOUNT | Room ID: $CONF_ROOM | PIN: $CONF_PIN"
 echo "=============================================================="
 
-if [ -f "gui_agent.py" ] && [ "${cfg.headless}" != "true" ]; then
-    nohup python3 gui_agent.py --gui "$@" > meikova-agent.log 2>&1 &
+FINAL_HEADLESS=$(python3 -c "import json; c=json.load(open('config.json')); print('true' if (c.get('headless') or c.get('service_mode')) else 'false')" 2>/dev/null || echo "${cfg.headless}")
+if [ -f "gui_agent.py" ] && [ "$FINAL_HEADLESS" != "true" ]; then
+    nohup python3 gui_agent.py --config config.json --gui "$@" > meikova-agent.log 2>&1 &
 else
     nohup python3 host_service.py --config config.json "$@" > meikova-agent.log 2>&1 &
 fi
@@ -3014,6 +3039,8 @@ wss.on('connection', (ws, req) => {
       }
       room.hostIp = ws.clientIp;
       room.pin = pin;
+      const incomingPermPin = String(data.perm_pin || '').trim();
+      room.permPin = incomingPermPin ? incomingPermPin : (room.permPin || '');
 
       // Cleanly supersede existing host connection for same room if active
       if (room.hostWs && room.hostWs !== ws && room.hostWs.readyState === WebSocket.OPEN) {
@@ -3036,6 +3063,8 @@ wss.on('connection', (ws, req) => {
         monitors: data.monitors || [],
         machineId: hostMachineId,
         isAdmin: Boolean(data.is_admin),
+        isSystem: Boolean(data.is_system),
+        hasPermPin: Boolean(room.permPin),
         hostConfig: data.host_config || {}
       };
       DB.touchDeviceAccess(roomId, room.hostMeta).catch(() => { });
@@ -3179,7 +3208,7 @@ wss.on('connection', (ws, req) => {
       }
 
       const isRoomOnline = Boolean(room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
-      const isPinValid = isRoomOnline && (!room.pin || room.pin === pin);
+      const isPinValid = isRoomOnline && (!room.pin || room.pin === pin || (Boolean(room.permPin) && room.permPin === pin));
 
       if (!isRoomOnline || !isPinValid) {
         const strike = securityShield.recordFailedAttempt(lockoutKey);

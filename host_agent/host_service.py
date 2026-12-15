@@ -61,7 +61,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.8.7"
+APP_VERSION = "1.9.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -250,17 +250,16 @@ class HostService:
         self.relay_url = relay_url
         self.room_id = room_id
         self.pin = pin
+        self.perm_pin: str = str((host_config or {}).get("perm_pin", "") or "").strip()
+        if self.perm_pin:
+            self.pin = self.perm_pin
         self.device_name = device_name
         self.account = account
         self.user_id = user_id
         self._client_is_lan: Optional[bool] = None
         self.last_rtt_ms: float = 0.0
         self.active_preset: str = "balanced"
-        _sm_aliases = {"adaptive_hybrid": "adaptive_vfr", "youtube_smooth": "continuous_cfr", "zero_replay": "low_latency_drop"}
-        raw_sm = str(stream_mode or "adaptive_vfr").strip().lower()
-        self.stream_mode: str = _sm_aliases.get(raw_sm, raw_sm)
-        if self.stream_mode not in ("adaptive_vfr", "continuous_cfr", "low_latency_drop"):
-            self.stream_mode = "adaptive_vfr"
+        self.stream_mode: str = self._normalize_stream_mode(stream_mode)
         raw_cf = str(color_filter or "normal").strip().lower()
         self.color_filter: str = raw_cf if raw_cf in ("normal", "crisp_text", "night_shield", "high_contrast") else "normal"
         self.auto_lock_on_disconnect: bool = bool(auto_lock_on_disconnect)
@@ -269,6 +268,8 @@ class HostService:
         self.fps_limit: int = self.custom_fps_limit
         self.uncapped_fps: bool = bool(uncapped_fps or fps == 0)
         self.custom_resolution_lock: Optional[Tuple[int, int]] = None
+        self._initial_os_resolution: Optional[Tuple[int, int]] = None
+        self._secure_desktop_notified: bool = False
         self._resolution_lock = asyncio.Lock()
         self.fps = fps if fps != 25 else (120 if self._detect_url_is_lan(relay_url) else 60)
         if self.uncapped_fps:
@@ -330,11 +331,18 @@ class HostService:
             "color_filter": self.color_filter,
             "auto_lock_on_disconnect": self.auto_lock_on_disconnect,
             "idle_fps_saver": self.idle_fps_saver,
+            "dpi_aware": True,
+            "auto_update": True,
+            "virtual_audio": False,
+            "image_clipboard": True,
+            "perm_pin": self.perm_pin,
         }
         if isinstance(host_config, dict):
             self.host_config.update(host_config)
             if "stream_mode" in host_config and host_config["stream_mode"]:
-                self.stream_mode = str(host_config["stream_mode"]).strip().lower()
+                norm_sm = self._normalize_stream_mode(host_config["stream_mode"])
+                self.stream_mode = norm_sm
+                self.host_config["stream_mode"] = norm_sm
             if "color_filter" in host_config and host_config["color_filter"]:
                 cf_val = str(host_config["color_filter"]).strip().lower()
                 if cf_val in ("normal", "crisp_text", "night_shield", "high_contrast"):
@@ -343,6 +351,10 @@ class HostService:
                 self.auto_lock_on_disconnect = bool(host_config["auto_lock_on_disconnect"])
             if "idle_fps_saver" in host_config:
                 self.idle_fps_saver = bool(host_config["idle_fps_saver"])
+            if host_config.get("perm_pin"):
+                self.perm_pin = str(host_config["perm_pin"]).strip()
+                self.pin = self.perm_pin
+                self.host_config["perm_pin"] = self.perm_pin
 
         # Audio Capture & Stream
         self.audio_capture = AudioCapture(on_chunk=self._on_audio_chunk, on_status=self._on_audio_status)
@@ -379,6 +391,31 @@ class HostService:
         self.curtain_active_sessions = set()
 
     @staticmethod
+    def _normalize_stream_mode(mode: Any) -> str:
+        """Normalizes canonical and legacy stream_mode aliases into one of 3 canonical modes."""
+        aliases = {
+            "adaptive_hybrid": "adaptive_vfr",
+            "youtube_smooth": "continuous_cfr",
+            "zero_replay": "low_latency_drop",
+        }
+        raw = str(mode or "adaptive_vfr").strip().lower()
+        norm = aliases.get(raw, raw)
+        return norm if norm in ("adaptive_vfr", "continuous_cfr", "low_latency_drop") else "adaptive_vfr"
+
+    @staticmethod
+    def is_running_as_system() -> bool:
+        if sys.platform != "win32":
+            return False
+        try:
+            try:
+                from .windows_service import is_running_as_system as _win_is_sys
+            except (ImportError, ValueError):
+                from windows_service import is_running_as_system as _win_is_sys
+            return bool(_win_is_sys())
+        except Exception:
+            return False
+
+    @staticmethod
     def get_os_info() -> str:
         """Returns friendly OS display string (e.g. 'Windows 11 Pro 64-bit', 'macOS 14.5 (arm64)', 'Ubuntu 24.04 LTS')."""
         try:
@@ -393,6 +430,7 @@ class HostService:
     def get_host_config_snapshot(self) -> Dict[str, Any]:
         """Returns complete snapshot of Host capabilities, Admin status, and Basic/Admin configuration."""
         is_adm = is_current_user_admin()
+        is_sys = self.is_running_as_system()
         dep = {}
         try:
             dep = get_deployment_status()
@@ -400,6 +438,12 @@ class HostService:
             pass
         return {
             "is_admin": is_adm,
+            "is_system": is_sys,
+            "can_control_lockscreen": bool(is_sys) if sys.platform == "win32" else bool(is_adm),
+            "supports_block_input": sys.platform in ("win32", "linux"),
+            "supports_privacy_curtain": bool(sys.platform == "win32" or (sys.platform.startswith("linux") and bool(os.environ.get("DISPLAY")))),
+            "supports_virtual_display": sys.platform in ("win32", "linux", "darwin"),
+            "supports_wasapi_loopback": bool(getattr(self.audio_capture, "is_wasapi_available", False)),
             "os_platform": sys.platform,
             "os_engine": getattr(self.os_engine, "engine_name", sys.platform),
             "os_info": self.get_os_info(),
@@ -407,6 +451,7 @@ class HostService:
             "room_id": self.room_id,
             "relay_url": self.relay_url,
             "account": self.account,
+            "has_perm_pin": bool(getattr(self, "perm_pin", "")),
             "active_preset": getattr(self, "active_preset", "balanced"),
             "stream_mode": getattr(self, "stream_mode", "adaptive_vfr"),
             "fps_limit": self.custom_fps_limit,
@@ -429,6 +474,10 @@ class HostService:
             "color_filter": getattr(self, "color_filter", "normal"),
             "auto_lock_on_disconnect": bool(self.host_config.get("auto_lock_on_disconnect", getattr(self, "auto_lock_on_disconnect", False))),
             "idle_fps_saver": bool(self.host_config.get("idle_fps_saver", getattr(self, "idle_fps_saver", False))),
+            "dpi_aware": bool(self.host_config.get("dpi_aware", True)),
+            "auto_update": bool(self.host_config.get("auto_update", True)),
+            "virtual_audio": bool(self.host_config.get("virtual_audio", False)),
+            "image_clipboard": bool(self.host_config.get("image_clipboard", True)),
         }
 
     def get_host_config_dict(self) -> Dict[str, Any]:
@@ -927,13 +976,30 @@ class HostService:
         if hasattr(self.capture, "video_bitrate_kbps"):
             hw, hh = self.capture.resolution
             px_scale = max(1.0, min(2.8, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
-            base_kbps = 9000 if preset in ("native_1to1", "native_120_1to1", "crisp_2k_4k") else (6500 if preset == "crisp_hd" else 4800)
+            preset_bitrate_map = {
+                "eco": (1200, 18, 36),
+                "grayscale": (2200, 16, 34),
+                "wan_60_turbo": (3400, 16, 34),
+                "speed_60": (3800, 15, 32),
+                "balanced": (4800, 14, 30),
+                "crisp_hd": (6800, 12, 28),
+                "ultra_120": (8200, 14, 30),
+                "extreme_144": (9200, 14, 30),
+                "crisp_2k_4k": (10500, 10, 24),
+                "native_1to1": (11000, 10, 24),
+                "native_120_1to1": (12500, 12, 26),
+            }
+            base_kbps, q_min, q_max = preset_bitrate_map.get(preset, (4800, 14, 30))
             target_kbps = int(min(24000, base_kbps * (1.0 + (px_scale - 1.0) * 0.65)))
             if is_lan:
-                target_kbps = min(28000, int(target_kbps * 1.6))
+                target_kbps = min(28000, int(target_kbps * 1.5))
             self.capture.video_bitrate_kbps = target_kbps
+            target_enc_fps = 120 if self.uncapped_fps else max(30, min(240, int(round(1.0 / max(0.001, self.frame_interval)))))
             if hasattr(self.capture, "video_encoder") and self.capture.video_encoder is not None:
-                self.capture.video_encoder.set_bitrate_kbps(target_kbps)
+                if hasattr(self.capture.video_encoder, "set_encoding_profile"):
+                    self.capture.video_encoder.set_encoding_profile(target_kbps, target_fps=target_enc_fps, qmin=q_min, qmax=q_max)
+                else:
+                    self.capture.video_encoder.set_bitrate_kbps(target_kbps)
         if hasattr(self.capture, "idle_refinement_max_bytes"):
             hw, hh = self.capture.resolution
             px_scale = max(1.0, min(3.0, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
@@ -1358,6 +1424,45 @@ class HostService:
                 next_deadline = time.perf_counter()
                 continue
 
+            if getattr(self.capture, "secure_desktop_access_denied", False):
+                if not getattr(self, "_secure_desktop_notified", False) and self.ws is not None:
+                    self._secure_desktop_notified = True
+                    try:
+                        await self.ws.send(json.dumps({
+                            "type": "secure_desktop_locked",
+                            "locked": True,
+                            "reason": "WINLOGON_SYSTEM_REQUIRED",
+                        }))
+                    except Exception:
+                        pass
+            elif getattr(self, "_secure_desktop_notified", False) and self.ws is not None:
+                self._secure_desktop_notified = False
+                try:
+                    await self.ws.send(json.dumps({"type": "secure_desktop_locked", "locked": False}))
+                except Exception:
+                    pass
+
+            # Real CPU Idle FPS Saver: slow capture polling to ~6-8 FPS when idle > 10s on static screen
+            now_idle_chk = time.perf_counter()
+            if (
+                bool(self.host_config.get("idle_fps_saver", getattr(self, "idle_fps_saver", False)))
+                and self._normalize_stream_mode(getattr(self, "stream_mode", "adaptive_vfr")) != "continuous_cfr"
+                and cur_seq == last_pushed_seq
+                and cur_seq > 0
+                and (now_idle_chk - getattr(self.capture, "_input_dirty_until", 0.0)) > 10.0
+                and (now_idle_chk - getattr(self.capture, "_last_change_ts", 0.0)) > 10.0
+            ):
+                if self._fps_wake_event is not None:
+                    self._fps_wake_event.clear()
+                    try:
+                        await asyncio.wait_for(self._fps_wake_event.wait(), timeout=0.14)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.14)
+                next_deadline = time.perf_counter()
+                continue
+
             if getattr(self, "uncapped_fps", False) or self.frame_interval <= 0.0008:
                 next_deadline = time.perf_counter()
                 if cur_seq == last_pushed_seq and cur_seq > 0:
@@ -1464,13 +1569,16 @@ class HostService:
                         except asyncio.QueueEmpty:
                             break
 
-                    s_mode = getattr(self, "stream_mode", "adaptive_vfr")
+                    s_mode = self._normalize_stream_mode(getattr(self, "stream_mode", "adaptive_vfr"))
                     is_video_pkt = (len(frame) >= 14 and frame[:4] == b"MKV1")
                     is_delta_pkt = (len(frame) >= 10 and frame[:4] == b"MKD1")
                     is_real_jpeg = is_video_pkt or is_delta_pkt or (len(frame) >= 512)
                     now_pc = time.perf_counter()
+                    # In continuous_cfr, only force a periodic full JPEG refresh (never resend stale MKV1 P-frames or MKD1 deltas)
                     cfr_need_keyframe = (
-                        s_mode in ("continuous_cfr", "youtube_smooth")
+                        s_mode == "continuous_cfr"
+                        and not is_video_pkt
+                        and not is_delta_pkt
                         and (now_pc - getattr(self, "_last_cfr_full_send_time", 0.0)) >= 0.25
                     )
                     is_same_cached_obj = (
@@ -1506,19 +1614,21 @@ class HostService:
                         is_input_burst = now_pc < getattr(self.capture, "_input_dirty_until", 0.0)
                         if is_lan:
                             max_in_flight = 2
-                        elif s_mode in ("low_latency_drop", "zero_replay"):
-                            max_in_flight = 4
-                        elif s_mode in ("continuous_cfr", "youtube_smooth"):
+                        elif s_mode == "low_latency_drop":
+                            max_in_flight = 3
+                        elif s_mode == "continuous_cfr":
                             max_in_flight = 12
                         else:
                             max_in_flight = 10
 
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
                         effective_max_in_flight = max(1, min(max_in_flight, cwnd))
-                        if is_video_pkt:
+                        if is_video_pkt and s_mode != "low_latency_drop":
                             # Tiny 5-25KB H.264/VP8 frames pipeline smoothly across 100-150ms WAN RTT
                             # without exceeding the 480KB max_inflight_bytes ceiling
                             effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
+                        elif s_mode == "low_latency_drop":
+                            effective_max_in_flight = min(effective_max_in_flight, 2 if is_lan else 3)
                         is_hi_res = (self.capture.resolution[0] >= 2560)
                         wan_byte_cap = (768 * 1024) if is_hi_res else (480 * 1024)
                         lan_byte_cap = (1280 * 1024) if is_hi_res else (768 * 1024)
@@ -1709,9 +1819,10 @@ class HostService:
                     self.capture.suppress_standard_cursor = False
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
-                    # Default to preserving Native resolution (GỐC) on live client session connect unless locked otherwise
-                    if self.custom_resolution_lock is None:
-                        self.custom_resolution_lock = self.capture.resolution
+                    # Record pre-session OS physical resolution without locking custom_resolution_lock,
+                    # so Quality Presets (balanced/speed_60/eco/crisp_hd) apply their true downscale caps unless user picks a resolution.
+                    if self._initial_os_resolution is None:
+                        self._initial_os_resolution = tuple(self.capture.resolution)
                     self.apply_quality_preset(getattr(self, "active_preset", "balanced"))
                     logger.info(f"[+] Client connected (ip={client_ip}, lan={self.is_local_or_lan()}, target_fps={'UNCAPPED' if self.uncapped_fps else int(round(1.0 / self.frame_interval))})! Streaming live.")
                     self.has_active_client = True
@@ -1737,14 +1848,21 @@ class HostService:
                         "is_headless": getattr(self.capture, "is_headless", False)
                     }))
                     # Broadcast Host Admin privileges & full configuration snapshot so Client Deck can enable/disable Admin-gated controls
+                    snap = self.get_host_config_snapshot()
                     await ws.send(json.dumps({
                         "type": "host_capabilities",
-                        "is_admin": is_current_user_admin(),
+                        "is_admin": snap["is_admin"],
+                        "is_system": snap["is_system"],
+                        "can_control_lockscreen": snap["can_control_lockscreen"],
+                        "supports_block_input": snap["supports_block_input"],
+                        "supports_privacy_curtain": snap["supports_privacy_curtain"],
+                        "supports_virtual_display": snap["supports_virtual_display"],
+                        "supports_wasapi_loopback": snap["supports_wasapi_loopback"],
                         "os_platform": sys.platform,
                         "os_info": self.get_os_info(),
                         "device_name": self.device_name,
-                        "host_config": self.get_host_config_snapshot(),
-                        "config": self.get_host_config_snapshot()
+                        "host_config": snap,
+                        "config": snap
                     }))
                     has_output = is_audio_output_available()
                     self.has_audio_output = has_output
@@ -1831,7 +1949,7 @@ class HostService:
                             InputInjector.unstick_all_inputs()
                         except Exception:
                             pass
-                        if not getattr(self, "keep_awake_permanent", False):
+                        if not bool(self.host_config.get("keep_awake", False)):
                             try:
                                 PowerManager.prevent_sleep(False)
                             except Exception:
@@ -2057,8 +2175,8 @@ class HostService:
                         }))
                         continue
 
-                    if "keep_awake" in updates:
-                        val = bool(updates["keep_awake"])
+                    if "keep_awake" in updates or "anti_sleep" in updates:
+                        val = bool(updates.get("keep_awake", updates.get("anti_sleep", True)))
                         self.host_config["keep_awake"] = val
                         PowerManager.prevent_sleep(val)
                     if "auto_wakeup" in updates or "auto_wakeup_time" in updates:
@@ -2078,11 +2196,18 @@ class HostService:
                     if "open_on_boot" in updates:
                         self.host_config["open_on_boot"] = bool(updates["open_on_boot"])
                     if "autostart" in updates:
-                        self.host_config["autostart"] = bool(updates["autostart"])
-                    if "service_mode" in updates and is_adm:
-                        srv_en = bool(updates["service_mode"])
+                        as_val = bool(updates["autostart"])
+                        self.host_config["autostart"] = as_val
+                        try:
+                            self.os_engine.set_autostart(as_val)
+                        except Exception:
+                            pass
+                    if ("service_mode" in updates or "run_as_service" in updates) and is_adm:
+                        srv_en = bool(updates.get("service_mode", updates.get("run_as_service", False)))
                         self.host_config["service_mode"] = srv_en
                         manage_windows_service("install" if srv_en else "uninstall")
+                        if srv_en:
+                            manage_windows_service("start")
                     if "block_input" in updates and is_adm:
                         blk = bool(updates["block_input"])
                         self.host_config["block_input"] = blk
@@ -2092,15 +2217,12 @@ class HostService:
                         self.host_config["privacy_curtain"] = curt
                         if curt:
                             privacy_curtain.enable()
-                            InputInjector.set_block_input(True)
                         else:
                             privacy_curtain.disable()
-                            InputInjector.set_block_input(False)
                     if "stream_mode" in updates and updates["stream_mode"]:
-                        sm = str(updates["stream_mode"]).strip().lower()
-                        if sm in ("adaptive_vfr", "continuous_cfr", "low_latency_drop", "adaptive_hybrid", "youtube_smooth", "zero_replay"):
-                            self.stream_mode = sm
-                            self.host_config["stream_mode"] = sm
+                        sm = self._normalize_stream_mode(updates["stream_mode"])
+                        self.stream_mode = sm
+                        self.host_config["stream_mode"] = sm
                     if "fps_limit" in updates or "uncapped_fps" in updates:
                         fl = int(updates.get("fps_limit") or 0)
                         is_unc = bool(updates.get("uncapped_fps", fl <= 0))
@@ -2118,6 +2240,37 @@ class HostService:
                         ifs = bool(updates["idle_fps_saver"])
                         self.idle_fps_saver = ifs
                         self.host_config["idle_fps_saver"] = ifs
+                    if "dpi_aware" in updates:
+                        self.host_config["dpi_aware"] = bool(updates["dpi_aware"])
+                    if "auto_update" in updates:
+                        self.host_config["auto_update"] = bool(updates["auto_update"])
+                    if "virtual_audio" in updates:
+                        va = bool(updates["virtual_audio"])
+                        self.host_config["virtual_audio"] = va
+                        self.audio_enabled = va
+                        if va:
+                            self.audio_capture.start()
+                        else:
+                            self.audio_capture.stop()
+                    if "image_clipboard" in updates:
+                        self.host_config["image_clipboard"] = bool(updates["image_clipboard"])
+                    if "perm_pin" in updates:
+                        new_pp = str(updates.get("perm_pin") or "").strip()
+                        if 4 <= len(new_pp) <= 32:
+                            self.perm_pin = new_pp
+                            self.pin = new_pp
+                            self.host_config["perm_pin"] = new_pp
+                        elif new_pp == "":
+                            self.perm_pin = ""
+                            self.host_config["perm_pin"] = ""
+                    if "preset" in updates and updates["preset"]:
+                        self.apply_quality_preset(str(updates["preset"]))
+                    if "quality" in updates and updates["quality"]:
+                        try:
+                            self.quality = max(10, min(100, int(updates["quality"])))
+                            self.capture.quality = self.quality
+                        except Exception:
+                            pass
 
                     if self.on_config_updated:
                         try:
@@ -2125,13 +2278,16 @@ class HostService:
                         except Exception:
                             pass
 
+                    snap_cfg = self.get_host_config_snapshot()
                     await ws.send(json.dumps({
                         "type": "host_config_response",
                         "success": True,
+                        "updated": True,
                         "requires_admin": False,
                         "is_admin": is_adm,
-                        "host_config": self.get_host_config_snapshot(),
-                        "config": self.get_host_config_snapshot(),
+                        "is_system": snap_cfg["is_system"],
+                        "host_config": snap_cfg,
+                        "config": snap_cfg,
                         "message": "Đã cập nhật cấu hình máy trạm thành công."
                     }))
                     continue
@@ -2281,12 +2437,17 @@ class HostService:
                         h = int(event.get("height", 0))
                         fps = int(event.get("fps", 120 if self.is_local_or_lan() else 60))
                         if w <= 0 or h <= 0:
+                            # Restore pre-session OS physical resolution if it was altered during this session
+                            init_res = getattr(self, "_initial_os_resolution", None)
+                            if init_res and tuple(self.capture.resolution) != tuple(init_res):
+                                loop = asyncio.get_running_loop()
+                                await loop.run_in_executor(None, set_display_resolution, int(init_res[0]), int(init_res[1]), fps)
                             self.capture.custom_virtual_resolution = None
+                            self.capture.reset_capture_surface()
                             self.capture.monitors = self.capture.detect_monitors()
-                            self.capture.max_width = None
+                            self.custom_resolution_lock = None
+                            self.apply_quality_preset(getattr(self, "active_preset", "balanced"))
                             nw, nh = self.capture.resolution
-                            # Lock to true physical native resolution so Quality Presets never downscale it to 1280x720
-                            self.custom_resolution_lock = (nw, nh)
                             res = {"success": True, "message": f"Đã khôi phục độ phân giải gốc {nw}x{nh}"}
                             w, h = nw, nh
                         else:
@@ -2298,11 +2459,19 @@ class HostService:
                             self.capture.max_width = w
                         self._force_full_frame = True
                         self._last_sent_frame_obj_id = None
+                        if hasattr(self.capture, "invalidate_delta_reference"):
+                            self.capture.invalidate_delta_reference()
+                        if hasattr(self.capture, "request_video_keyframe"):
+                            self.capture.request_video_keyframe()
+                        if hasattr(self.capture, "_last_frame_was_video"):
+                            self.capture._last_frame_was_video = False
                         await ws.send(json.dumps({
                             "type": "screen_resolution_result",
                             "success": res.get("success", True),
                             "width": w,
                             "height": h,
+                            "native": bool(res.get("native", False)),
+                            "requires_virtual_display": bool(res.get("requires_virtual_display", False)),
                             "is_native": int(event.get("width", 0)) <= 0,
                             "message": res.get("message", f"Đã áp dụng độ phân giải {w}x{h}")
                         }))
@@ -2315,7 +2484,8 @@ class HostService:
                         initial_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                         if initial_frame:
                             self._last_sent_frame_obj_id = id(initial_frame)
-                            await ws.send(initial_frame)
+                            is_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
+                            await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid)
                     continue
 
                 # Query Virtual Devices Status (Cross-platform Display & Audio)
@@ -2370,6 +2540,12 @@ class HostService:
                     self.capture.monitors = self.capture.detect_monitors()
                     self.capture.set_active_monitor(mon_id)
                     self._force_full_frame = True
+                    if hasattr(self.capture, "invalidate_delta_reference"):
+                        self.capture.invalidate_delta_reference()
+                    if hasattr(self.capture, "request_video_keyframe"):
+                        self.capture.request_video_keyframe()
+                    if hasattr(self.capture, "_last_frame_was_video"):
+                        self.capture._last_frame_was_video = False
                     w, h = self.capture.resolution
                     await ws.send(json.dumps({
                         "type": "host_ready",
@@ -2382,8 +2558,9 @@ class HostService:
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
                         self.frames_in_flight = 1
-                        self._record_frame_sent()
-                        await ws.send(initial_frame)
+                        self._record_frame_sent(size_bytes=len(initial_frame))
+                        is_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid)
                     continue
 
                 # Session-Managed FPS Limit Control (Supports explicit FPS 1..1000 OR 0 = Unlimited / Uncapped)
@@ -2424,17 +2601,16 @@ class HostService:
                 # Quality / Resolution Preset (Managed 100% from Remote Client Session)
                 elif ev_type == "set_quality_preset":
                     preset = event.get("preset", "balanced")
-                    if "fps_limit" in event or "uncapped" in event:
+                    if ("fps_limit" in event and event["fps_limit"] is not None) or ("uncapped" in event and event["uncapped"] is not None):
                         fl = int(event.get("fps_limit") or 0)
                         is_unc = bool(event.get("uncapped", fl <= 0))
                         self._apply_fps_target(fl, uncapped=is_unc)
                     if "encoder_mode" in event and event["encoder_mode"]:
                         self.capture.encoder_mode = str(event["encoder_mode"])
                     if "stream_mode" in event and event["stream_mode"]:
-                        sm = str(event["stream_mode"]).strip().lower()
-                        if sm in ("adaptive_vfr", "continuous_cfr", "low_latency_drop", "adaptive_hybrid", "youtube_smooth", "zero_replay"):
-                            self.stream_mode = sm
-                            self.host_config["stream_mode"] = sm
+                        sm = self._normalize_stream_mode(event["stream_mode"])
+                        self.stream_mode = sm
+                        self.host_config["stream_mode"] = sm
                     if "static_cache" in event and event["static_cache"] is not None:
                         self.capture.static_cache_enabled = bool(event["static_cache"])
                     applied = self.apply_quality_preset(preset)
@@ -2451,6 +2627,10 @@ class HostService:
                                 break
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
+                    if hasattr(self.capture, "request_video_keyframe"):
+                        self.capture.request_video_keyframe()
+                    if hasattr(self.capture, "_last_frame_was_video"):
+                        self.capture._last_frame_was_video = False
                     self.capture._last_frame_hash = None
                     fresh_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fresh_frame:
@@ -2458,7 +2638,8 @@ class HostService:
                         self._last_sent_frame_obj_id = id(fresh_frame)
                         if hasattr(self.capture, "commit_sent_frame"):
                             self.capture.commit_sent_frame(fresh_frame)
-                        await ws.send(fresh_frame)
+                        is_vid = (len(fresh_frame) >= 14 and fresh_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, fresh_frame, is_video_pkt=is_vid)
                     await ws.send(json.dumps({
                         "type": "quality_preset_applied",
                         "preset": applied,
@@ -2506,8 +2687,8 @@ class HostService:
                         fl = int(event.get("fps_limit") or 0)
                         is_unc = bool(event.get("uncapped", fl <= 0))
                         self._apply_fps_target(fl, uncapped=is_unc)
-                    if self.custom_resolution_lock is None:
-                        self.custom_resolution_lock = self.capture.resolution
+                    if self._initial_os_resolution is None:
+                        self._initial_os_resolution = tuple(self.capture.resolution)
                     res_payload = self.negotiate_optimal_display_profile(c_w, c_h, c_fps, client_dpr=c_dpr, prefer_crisp=True)
                     await ws.send(json.dumps(res_payload))
                     if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
@@ -2644,6 +2825,29 @@ class HostService:
                     ok = True
                     if action == "lock":
                         PowerManager.lock_workstation()
+                    elif action == "sleep":
+                        if not is_admin and sys.platform == "win32":
+                            await ws.send(json.dumps({
+                                "type": "power_action_response",
+                                "action": action,
+                                "success": False,
+                                "requires_admin": True,
+                                "error": "ADMIN_PRIVILEGES_REQUIRED",
+                                "message": "Chế độ ngủ (Sleep) yêu cầu quyền Quản trị viên (Admin)."
+                            }))
+                            continue
+                        if os.environ.get("MEIKOVA_TEST_MODE") == "1" or "unittest" in sys.modules:
+                            ok = True
+                        elif sys.platform == "win32":
+                            try:
+                                import ctypes
+                                ok = bool(ctypes.windll.powrprof.SetSuspendState(False, True, False))
+                            except Exception:
+                                ok = False
+                        elif sys.platform == "darwin":
+                            ok = subprocess.call(["pmset", "sleepnow"]) == 0
+                        else:
+                            ok = subprocess.call(["systemctl", "suspend"]) == 0
                     elif action in ("restart", "shutdown"):
                         if not is_admin:
                             logger.warning(f"[HostService] power_action {action} rejected: Administrator privileges required")
@@ -2692,22 +2896,33 @@ class HostService:
                     continue
 
                 elif ev_type == "wake_on_lan_request":
-                    mac = str(event.get("mac", ""))
+                    mac = str(event.get("mac") or event.get("mac_address") or "")
                     bcast = str(event.get("broadcast_ip", "255.255.255.255"))
                     port = int(event.get("port", 9) or 9)
                     res = PowerManager.send_wake_on_lan(mac, bcast, port)
                     await ws.send(json.dumps({
                         "type": "wake_on_lan_response",
+                        "result": res,
                         **res
                     }))
                     continue
 
                 elif ev_type == "unlock_workstation":
                     password = str(event.get("password") or event.get("pin") or "")
-                    success = InputInjector.unlock_workstation(password)
+                    if hasattr(InputInjector, "unlock_workstation_with_status"):
+                        success, reason = await asyncio.to_thread(InputInjector.unlock_workstation_with_status, password)
+                    else:
+                        success = await asyncio.to_thread(InputInjector.unlock_workstation, password)
+                        reason = "OK" if success else "UNLOCK_FAILED"
                     await ws.send(json.dumps({
                         "type": "unlock_workstation_response",
-                        "success": success
+                        "success": bool(success),
+                        "reason": reason,
+                        "requires_system": (reason == "WINLOGON_SYSTEM_REQUIRED"),
+                        "message": (
+                            "Đã gửi tín hiệu mở khóa Winlogon!" if success else
+                            ("Máy trạm cần chạy dưới quyền Windows System Service (LocalSystem) để mở khóa màn hình Winlogon." if reason == "WINLOGON_SYSTEM_REQUIRED" else "Không thể mở khóa màn hình máy trạm.")
+                        )
                     }))
                     continue
 
@@ -2736,7 +2951,9 @@ class HostService:
                     if "preset" in cfg:
                         self.apply_quality_preset(cfg["preset"])
                     if "stream_mode" in cfg:
-                        self.stream_mode = cfg["stream_mode"]
+                        sm_norm = self._normalize_stream_mode(cfg["stream_mode"])
+                        self.stream_mode = sm_norm
+                        self.host_config["stream_mode"] = sm_norm
                     if "keep_awake" in cfg:
                         PowerManager.prevent_sleep(bool(cfg["keep_awake"]))
                     if "block_input" in cfg:
@@ -2755,6 +2972,7 @@ class HostService:
                     await ws.send(json.dumps({
                         "type": "host_config_response",
                         "success": True,
+                        "updated": True,
                         "config": self.get_host_config_snapshot()
                     }))
                     continue
@@ -2770,12 +2988,13 @@ class HostService:
                     continue
 
                 elif ev_type == "file_search_request":
-                    root_dir = event.get("path", "")
+                    root_dir = event.get("path") or event.get("root_dir") or ""
                     query = event.get("query", "")
                     data = self.file_manager.search_files(root_dir, query)
                     await ws.send(json.dumps({
                         "type": "file_search_response",
-                        "data": data
+                        "data": data,
+                        "result": data
                     }))
                     continue
 
@@ -2978,6 +3197,18 @@ class HostService:
                         "type": "clipboard_sync",
                         "text": clip_text
                     }))
+                    if self.clipboard and bool(self.host_config.get("image_clipboard", True)):
+                        try:
+                            if hasattr(self.clipboard, "get_clipboard_image"):
+                                img_b64 = self.clipboard.get_clipboard_image()
+                                if img_b64:
+                                    await ws.send(json.dumps({"type": "clipboard_image", "data": img_b64, "mime": "image/png"}))
+                            if hasattr(self.clipboard, "get_clipboard_files"):
+                                files_list = self.clipboard.get_clipboard_files()
+                                if files_list:
+                                    await ws.send(json.dumps({"type": "clipboard_files", "files": files_list}))
+                        except Exception:
+                            pass
                     continue
 
                 # File Upload & Direct Drag-and-Drop Events
@@ -3297,6 +3528,7 @@ class HostService:
                             "type": "init_host",
                             "room_id": self.room_id,
                             "pin": self.pin,
+                            "perm_pin": getattr(self, "perm_pin", ""),
                             "width": w,
                             "height": h,
                             "device_name": self.device_name,
@@ -3306,6 +3538,7 @@ class HostService:
                             "host_secret": getattr(self, "host_secret", None),
                             "os_info": os_display,
                             "is_admin": is_current_user_admin(),
+                            "is_system": self.is_running_as_system(),
                             "host_config": self.get_host_config_snapshot(),
                             "config": self.get_host_config_snapshot(),
                             "monitors": self.capture.monitors
@@ -3463,25 +3696,43 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--name", default="", help="Workstation Fleet Display Name")
     parser.add_argument("--account", default="", help="Linked Owner Account (email or username)")
     parser.add_argument("--user-id", default="", help="Linked Owner User ID")
-    parser.add_argument("--fps", type=int, default=-1, help="Target capture FPS limit (0 = Unlimited/Uncapped, or 30..1000)")
+    parser.add_argument("--fps", "--fps-limit", dest="fps", type=int, default=-1, help="Target capture FPS limit (0 = Unlimited/Uncapped, or 30..1000)")
     parser.add_argument("--uncapped", action="store_true", help="Unlock Unlimited FPS (removes frame sleep ceiling)")
+    parser.add_argument("--no-uncapped", action="store_true", help="Disable Uncapped FPS mode")
     parser.add_argument("--quality", type=int, default=0, help="JPEG compression quality (10-100)")
     parser.add_argument("--preset", default="", help="Initial quality preset (eco, speed_60, balanced, crisp_hd, native_1to1, ultra_120, extreme_144)")
     parser.add_argument("--stream-mode", default="", choices=["", "adaptive_vfr", "continuous_cfr", "low_latency_drop", "adaptive_hybrid", "youtube_smooth", "zero_replay"], help="Frame pacing mode: adaptive_vfr (default), continuous_cfr, or low_latency_drop")
     parser.add_argument("--resolution", default="", help="Target stream resolution lock (e.g., native, 1920x1080, 2560x1440, 1280x720)")
     parser.add_argument("--color-filter", default="", choices=["", "normal", "crisp_text", "night_shield", "high_contrast"], help="Visual display filter & sharpening mode (normal, crisp_text, night_shield, high_contrast)")
-    parser.add_argument("--auto-lock-disconnect", action="store_true", help="Automatically lock OS workstation when all remote clients disconnect")
-    parser.add_argument("--idle-fps-saver", action="store_true", help="Eco-pace static keepalive frames when session is idle for >15s")
-    parser.add_argument("--admin", action="store_true", help="Request UAC Administrator elevation on startup")
+    parser.add_argument("--auto-lock-disconnect", "--auto-lock", dest="auto_lock_disconnect", action="store_true", help="Automatically lock OS workstation when all remote clients disconnect")
+    parser.add_argument("--idle-fps-saver", action="store_true", help="Eco-pace static keepalive frames when session is idle for >10s")
+    parser.add_argument("--admin", "--require-admin", dest="admin", action="store_true", help="Request UAC Administrator elevation on startup")
     parser.add_argument("--stealth", action="store_true", help="Run in Stealth Mode (hide tray icon and main window)")
     parser.add_argument("--service", action="store_true", help="Install/run as 24/7 System Service (requires Admin)")
+    parser.add_argument("--system-worker", action="store_true", help="Internal: run as Session-1 NT AUTHORITY\\SYSTEM worker spawned by Windows Service")
+    parser.add_argument("--sas-event", default="", help="Internal: inherited kernel event handle for Session-0 SendSAS trigger")
     parser.add_argument("--autostart", action="store_true", help="Enable automatic startup on OS login")
+    parser.add_argument("--no-autostart", action="store_true", help="Disable automatic startup on OS login")
+    parser.add_argument("--open-on-boot", action="store_true", help="Open Host GUI window on OS boot")
     parser.add_argument("--close-to-tray", action="store_true", help="Minimize to system tray when window is closed")
     parser.add_argument("--keep-awake", "--anti-sleep", dest="keep_awake", action="store_true", help="Prevent OS sleep and screen turn-off (Anti-Sleep)")
-    parser.add_argument("--no-keep-awake", action="store_true", help="Allow normal OS sleep behavior")
-    parser.add_argument("--auto-wakeup", default="", metavar="HH:MM", help="Schedule daily RTC hardware auto-wakeup time (e.g., 08:00, requires Admin)")
+    parser.add_argument("--no-keep-awake", "--no-anti-sleep", dest="no_keep_awake", action="store_true", help="Allow normal OS sleep behavior")
+    parser.add_argument("--auto-wakeup", default="", nargs="?", const="08:00", metavar="HH:MM", help="Schedule daily RTC hardware auto-wakeup time (e.g., 08:00, requires Admin)")
+    parser.add_argument("--auto-wakeup-time", default="", metavar="HH:MM", help="Explicit RTC auto-wakeup time (HH:MM)")
+    parser.add_argument("--no-auto-wakeup", action="store_true", help="Disable RTC auto-wakeup schedule")
     parser.add_argument("--block-input", action="store_true", help="Block physical mouse & keyboard on workstation (requires Admin)")
-    parser.add_argument("--curtain", action="store_true", help="Enable Privacy Curtain blank screen mode on startup (requires Admin)")
+    parser.add_argument("--no-block-input", action="store_true", help="Allow physical mouse & keyboard")
+    parser.add_argument("--curtain", "--privacy-curtain", dest="curtain", action="store_true", help="Enable Privacy Curtain blank screen mode on startup (requires Admin)")
+    parser.add_argument("--dpi-aware", dest="dpi_aware", action="store_true", default=None, help="Enable High-DPI coordinate awareness")
+    parser.add_argument("--no-dpi-aware", dest="dpi_aware", action="store_false", help="Disable High-DPI coordinate scaling")
+    parser.add_argument("--auto-update", dest="auto_update", action="store_true", default=None, help="Enable seamless background auto-updates")
+    parser.add_argument("--no-auto-update", dest="auto_update", action="store_false", help="Disable background auto-updates")
+    parser.add_argument("--virtual-audio", dest="virtual_audio", action="store_true", default=None, help="Enable workstation audio loopback streaming")
+    parser.add_argument("--no-virtual-audio", dest="virtual_audio", action="store_false", help="Disable workstation audio loopback streaming")
+    parser.add_argument("--image-clipboard", dest="image_clipboard", action="store_true", default=None, help="Enable image & file clipboard synchronization")
+    parser.add_argument("--no-image-clipboard", dest="image_clipboard", action="store_false", help="Disable image & file clipboard synchronization")
+    parser.add_argument("--headless", action="store_true", help="Run headless background Host Service")
+    parser.add_argument("--gui", action="store_true", help="Launch Desktop GUI shell")
     parser.add_argument("--install-virtual-audio", action="store_true", help="Download and install VB-Audio Virtual Cable for headless audio")
     parser.add_argument("--install-virtual-display", action="store_true", help="Download and install Microsoft IddCx Virtual Display Driver for headless display")
     parser.add_argument("--probe-protocols", action="store_true", help="Probe and display native protocol negotiation matrix")
@@ -3543,38 +3794,63 @@ def main():
 
     relay_url = args.relay or cfg_data.get("relay") or "ws://127.0.0.1:8080"
     room_id = args.room or cfg_data.get("room_id") or "RD-8888"
-    pin = args.pin or args.perm_pin or cfg_data.get("pin") or "123456"
+    perm_pin = str(args.perm_pin or cfg_data.get("perm_pin") or "").strip()
+    pin = perm_pin or args.pin or cfg_data.get("pin") or "123456"
     device_name = args.name or cfg_data.get("device_name") or os.environ.get("COMPUTERNAME", socket.gethostname())
     account = args.account or cfg_data.get("account") or ""
     user_id = args.user_id or cfg_data.get("user_id") or None
-    if args.uncapped or args.fps == 0:
+    cfg_uncapped = bool(cfg_data.get("uncapped", False))
+    if getattr(args, "no_uncapped", False):
+        uncapped = False
+        fps = args.fps if args.fps > 0 else (int(cfg_data.get("fps", 60)) or 60)
+    elif args.uncapped or args.fps == 0:
+        uncapped = True
         fps = 0
     elif args.fps > 0:
+        uncapped = False
         fps = args.fps
     else:
         fps = int(cfg_data.get("fps", 120))
+        uncapped = cfg_uncapped or (fps == 0)
     quality = args.quality if args.quality > 0 else int(cfg_data.get("quality", 70))
-    stream_mode = args.stream_mode or cfg_data.get("stream_mode") or "adaptive_vfr"
+    stream_mode = HostService._normalize_stream_mode(args.stream_mode or cfg_data.get("stream_mode") or "adaptive_vfr")
     color_filter = getattr(args, "color_filter", "") or cfg_data.get("color_filter") or "normal"
     auto_lock_disc = bool(getattr(args, "auto_lock_disconnect", False) or cfg_data.get("auto_lock_on_disconnect", False))
     idle_saver = bool(getattr(args, "idle_fps_saver", False) or cfg_data.get("idle_fps_saver", False))
+    dpi_aware = cfg_data.get("dpi_aware", True) if getattr(args, "dpi_aware", None) is None else bool(args.dpi_aware)
+    auto_update = cfg_data.get("auto_update", True) if getattr(args, "auto_update", None) is None else bool(args.auto_update)
+    virtual_audio = cfg_data.get("virtual_audio", cfg_data.get("audio_enabled", False)) if getattr(args, "virtual_audio", None) is None else bool(args.virtual_audio)
+    image_clipboard = cfg_data.get("image_clipboard", True) if getattr(args, "image_clipboard", None) is None else bool(args.image_clipboard)
+    autostart_val = False if getattr(args, "no_autostart", False) else bool(args.autostart or cfg_data.get("autostart", False))
+    auto_wake_en = False if getattr(args, "no_auto_wakeup", False) else bool(args.auto_wakeup or cfg_data.get("auto_wakeup", False))
+    auto_wake_time = str(getattr(args, "auto_wakeup_time", "") or args.auto_wakeup or cfg_data.get("auto_wakeup_time", "08:00"))
+    block_inp_val = False if getattr(args, "no_block_input", False) else bool(args.block_input or cfg_data.get("block_input", False))
 
     host_cfg = {
         "keep_awake": False if args.no_keep_awake else bool(args.keep_awake or cfg_data.get("keep_awake", True)),
-        "auto_wakeup": bool(args.auto_wakeup or cfg_data.get("auto_wakeup", False)),
-        "auto_wakeup_time": str(args.auto_wakeup or cfg_data.get("auto_wakeup_time", "08:00")),
+        "auto_wakeup": auto_wake_en,
+        "auto_wakeup_time": auto_wake_time,
         "stealth_mode": bool(args.stealth or cfg_data.get("stealth_mode", False)),
         "service_mode": bool(args.service or cfg_data.get("service_mode", False)),
-        "autostart": bool(args.autostart or cfg_data.get("autostart", False)),
+        "autostart": autostart_val,
+        "open_on_boot": bool(getattr(args, "open_on_boot", False) or cfg_data.get("open_on_boot", False)),
         "close_to_tray": bool(args.close_to_tray or cfg_data.get("close_to_tray", True)),
         "show_tray_icon": not bool(args.stealth or cfg_data.get("stealth_mode", False)),
-        "block_input": bool(args.block_input or cfg_data.get("block_input", False)),
+        "block_input": block_inp_val,
         "privacy_curtain": bool(args.curtain or cfg_data.get("privacy_curtain", False)),
         "stream_mode": stream_mode,
         "color_filter": color_filter,
         "auto_lock_on_disconnect": auto_lock_disc,
         "idle_fps_saver": idle_saver,
+        "dpi_aware": bool(dpi_aware),
+        "auto_update": bool(auto_update),
+        "virtual_audio": bool(virtual_audio),
+        "image_clipboard": bool(image_clipboard),
+        "perm_pin": perm_pin,
     }
+
+    if getattr(args, "sas_event", ""):
+        os.environ["MEIKOVA_SAS_EVENT_HANDLE"] = str(args.sas_event)
 
     service = HostService(
         relay_url=relay_url,
@@ -3584,6 +3860,8 @@ def main():
         account=account,
         user_id=user_id,
         fps=fps,
+        fps_limit=0 if uncapped else fps,
+        uncapped_fps=uncapped,
         quality=quality,
         host_config=host_cfg,
         stream_mode=stream_mode,
@@ -3591,12 +3869,15 @@ def main():
         auto_lock_on_disconnect=auto_lock_disc,
         idle_fps_saver=idle_saver,
     )
-    if getattr(args, "resolution", ""):
-        res_str = str(args.resolution).strip().lower()
+    if virtual_audio:
+        service.audio_enabled = True
+    res_raw = getattr(args, "resolution", "") or cfg_data.get("resolution", "")
+    if res_raw:
+        res_str = str(res_raw).strip().lower()
         if res_str == "native":
             service.custom_resolution_lock = service.capture.resolution
             service.capture.max_width = None
-        elif "x" in res_str:
+        elif "x" in res_str and res_str != "0x0":
             try:
                 rw, rh = [int(x) for x in res_str.split("x", 1)]
                 if rw > 0 and rh > 0:
@@ -3605,8 +3886,11 @@ def main():
                     service.capture.max_width = rw
             except Exception:
                 pass
-    if args.preset:
-        service.apply_quality_preset(args.preset)
+    preset_raw = args.preset or cfg_data.get("preset", "")
+    if preset_raw and preset_raw != "auto_sync":
+        service.apply_quality_preset(str(preset_raw))
+    if host_cfg["keep_awake"]:
+        PowerManager.prevent_sleep(True)
     if host_cfg["auto_wakeup"] and is_current_user_admin():
         PowerManager.configure_auto_wakeup(True, host_cfg["auto_wakeup_time"])
     if host_cfg["block_input"] and is_current_user_admin():

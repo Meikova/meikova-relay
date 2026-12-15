@@ -1,0 +1,192 @@
+"""Comprehensive verification suite for Waves 1-5:
+- Uniform dropdown option box widths (#deckAdminGroup, .quality-menu-item)
+- Winlogon Lock Screen / Session-1 SYSTEM Service / InputInjector / Unlock contract
+- Web Client <-> Host WS contracts, presets, FPS limits, resolution decoupling
+- 31-key CLI/Config parity, perm_pin hygiene, Auto-Wakeup XML, setup.bat/sh fixes
+"""
+
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestAllOptionsParity(unittest.TestCase):
+    def test_dropdown_uniform_box_widths_css(self):
+        for rel in ("web-client/css/style.css", "relay-server/public/css/style.css"):
+            css = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("#deckAdminGroup {", css)
+            self.assertIn("display: flex;\n  flex-direction: column;", css)
+            # Check .quality-menu-item, .power-menu-item, .deck-mode-item enforce 100% width
+            for selector in (".quality-menu-item {", ".power-menu-item {", ".deck-mode-item {"):
+                idx = css.find(selector)
+                self.assertGreaterEqual(idx, 0, f"Missing {selector} in {rel}")
+                block = css[idx : idx + 320]
+                self.assertIn("width: 100%;", block, f"{selector} must enforce width: 100% in {rel}")
+                self.assertIn("box-sizing: border-box;", block, f"{selector} must enforce box-sizing: border-box in {rel}")
+
+    def test_unlock_workstation_modal_and_response_contract(self):
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "web-client/index.html").read_text(encoding="utf-8")
+        self.assertIn("openSendPasswordModal('unlock_workstation')", app_js)
+        self.assertIn("type: 'unlock_workstation', password: pwd", app_js)
+        self.assertIn("msg.type === 'unlock_workstation_response'", app_js)
+        self.assertIn("WINLOGON_SYSTEM_REQUIRED", app_js)
+        self.assertIn("msg.type === 'secure_desktop_locked'", app_js)
+        self.assertIn('id="secureDesktopBanner"', html)
+        self.assertIn('id="btnSecureDesktopElevate"', html)
+
+    def test_web_client_contracts_and_modals(self):
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "web-client/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("await fetchDevices();", app_js)
+        self.assertIn("await loadDeviceFleet(true);", app_js)
+        self.assertIn("msg.type === 'stream_mode_applied'", app_js)
+        self.assertIn("if (msg.updated || msg.success)", app_js)
+        self.assertIn("type: 'file_search_request',\n        path:", app_js)
+        self.assertIn("type: 'wake_on_lan_request', mac:", app_js)
+        self.assertIn("toast.wol_offline_error", app_js)
+        self.assertIn("buildAdvancedDownloadParams(accountName, userId, relayWs, displayUrl);", app_js)
+        self.assertIn("consumeFpsLimitToken(performance.now())", app_js)
+        self.assertIn("type: 'terminal_resize'", app_js)
+        self.assertIn("command: '\\x03'", app_js)
+
+        for preset in ("auto_sync", "native_1to1", "native_120_1to1", "extreme_144", "ultra_120", "crisp_2k_4k", "crisp_hd", "balanced", "wan_60_turbo", "speed_60", "grayscale", "eco"):
+            self.assertIn(f'data-preset="{preset}"', html, f"Missing preset {preset} in #qualityMenuDropdown")
+
+        for tid in ("selTunnelProtocol", "selTunnelIpVersion", "inpTunnelToken", "inpTunnelHostname", "btnRestartTunnel", "taskHostOsName", "btnTermCtrlC", "dlAdvResolution", "dlAdvPermPin", "chkHostBlockInput", "chkHostCurtain", "selHostStreamMode", "selHostColorFilter", "inpHostPermPin"):
+            self.assertIn(f'id="{tid}"', html, f"Missing DOM element #{tid} in index.html")
+
+    def test_streaming_presets_resolution_decoupling_and_video_profiles(self):
+        from host_agent.host_service import HostService
+        from host_agent.video_encoder import AdaptiveVideoEncoder
+
+        svc = HostService(
+            relay_url="wss://example.com",
+            room_id="RD-TEST",
+            pin="123456",
+            host_config={"stream_mode": "youtube_smooth", "perm_pin": "889900"},
+        )
+        self.assertEqual(svc.stream_mode, "continuous_cfr")
+        self.assertEqual(svc.pin, "889900")
+        self.assertIsNone(svc.custom_resolution_lock)
+
+        svc.apply_quality_preset("eco")
+        kb_eco = svc.capture.video_bitrate_kbps
+        svc.apply_quality_preset("grayscale")
+        kb_gray = svc.capture.video_bitrate_kbps
+        svc.apply_quality_preset("balanced")
+        kb_bal = svc.capture.video_bitrate_kbps
+        svc.apply_quality_preset("crisp_hd")
+        kb_hd = svc.capture.video_bitrate_kbps
+        svc.apply_quality_preset("crisp_2k_4k")
+        kb_4k = svc.capture.video_bitrate_kbps
+        self.assertLess(kb_eco, kb_gray)
+        self.assertLess(kb_gray, kb_bal)
+        self.assertLess(kb_bal, kb_hd)
+        self.assertLess(kb_hd, kb_4k)
+
+        enc = AdaptiveVideoEncoder(bitrate_kbps=4000)
+        enc.set_encoding_profile(9000, target_fps=120, qmin=10, qmax=24)
+        self.assertEqual(enc.bitrate_kbps, 9000)
+        self.assertEqual(enc.target_fps, 120)
+        self.assertEqual(enc.qmin, 10)
+        self.assertEqual(enc.qmax, 24)
+        svc.stop()
+
+    def test_screen_capture_pillow_grayscale_fallback(self):
+        import numpy as np
+        from host_agent import screen_capture as sc_mod
+        from host_agent.screen_capture import ScreenCapture
+
+        sc = ScreenCapture(quality=75)
+        arr = np.zeros((32, 32, 4), dtype=np.uint8)
+        arr[:, :, 2] = 200  # red channel in BGRA
+        with patch.object(sc_mod, "cv2", None), patch.object(sc_mod, "_PY_TJ", None):
+            orig_avail = sc_mod._CTYPES_TJ._lib
+            sc_mod._CTYPES_TJ._lib = None
+            try:
+                jpg = sc._encode_subrect_bgra(arr, 32, 0, 0, 32, 32, quality=75, subsampling=2, grayscale=True)
+            finally:
+                sc_mod._CTYPES_TJ._lib = orig_avail
+        self.assertIsNotNone(jpg)
+        self.assertTrue(jpg.startswith(b"\xff\xd8"))
+        # Verify decoded Pillow image is grayscale ("L")
+        from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(jpg))
+        self.assertEqual(img.mode, "L")
+
+    def test_windows_service_module_and_pyinstaller_hidden_import(self):
+        from host_agent import windows_service
+
+        self.assertTrue(callable(windows_service.is_running_as_system))
+        self.assertTrue(callable(windows_service.signal_sas_event))
+        self.assertTrue(callable(windows_service.run_windows_scm_service))
+        self.assertTrue(callable(windows_service.spawn_session_system_worker))
+        self.assertTrue(hasattr(windows_service, "WindowsSCMService"))
+
+        build_py = (REPO_ROOT / "scripts/build.py").read_text(encoding="utf-8")
+        self.assertIn('"host_agent.windows_service"', build_py)
+
+    def test_auto_updater_deployment_and_auto_wakeup_xml(self):
+        updater_py = (REPO_ROOT / "host_agent/auto_updater.py").read_text(encoding="utf-8")
+        self.assertIn('if "--system-worker" in raw_args:', updater_py)
+        self.assertIn("os._exit(42)", updater_py)
+
+        dep_py = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
+        self.assertIn("obj= LocalSystem", dep_py)
+        self.assertIn('"sc.exe", "config", SERVICE_NAME', dep_py)
+        self.assertIn('"sc.exe", "failure", SERVICE_NAME', dep_py)
+        self.assertIn("def sync_config_to_program_data", dep_py)
+
+        win_eng = (REPO_ROOT / "host_agent/engines/windows_engine.py").read_text(encoding="utf-8")
+        self.assertIn("<WakeToRun>true</WakeToRun>", win_eng)
+
+        inp_py = (REPO_ROOT / "host_agent/input_injector.py").read_text(encoding="utf-8")
+        self.assertIn("class _Win32DesktopInputWorker:", inp_py)
+        self.assertIn("def unlock_workstation_with_status(", inp_py)
+        self.assertIn("VkKeyScanW", inp_py)
+
+    def test_cli_31_key_parity_and_setup_sanitization(self):
+        from host_agent.host_service import build_cli_parser
+
+        parser = build_cli_parser()
+        args = parser.parse_args([
+            "--perm-pin", "998877",
+            "--no-dpi-aware",
+            "--no-auto-update",
+            "--virtual-audio",
+            "--no-image-clipboard",
+            "--no-autostart",
+            "--system-worker",
+            "--sas-event", "1234",
+            "--stream-mode", "low_latency_drop",
+        ])
+        self.assertEqual(args.perm_pin, "998877")
+        self.assertFalse(args.dpi_aware)
+        self.assertFalse(args.auto_update)
+        self.assertTrue(args.virtual_audio)
+        self.assertFalse(args.image_clipboard)
+        self.assertTrue(args.no_autostart)
+        self.assertTrue(args.system_worker)
+        self.assertEqual(args.sas_event, "1234")
+
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        self.assertIn("const sanitizeToken =", server_js)
+        self.assertIn("perm_pin: permPin", server_js)
+        self.assertIn("Boolean(room.permPin) && room.permPin === pin", server_js)
+        self.assertIn('if /i "%FINAL_AUTOSTART%"=="True"', server_js)
+        self.assertIn('FINAL_HEADLESS=$(python3', server_js)
+
+    def test_gui_view_toggle_and_local_chat_guard(self):
+        gui_html = (REPO_ROOT / "host_agent/gui_view.html").read_text(encoding="utf-8")
+        self.assertIn(".classList.toggle('on', Boolean(autostartOn))", gui_html)
+        self.assertIn("if (!payload || payload.is_local) return;", gui_html)
+        self.assertIn("if (_bridgeInitDone) return;", gui_html)
+
+
+if __name__ == "__main__":
+    unittest.main()

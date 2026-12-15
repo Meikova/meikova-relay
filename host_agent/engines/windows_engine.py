@@ -353,15 +353,60 @@ class WindowsEngine(BaseOSEngine):
                     ["powercfg", "/SETACTIVE", "SCHEME_CURRENT"],
                     capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
                 )
-                subprocess.run(
-                    ["schtasks.exe", "/create", "/tn", task_name, "/tr", "cmd.exe /c echo MeikovaWakeup", "/sc", "daily", "/st", clean_time, "/f"],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                # Build Task Scheduler XML with explicit <WakeToRun>true</WakeToRun> so Windows RTC hardware wakes from sleep
+                parts = clean_time.split(":")
+                hh = f"{int(parts[0]) % 24:02d}"
+                mm = f"{int(parts[1]) % 60:02d}"
+                xml_body = (
+                    '<?xml version="1.0" encoding="UTF-16"?>\n'
+                    '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+                    '  <Triggers><CalendarTrigger>\n'
+                    f'    <StartBoundary>2025-01-01T{hh}:{mm}:00</StartBoundary>\n'
+                    '    <Enabled>true</Enabled>\n'
+                    '    <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>\n'
+                    '  </CalendarTrigger></Triggers>\n'
+                    '  <Settings>\n'
+                    '    <WakeToRun>true</WakeToRun>\n'
+                    '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+                    '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+                    '    <Enabled>true</Enabled>\n'
+                    '  </Settings>\n'
+                    '  <Actions Context="Author"><Exec>\n'
+                    '    <Command>cmd.exe</Command><Arguments>/c echo MeikovaWakeup</Arguments>\n'
+                    '  </Exec></Actions>\n'
+                    '</Task>\n'
                 )
+                import tempfile
+                with tempfile.NamedTemporaryFile("w", suffix=".xml", encoding="utf-16", delete=False) as tf:
+                    tf.write(xml_body)
+                    xml_path = tf.name
+                try:
+                    res = subprocess.run(
+                        ["schtasks.exe", "/create", "/tn", task_name, "/xml", xml_path, "/f"],
+                        capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW,
+                    )
+                finally:
+                    try:
+                        os.unlink(xml_path)
+                    except Exception:
+                        pass
+                if res.returncode != 0:
+                    err_txt = (res.stderr or res.stdout or "schtasks failed").strip()
+                    return {
+                        "success": False,
+                        "enabled": False,
+                        "wake_time": clean_time,
+                        "message": f"Không thể tạo lịch Auto-Wakeup (cần quyền Admin): {err_txt}",
+                    }
             else:
-                subprocess.run(
+                res = subprocess.run(
                     ["schtasks.exe", "/delete", "/tn", task_name, "/f"],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                    capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW,
                 )
+                # Return code 1 when task does not exist is harmless on disable
+                if res.returncode not in (0, 1):
+                    err_txt = (res.stderr or res.stdout or "schtasks delete failed").strip()
+                    return {"success": False, "enabled": True, "wake_time": clean_time, "message": err_txt}
             return {
                 "success": True,
                 "enabled": bool(enable),

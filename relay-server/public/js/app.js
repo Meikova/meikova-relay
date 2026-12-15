@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.8.7';
+    const PWA_VER = '1.9.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -3310,11 +3310,14 @@
     if (opts.port) params.set('port', opts.port);
     if (opts.token) params.set('token', opts.token);
 
-    const preset = opts.preset || getVal('preset', 'dlAdvPreset');
+    const preset = opts.preset || getVal('preset', 'dlAdvPreset') || getVal('quality', 'dlAdvQuality');
     if (preset) params.set('preset', preset);
 
     const resolution = opts.resolution || getVal('resolution', 'dlAdvResolution');
     if (resolution) params.set('resolution', resolution);
+
+    const permPin = opts.permPin || opts.perm_pin || getVal('permPin', 'dlAdvPermPin');
+    if (permPin) params.set('permPin', permPin);
 
     const fps = opts.fps !== undefined ? opts.fps : (opts.fpsLimit !== undefined ? opts.fpsLimit : (opts.fps_limit !== undefined ? opts.fps_limit : getVal('fps', 'dlAdvFpsLimit')));
     if (fps !== undefined && fps !== '') params.set('fps', fps);
@@ -3876,7 +3879,7 @@
           try {
             const res = await apiFetch(`/api/devices/${id}`, 'DELETE');
             if (res && res.success) {
-              await fetchDevices();
+              await loadDeviceFleet(true);
             } else {
               await showAlertModal({
                 title: t('dialog.alert_title') || 'Lỗi',
@@ -4216,14 +4219,17 @@
             fitCanvasToViewport();
             const presetFallbackVi = {
               'native_1to1': '1:1 Chuẩn gốc (Pixel-Perfect)',
+              'native_120_1to1': '1:1 @ 120 FPS Turbo',
               'auto_sync': 'Tự động tối ưu (Auto-Sync)',
+              'extreme_144': '144 FPS Extreme',
               'ultra_120': '120 FPS Siêu mượt',
+              'wan_60_turbo': 'WAN 60 FPS Turbo',
               'speed_60': '60 FPS Mượt mà (720p)',
               'crisp_2k_4k': '2K / 4K Cực nét (95%)',
               'crisp_hd': 'HD Nét (1080p // 85%)',
               'balanced': '30 FPS Cân bằng (900p)',
-              'eco': 'Tiết kiệm băng thông (540p)',
-              'grayscale': 'Tiết kiệm băng thông (Đơn sắc)'
+              'eco': 'Tiết kiệm băng thông (ECO 540p)',
+              'grayscale': 'Đơn sắc siêu nhẹ (Mono)'
             };
             const fName = presetFallbackVi[msg.preset] || msg.preset;
             showToast(t('toast.preset_activated', { preset: fName }), 'success');
@@ -4287,12 +4293,29 @@
           handleTelemetryPulse(msg);
         } else if (msg.type === 'unstick_inputs_result' || msg.type === 'emergency_unstick_result' || msg.type === 'unstick_inputs_response' || msg.type === 'emergency_unstick_response') {
           showToast(t('toast.unstick_success') || 'Đã giải phóng toàn bộ phím và chuột bị kẹt!', 'success');
-        } else if (msg.type === 'unlock_workstation_result') {
+        } else if (msg.type === 'unlock_workstation_result' || msg.type === 'unlock_workstation_response') {
           if (msg.success) {
-            showToast(t('toast.unlock_success') || 'Đã gửi lệnh mở khóa máy trạm!', 'success');
+            showToast(msg.message || t('toast.unlock_success') || 'Đã gửi lệnh mở khóa máy trạm!', 'success');
             document.getElementById('modalSendPassword')?.classList.add('hidden');
+            document.getElementById('secureDesktopBanner')?.classList.add('hidden');
           } else {
-            showToast(t('toast.unlock_failed') || 'Không thể mở khóa máy trạm', 'error');
+            const errTxt = (msg.reason === 'WINLOGON_SYSTEM_REQUIRED' || msg.requires_system)
+              ? (t('toast.unlock_system_required') || 'Máy trạm cần chạy dưới Windows System Service (LocalSystem) để mở khóa Winlogon.')
+              : (msg.message || t('toast.unlock_failed') || 'Không thể mở khóa máy trạm');
+            showToast(errTxt, 'error', 5500);
+          }
+        } else if (msg.type === 'secure_desktop_locked') {
+          const banner = document.getElementById('secureDesktopBanner');
+          if (banner) {
+            banner.classList.toggle('hidden', !msg.locked);
+          }
+        } else if (msg.type === 'auto_wakeup_response') {
+          if (msg.requires_admin) {
+            showToast(msg.message || t('toast.requires_admin'), 'warning');
+          } else if (msg.success) {
+            showToast(msg.message || t('toast.config_saved_success'), 'success');
+          } else {
+            showToast(msg.message || t('toast.generic_error', { message: 'Auto-Wakeup failed' }), 'error');
           }
         } else if (msg.type === 'process_list_response') {
           handleProcessList(msg.processes || []);
@@ -4458,7 +4481,7 @@
           } else {
             showToast(t('toast.resolution_failed'), 'error');
           }
-        } else if (msg.type === 'stream_mode_updated') {
+        } else if (msg.type === 'stream_mode_updated' || msg.type === 'stream_mode_applied') {
           if (msg.stream_mode) {
             currentStreamMode = msg.stream_mode;
             updateStreamModeUI(currentStreamMode);
@@ -4526,14 +4549,17 @@
             showToast(t('toast.requires_admin_power') || t('toast.requires_admin'), 'warning');
           }
         } else if (msg.type === 'host_capabilities') {
-          updateHostAdminGroupUI(Boolean(msg.is_admin), msg.config || null);
+          updateHostAdminGroupUI(Boolean(msg.is_admin), msg.host_config || msg.config || null, msg);
         } else if (msg.type === 'host_config_response') {
-          updateHostAdminGroupUI(Boolean(msg.is_admin), msg.config || null);
-          if (msg.updated) {
-            showToast(msg.requires_admin ? (t('toast.requires_admin') || 'Một số mục yêu cầu quyền Admin trên Host') : 'Đã cập nhật cấu hình máy trạm thành công!', msg.requires_admin ? 'warning' : 'success');
+          updateHostAdminGroupUI(Boolean(msg.is_admin), msg.config || msg.host_config || null, msg);
+          if (msg.updated || msg.success) {
+            showToast(
+              msg.requires_admin ? (t('toast.config_saved_admin_partial') || t('toast.requires_admin')) : (t('toast.config_saved_success') || 'Đã cập nhật cấu hình máy trạm thành công!'),
+              msg.requires_admin ? 'warning' : 'success'
+            );
           }
         } else if (msg.type === 'admin_elevation_response') {
-          updateHostAdminGroupUI(Boolean(msg.is_admin), null);
+          updateHostAdminGroupUI(Boolean(msg.is_admin), null, msg);
           showToast(msg.message || (msg.success ? t('toast.uac_sent') : t('toast.uac_failed')), msg.success ? 'info' : 'warning');
         } else if (msg.type === 'file_create_response') {
           if (msg.result && msg.result.success) {
@@ -4546,13 +4572,15 @@
             showToast(msg.result?.error || t('toast.create_file_failed'), 'error');
           }
         } else if (msg.type === 'file_search_response') {
-          if (msg.result && msg.result.success) {
-            currentExplorerItems = msg.result.items || [];
+          const searchPayload = msg.data || msg.result;
+          if (searchPayload && (searchPayload.success !== false)) {
+            currentExplorerItems = searchPayload.items || searchPayload.results || [];
             filterAndRenderItems();
-            showToast(t('toast.search_results', { count: currentExplorerItems.length, query: msg.result.query || '' }), 'info');
+            showToast(t('toast.search_results', { count: currentExplorerItems.length, query: searchPayload.query || msg.query || '' }), 'info');
           }
         } else if (msg.type === 'wake_on_lan_response') {
-          showToast(msg.result?.message || (msg.result?.success ? t('toast.wol_sent') : t('toast.wol_failed')), msg.result?.success ? 'success' : 'error');
+          const wolRes = msg.result || msg;
+          showToast(wolRes.message || (wolRes.success ? t('toast.wol_sent') : t('toast.wol_failed')), wolRes.success ? 'success' : 'error');
         } else if (msg.type === 'host_disconnected') {
           if (isAwaitingRemoteRestart) {
             handleRemoteRestartReconnecting();
@@ -5927,9 +5955,22 @@
     pendingFrameBlob = data instanceof ArrayBuffer ? new Blob([data], { type: 'image/jpeg' }) : data;
 
     if (!isFrameRendering) {
-      isFrameRendering = true;
-      // Start JPEG decode immediately on background worker thread without artificial setTimeout delay
-      renderQueuedFrame();
+      if (hasExplicitFpsOverride && currentFpsLimit > 0 && !consumeFpsLimitToken(performance.now())) {
+        if (!scheduledLimitRenderTimer) {
+          const delayMs = Math.max(2, Math.floor(1000 / Math.max(1, currentFpsLimit)));
+          scheduledLimitRenderTimer = setTimeout(() => {
+            scheduledLimitRenderTimer = null;
+            if (!isFrameRendering && (pendingFrameBlob || pendingDeltaQueue.length > 0)) {
+              isFrameRendering = true;
+              renderQueuedFrame();
+            }
+          }, delayMs);
+        }
+      } else {
+        isFrameRendering = true;
+        // Start JPEG decode immediately on background worker thread without artificial setTimeout delay
+        renderQueuedFrame();
+      }
     }
   }
 
@@ -6409,11 +6450,12 @@
     'crisp_hd': 'HIGH',
     'balanced': 'STD',
     'speed_60': 'FAST',
-    'grayscale': 'ECO',
-    'ultra_120': 'FAST',
-    'extreme_144': 'FAST',
+    'grayscale': 'MONO',
+    'eco': 'ECO',
+    'ultra_120': '120',
+    'extreme_144': '144',
     'native_120_1to1': '1:1',
-    'wan_60_turbo': 'FAST'
+    'wan_60_turbo': 'WAN60'
   };
 
   function updateQualityMenuUI(preset) {
@@ -6690,7 +6732,7 @@
     }
     currentColorFilter = filterMode;
     try { localStorage.setItem('meikova_color_filter', filterMode); } catch (_) {}
-    const targets = [remoteCanvas, ...document.querySelectorAll('.monitor-tile canvas')].filter(Boolean);
+    const targets = [remoteCanvas, document.getElementById('remoteVideo'), ...document.querySelectorAll('.monitor-tile canvas')].filter(Boolean);
     targets.forEach(c => {
       c.classList.remove('visual-filter--crisp_text', 'visual-filter--night_shield', 'visual-filter--high_contrast');
       if (filterMode !== 'normal') {
@@ -6740,6 +6782,17 @@
         await document.exitPictureInPicture();
         document.getElementById('badgePipActive')?.classList.add('hidden');
         showToast(t('toast.pip_disabled'), 'info');
+        return;
+      }
+      const liveVideoEl = document.getElementById('remoteVideo');
+      const isWebRtcVideoActive = Boolean(liveVideoEl && !liveVideoEl.classList.contains('hidden') && liveVideoEl.srcObject);
+      if (isWebRtcVideoActive && typeof liveVideoEl.requestPictureInPicture === 'function' && document.pictureInPictureEnabled) {
+        liveVideoEl.addEventListener('leavepictureinpicture', () => {
+          document.getElementById('badgePipActive')?.classList.add('hidden');
+        }, { once: true });
+        await liveVideoEl.requestPictureInPicture();
+        document.getElementById('badgePipActive')?.classList.remove('hidden');
+        showToast(t('toast.pip_enabled'), 'success');
         return;
       }
       if (!remoteCanvas || typeof remoteCanvas.captureStream !== 'function' || !document.pictureInPictureEnabled) {
@@ -6907,27 +6960,6 @@
     }
   });
 
-  document.querySelectorAll('#encoderModePills .encoder-pill').forEach(pill => {
-    pill.addEventListener('click', (e) => {
-      e.stopPropagation();
-      currentEncoderMode = pill.getAttribute('data-encoder-mode') || 'auto';
-      document.querySelectorAll('#encoderModePills .encoder-pill').forEach(p => p.classList.toggle('active', p === pill));
-      sendFpsAndEncoderConfig();
-      showToast(t('toast.simd_encoder', { mode: currentEncoderMode.toUpperCase() }), 'info');
-    });
-  });
-
-  const btnToggleStaticCache = document.getElementById('btnToggleStaticCache');
-  if (btnToggleStaticCache) {
-    btnToggleStaticCache.addEventListener('click', (e) => {
-      e.stopPropagation();
-      isStaticCacheEnabled = !isStaticCacheEnabled;
-      btnToggleStaticCache.classList.toggle('active', isStaticCacheEnabled);
-      sendFpsAndEncoderConfig();
-      showToast(isStaticCacheEnabled ? t('toast.zero_cpu_on') : t('toast.zero_cpu_off'), 'info');
-    });
-  }
-
   // Quality Preset Selection in Menu
   document.querySelectorAll('#qualityMenuDropdown .quality-menu-item').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -6957,28 +6989,34 @@
       return;
     }
 
-    if (preset === 'native_1to1') {
+    if (preset === 'native_1to1' || preset === 'native_120_1to1') {
       setDisplayScaleMode(false);
     }
 
     // Flush stale pending frame immediately
     pendingFrameBlob = null;
 
-    ws.send(JSON.stringify({
+    const presetPayload = {
       type: 'set_quality_preset',
       preset: preset,
-      fps_limit: currentFpsLimit > 0 ? currentFpsLimit : 0,
-      uncapped: currentFpsLimit <= 0,
       encoder_mode: currentEncoderMode,
       static_cache: isStaticCacheEnabled,
       stream_mode: currentStreamMode,
       req_id: ++qualityPresetReqId
-    }));
+    };
+    if (hasExplicitFpsOverride) {
+      presetPayload.fps_limit = currentFpsLimit > 0 ? currentFpsLimit : 0;
+      presetPayload.uncapped = currentFpsLimit <= 0;
+    }
+    ws.send(JSON.stringify(presetPayload));
 
     const presetKeyMap = {
       'native_1to1': 'deck.quality_native_1to1',
+      'native_120_1to1': 'deck.quality_native_120_1to1',
       'auto_sync': 'deck.quality_auto_sync',
+      'extreme_144': 'deck.quality_extreme_144',
       'ultra_120': 'deck.quality_ultra_120',
+      'wan_60_turbo': 'deck.quality_wan_60_turbo',
       'speed_60': 'deck.quality_speed',
       'crisp_2k_4k': 'deck.quality_crisp_2k_4k',
       'crisp_hd': 'deck.quality_hd',
@@ -6988,14 +7026,17 @@
     };
     const presetFallbackVi = {
       'native_1to1': '1:1 Chuẩn gốc (Lossless 4:4:4)',
+      'native_120_1to1': '1:1 @ 120 FPS Turbo',
       'auto_sync': 'Tự động đồng bộ (Auto-Sync)',
-      'ultra_120': 'Ưu tiên Phản hồi (Low-Latency)',
+      'extreme_144': '144 FPS Extreme',
+      'ultra_120': '120 FPS Siêu mượt',
+      'wan_60_turbo': 'WAN 60 FPS Turbo',
       'speed_60': 'Ưu tiên Phản hồi (Low-Latency Q58)',
       'crisp_2k_4k': 'Siêu nét 2K / 4K (Ultra Q95)',
       'crisp_hd': 'Sắc nét Cao (High Q82)',
       'balanced': 'Tiêu chuẩn (Balanced Q70)',
-      'eco': 'Tiết kiệm Băng thông (ECO)',
-      'grayscale': 'Tiết kiệm Băng thông (ECO Q40)'
+      'eco': 'Tiết kiệm Băng thông (ECO 540p)',
+      'grayscale': 'Đơn sắc siêu nhẹ (Mono)'
     };
     const key = presetKeyMap[preset] || ('deck.quality_' + preset);
     const friendlyName = (window.MeikovaI18n ? window.MeikovaI18n.t(key) : null) || presetFallbackVi[preset] || preset;
@@ -7703,22 +7744,30 @@
 
   function startRecording() {
     try {
+      const liveVideoEl = document.getElementById('remoteVideo');
+      const isWebRtcVideoActive = Boolean(liveVideoEl && !liveVideoEl.classList.contains('hidden') && liveVideoEl.srcObject);
+      const sourceEl = isWebRtcVideoActive ? liveVideoEl : remoteCanvas;
+      const getSourceDims = () => isWebRtcVideoActive
+        ? { w: liveVideoEl.videoWidth || 1920, h: liveVideoEl.videoHeight || 1080 }
+        : { w: remoteCanvas.width || 1920, h: remoteCanvas.height || 1080 };
       let stream;
       if (isWebcamActive && webcamVideo && webcamVideo.readyState >= 2) {
         const recCanvas = document.createElement('canvas');
-        recCanvas.width = remoteCanvas.width || 1920;
-        recCanvas.height = remoteCanvas.height || 1080;
+        const initDims = getSourceDims();
+        recCanvas.width = initDims.w;
+        recCanvas.height = initDims.h;
         const recCtx = recCanvas.getContext('2d');
 
         function renderComposite() {
           if (!isRecording) return;
-          if (recCanvas.width !== (remoteCanvas.width || 1920) || recCanvas.height !== (remoteCanvas.height || 1080)) {
-            recCanvas.width = remoteCanvas.width || 1920;
-            recCanvas.height = remoteCanvas.height || 1080;
+          const dims = getSourceDims();
+          if (recCanvas.width !== dims.w || recCanvas.height !== dims.h) {
+            recCanvas.width = dims.w;
+            recCanvas.height = dims.h;
           }
 
-          // 1. Remote screen canvas
-          recCtx.drawImage(remoteCanvas, 0, 0, recCanvas.width, recCanvas.height);
+          // 1. Remote screen (WebRTC video or Canvas)
+          recCtx.drawImage(sourceEl, 0, 0, recCanvas.width, recCanvas.height);
 
           // 2. Face Cam PiP (bottom right corner)
           if (isWebcamActive && webcamVideo.readyState >= 2) {
@@ -7771,6 +7820,8 @@
 
         renderComposite();
         stream = recCanvas.captureStream(30);
+      } else if (isWebRtcVideoActive && typeof liveVideoEl.captureStream === 'function') {
+        stream = liveVideoEl.captureStream(30);
       } else {
         stream = remoteCanvas.captureStream(30);
       }
@@ -9616,7 +9667,35 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     } else if (e.ctrlKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       terminalOutput.textContent = '';
+    } else if (e.ctrlKey && e.key.toLowerCase() === 'c' && !terminalCmdInput.value) {
+      const sel = window.getSelection ? window.getSelection().toString() : '';
+      if (!sel && isConnected && ws && ws.readyState === WebSocket.OPEN) {
+        e.preventDefault();
+        ws.send(JSON.stringify({ type: 'terminal_input', command: '\x03' }));
+        terminalOutput.textContent += '^C\n';
+        terminalScreen.scrollTop = terminalScreen.scrollHeight;
+      }
     }
+  });
+
+  function syncTerminalDimensions() {
+    if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN || !terminalScreen || terminalSection?.classList.contains('hidden')) return;
+    const rect = terminalScreen.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const cols = Math.max(40, Math.min(240, Math.floor((rect.width - 24) / 8.2)));
+    const rows = Math.max(12, Math.min(80, Math.floor((rect.height - 24) / 18)));
+    ws.send(JSON.stringify({ type: 'terminal_resize', cols, rows }));
+  }
+  window.addEventListener('resize', syncTerminalDimensions);
+  document.getElementById('btnTermCtrlC')?.addEventListener('click', () => {
+    if (!isConnected || !ws || ws.readyState !== WebSocket.OPEN) {
+      showToast(t('toast.connect_before_terminal'), 'info');
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'terminal_input', command: '\x03' }));
+    terminalOutput.textContent += '^C\n';
+    terminalScreen.scrollTop = terminalScreen.scrollHeight;
+    showToast(t('toast.ctrl_c_sent') || 'Đã gửi Ctrl+C (SIGINT)', 'info', 1800);
   });
 
   btnClearTerminal.addEventListener('click', () => {
@@ -10306,20 +10385,6 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
         combo: combo
       }));
 
-      if (combo === 'cad') {
-        sendHotKeyCombo([0x11, 0x12, 0x2E]);
-      } else if (combo === 'taskmgr') {
-        sendHotKeyCombo([0x11, 0x10, 0x1B]);
-      } else if (combo === 'alttab') {
-        sendHotKeyCombo([0x12, 0x09]);
-      } else if (combo === 'altf4') {
-        sendHotKeyCombo([0x12, 0x73]);
-      } else if (combo === 'win') {
-        sendKeySequence([0x5B]);
-      } else if (combo === 'esc') {
-        sendKeySequence([0x1B]);
-      }
-
       const itemTitle = btn.querySelector('.quality-item-title')?.textContent || combo;
       showToast(t('toast.combo_sent', { combo: itemTitle }) || `Đã gửi: ${itemTitle}`, 'info', 2000);
 
@@ -10363,17 +10428,47 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     });
   });
 
-  // 4. Secure Password Transmission Modal (Zero Clipboard Persistence)
-  btnOpenPasswordModal?.addEventListener('click', () => {
-    snippetsMenuDropdown?.classList.add('hidden');
-    btnSnippetsMenu?.classList.remove('btn-active');
+  // 4. Secure Password / Winlogon Unlock Modal (Zero Clipboard Persistence)
+  let sendPasswordMode = 'text_input';
+
+  function openSendPasswordModal(mode = 'text_input') {
+    sendPasswordMode = (mode === 'unlock_workstation') ? 'unlock_workstation' : 'text_input';
+    const titleEl = document.getElementById('sendPasswordTitle');
+    const descEl = document.getElementById('sendPasswordDesc');
+    const isUnlock = sendPasswordMode === 'unlock_workstation';
+    if (titleEl) {
+      titleEl.textContent = isUnlock
+        ? (t('modal.unlock_workstation_title') || 'Mở Khóa Màn Hình Máy Trạm (Winlogon)')
+        : (t('modal.send_password_title') || 'Gửi Mật Khẩu An Toàn');
+    }
+    if (descEl) {
+      descEl.textContent = isUnlock
+        ? (t('modal.unlock_workstation_desc') || 'Bơm tín hiệu SAS, đánh thức màn hình khóa và nhập mật khẩu / Windows Hello PIN trực tiếp vào Winlogon.')
+        : (t('modal.send_password_desc') || 'Mật khẩu sẽ được truyền trực tiếp vào bàn phím máy trạm qua chuỗi ký tự mà không lưu vào bộ nhớ tạm (Clipboard).');
+    }
+    if (btnConfirmSendPassword) {
+      btnConfirmSendPassword.textContent = isUnlock
+        ? (t('modal.unlock_workstation_btn') || 'Mở Khóa Ngay')
+        : (t('modal.send_password_btn') || 'Gửi Ngay');
+    }
+    if (inputSecurePassword) {
+      inputSecurePassword.placeholder = isUnlock
+        ? (t('modal.unlock_workstation_ph') || 'Nhập mật khẩu hoặc mã PIN Windows...')
+        : (t('snippets.password_placeholder') || 'Nhập mật khẩu cần truyền...');
+      inputSecurePassword.value = '';
+    }
     if (modalSendPassword) {
       modalSendPassword.classList.remove('hidden');
       if (inputSecurePassword) {
-        inputSecurePassword.value = '';
         setTimeout(() => inputSecurePassword.focus(), 60);
       }
     }
+  }
+
+  btnOpenPasswordModal?.addEventListener('click', () => {
+    snippetsMenuDropdown?.classList.add('hidden');
+    btnSnippetsMenu?.classList.remove('btn-active');
+    openSendPasswordModal('text_input');
   });
 
   function closePasswordModal() {
@@ -10382,8 +10477,8 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   }
 
   btnConfirmSendPassword?.addEventListener('click', () => {
-    const pwd = inputSecurePassword?.value;
-    if (!pwd) {
+    const pwd = inputSecurePassword?.value || '';
+    if (sendPasswordMode !== 'unlock_workstation' && !pwd) {
       showToast(t('toast.enter_clip_content'), 'info');
       return;
     }
@@ -10391,9 +10486,15 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       showToast(t('toast.not_connected'), 'info');
       return;
     }
-    ws.send(JSON.stringify({ type: 'text_input', text: pwd }));
-    closePasswordModal();
-    showToast(t('toast.password_sent'), 'success');
+    if (sendPasswordMode === 'unlock_workstation') {
+      ws.send(JSON.stringify({ type: 'unlock_workstation', password: pwd }));
+      closePasswordModal();
+      showToast(t('toast.unlock_sent') || 'Đang gửi lệnh mở khóa Winlogon...', 'info');
+    } else {
+      ws.send(JSON.stringify({ type: 'text_input', text: pwd }));
+      closePasswordModal();
+      showToast(t('toast.password_sent'), 'success');
+    }
   });
 
   btnCancelSendPassword?.addEventListener('click', closePasswordModal);
@@ -12009,8 +12110,9 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   const swDownloadAdvanced = document.getElementById('swDownloadAdvanced');
   const dlAdvancedConfigPanel = document.getElementById('dlAdvancedConfigPanel');
 
-  function buildAdvancedDownloadParams(accountName, userId, relayWs) {
+  function buildAdvancedDownloadParams(accountName, userId, relayWs, baseUrl) {
     const fullUrl = buildHostDownloadUrl('custom-config.json', {
+      baseUrl: baseUrl,
       account: accountName,
       userId: userId,
       relay: relayWs
@@ -12018,7 +12120,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     const urlObj = new URL(fullUrl, window.location.origin);
     const cfgLink = document.getElementById('linkDownloadCustomConfigJson');
     if (cfgLink) {
-      cfgLink.href = `/api/download/custom-config.json?${urlObj.searchParams.toString()}`;
+      cfgLink.href = fullUrl;
     }
     return urlObj.searchParams.toString();
   }
@@ -12143,6 +12245,8 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     if (linkDownloadSetupMac) {
       linkDownloadSetupMac.href = setupMacUrl;
     }
+
+    buildAdvancedDownloadParams(accountName, userId, relayWs, displayUrl);
 
     // Winget CLI command toggle between Host and Client & copy on click
     const txtWingetRelayCmd = document.getElementById('txtWingetRelayCmd');
@@ -12442,6 +12546,10 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
           tunnelNotInstalledBox.classList.add('hidden');
         }
       }
+      const btnRestartTunnelEl = document.getElementById('btnRestartTunnel');
+      if (btnRestartTunnelEl) {
+        btnRestartTunnelEl.classList.toggle('hidden', !st.running);
+      }
     }
 
     async function fetchTunnelStatus() {
@@ -12454,18 +12562,41 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       } catch (_) {}
     }
 
-    async function toggleTunnel() {
+    function getTunnelRequestPayload() {
+      const protocol = document.getElementById('selTunnelProtocol')?.value || 'http2';
+      const ipVersion = document.getElementById('selTunnelIpVersion')?.value || 'auto';
+      const token = (document.getElementById('inpTunnelToken')?.value || '').trim();
+      const hostname = (document.getElementById('inpTunnelHostname')?.value || '').trim();
+      const body = { protocol, ipVersion };
+      if (token) body.token = token;
+      if (hostname) body.hostname = hostname;
+      return body;
+    }
+
+    async function operateTunnel(endpoint) {
       if (isOperating) return;
       isOperating = true;
       if (btnToggleTunnel) btnToggleTunnel.disabled = true;
+      const btnRestartTunnelEl = document.getElementById('btnRestartTunnel');
+      if (btnRestartTunnelEl) btnRestartTunnelEl.disabled = true;
       if (btnToggleTunnelText) btnToggleTunnelText.textContent = ti('tunnel.action_processing', 'Đang xử lý...');
 
       try {
-        const res = await fetch('/api/tunnel/toggle', { method: 'POST' });
+        const headers = { 'Content-Type': 'application/json' };
+        if (typeof sessionToken === 'string' && sessionToken) {
+          headers['Authorization'] = `Bearer ${sessionToken}`;
+        }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(getTunnelRequestPayload())
+        });
         const data = await res.json();
         if (res.ok && data.ok) {
           renderTunnelStatus(data);
-          if (data.running) {
+          if (endpoint === '/api/tunnel/restart') {
+            showToast(t('toast.tunnel_restarted') || 'Đã khởi động lại Cloudflare Tunnel.', 'success');
+          } else if (data.running) {
             showToast(t('toast.tunnel_started'), 'success');
             if (!data.edgeColo || !data.latencyMs) {
               setTimeout(fetchTunnelStatus, 600);
@@ -12484,7 +12615,12 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       } finally {
         isOperating = false;
         if (btnToggleTunnel) btnToggleTunnel.disabled = false;
+        if (btnRestartTunnelEl) btnRestartTunnelEl.disabled = false;
       }
+    }
+
+    async function toggleTunnel() {
+      return operateTunnel('/api/tunnel/toggle');
     }
 
     btnNavTunnel.addEventListener('click', () => {
@@ -12513,6 +12649,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     if (btnToggleTunnel) {
       btnToggleTunnel.addEventListener('click', toggleTunnel);
     }
+    document.getElementById('btnRestartTunnel')?.addEventListener('click', () => operateTunnel('/api/tunnel/restart'));
 
     if (btnCopyTunnelUrl && tunnelUrlInput) {
       btnCopyTunnelUrl.addEventListener('click', async () => {
@@ -12571,8 +12708,21 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     }).catch(() => {});
   }
 
-  function updateHostAdminGroupUI(isAdmin, configObj = null) {
+  let hostIsSystem = false;
+  let hostCapabilities = {};
+
+  function updateHostAdminGroupUI(isAdmin, configObj = null, capMeta = null) {
     hostIsAdmin = Boolean(isAdmin);
+    if (capMeta && typeof capMeta === 'object') {
+      if (capMeta.is_system !== undefined) hostIsSystem = Boolean(capMeta.is_system);
+      hostCapabilities = { ...hostCapabilities, ...capMeta };
+      if (capMeta.os_info) {
+        const osNameEl = document.getElementById('taskHostOsName');
+        const osArchEl = document.getElementById('taskHostOsArch');
+        if (osNameEl) osNameEl.textContent = String(capMeta.os_info);
+        if (osArchEl) osArchEl.textContent = String(capMeta.os_platform || 'Workstation');
+      }
+    }
     if (configObj && typeof configObj === 'object') {
       currentHostConfigState = { ...currentHostConfigState, ...configObj };
     }
@@ -12582,8 +12732,16 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     const adminGroup = document.getElementById('deckAdminGroup');
 
     if (badge) {
-      badge.className = hostIsAdmin ? 'proto-status-pill ready' : 'proto-status-pill closed';
-      badge.textContent = hostIsAdmin ? 'ADMIN: ACTIVE' : 'STANDARD USER';
+      if (hostIsSystem) {
+        badge.className = 'proto-status-pill ready';
+        badge.textContent = 'SYSTEM: FULL';
+      } else if (hostIsAdmin) {
+        badge.className = 'proto-status-pill ready';
+        badge.textContent = 'ADMIN: ACTIVE';
+      } else {
+        badge.className = 'proto-status-pill closed';
+        badge.textContent = 'STANDARD USER';
+      }
     }
     if (banner) {
       banner.classList.toggle('hidden', hostIsAdmin);
@@ -12593,25 +12751,20 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     }
 
     document.querySelectorAll('.admin-gated-btn, [data-requires-admin="true"]').forEach(btn => {
-      btn.disabled = !hostIsAdmin;
-      btn.classList.toggle('admin-disabled', !hostIsAdmin);
+      let supported = true;
+      if (btn.id === 'btnDropdownBlockInput' && hostCapabilities.supports_block_input === false) supported = false;
+      if (btn.id === 'btnDropdownCurtain' && hostCapabilities.supports_privacy_curtain === false) supported = false;
+      btn.disabled = !hostIsAdmin || !supported;
+      btn.classList.toggle('admin-disabled', !hostIsAdmin || !supported);
     });
 
     // Sync Remote Host Config Modal fields
     const swAdmin = document.getElementById('swRemoteHostAdmin');
     if (swAdmin) swAdmin.checked = hostIsAdmin;
-    const adminBox = document.getElementById('remoteHostAdminSettingsGroup');
-    if (adminBox) {
-      adminBox.style.opacity = hostIsAdmin ? '1' : '0.5';
-      adminBox.querySelectorAll('input').forEach(inp => {
-        inp.disabled = !hostIsAdmin;
-      });
-    }
     if (currentHostConfigState) {
       const chkAuto = document.getElementById('chkHostAutostart');
       const chkSleep = document.getElementById('chkHostAntiSleep');
       const chkStealth = document.getElementById('chkHostStealth');
-      const inpFps = document.getElementById('inpHostFpsLimit');
       const chkSvc = document.getElementById('chkHostService247');
       const chkBlk = document.getElementById('chkHostBlockInput');
       const chkCur = document.getElementById('chkHostCurtain');
@@ -12619,9 +12772,9 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       const inpWake = document.getElementById('inpHostWakeTime');
 
       if (chkAuto && currentHostConfigState.autostart !== undefined) chkAuto.checked = Boolean(currentHostConfigState.autostart);
-      if (chkSleep && currentHostConfigState.anti_sleep !== undefined) chkSleep.checked = Boolean(currentHostConfigState.anti_sleep);
+      const keepAwakeVal = currentHostConfigState.keep_awake ?? currentHostConfigState.anti_sleep;
+      if (chkSleep && keepAwakeVal !== undefined) chkSleep.checked = Boolean(keepAwakeVal);
       if (chkStealth && currentHostConfigState.stealth_mode !== undefined) chkStealth.checked = Boolean(currentHostConfigState.stealth_mode);
-      if (inpFps && currentHostConfigState.fps_limit !== undefined) inpFps.value = currentHostConfigState.uncapped_fps ? 0 : (currentHostConfigState.fps_limit || 0);
       const selStream = document.getElementById('selHostStreamMode');
       if (selStream && currentHostConfigState.stream_mode) {
         selStream.value = currentHostConfigState.stream_mode;
@@ -12643,12 +12796,6 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
         selCf.value = currentHostConfigState.color_filter;
         updateColorFilterUI(currentHostConfigState.color_filter);
       }
-      const selPreset = document.getElementById('selHostPreset');
-      if (selPreset && currentHostConfigState.preset) selPreset.value = currentHostConfigState.preset;
-      const inpQuality = document.getElementById('inpHostQuality');
-      if (inpQuality && currentHostConfigState.quality !== undefined) inpQuality.value = currentHostConfigState.quality;
-      const selRes = document.getElementById('selHostResolution');
-      if (selRes && currentHostConfigState.resolution) selRes.value = currentHostConfigState.resolution;
       const chkDpi = document.getElementById('chkHostDpiAware');
       if (chkDpi && (currentHostConfigState.dpi_aware !== undefined || currentHostConfigState.dpiAware !== undefined)) {
         chkDpi.checked = Boolean(currentHostConfigState.dpi_aware ?? currentHostConfigState.dpiAware);
@@ -12665,12 +12812,12 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       if (chkImgClip && (currentHostConfigState.image_clipboard !== undefined || currentHostConfigState.imageClipboard !== undefined)) {
         chkImgClip.checked = Boolean(currentHostConfigState.image_clipboard ?? currentHostConfigState.imageClipboard);
       }
-
-      if (chkSvc && currentHostConfigState.run_as_service !== undefined) chkSvc.checked = Boolean(currentHostConfigState.run_as_service);
+      const svcVal = currentHostConfigState.service_mode ?? currentHostConfigState.run_as_service;
+      if (chkSvc && svcVal !== undefined) chkSvc.checked = Boolean(svcVal);
       if (chkBlk && currentHostConfigState.block_input !== undefined) chkBlk.checked = Boolean(currentHostConfigState.block_input);
       if (chkCur && currentHostConfigState.privacy_curtain !== undefined) chkCur.checked = Boolean(currentHostConfigState.privacy_curtain);
       if (chkWake && currentHostConfigState.auto_wakeup !== undefined) chkWake.checked = Boolean(currentHostConfigState.auto_wakeup);
-      if (inpWake && currentHostConfigState.auto_wakeup_time) inpWake.value = currentHostConfigState.auto_wakeup_time;
+      if (inpWake && currentHostConfigState.auto_wakeup_time) inpWake.value = String(currentHostConfigState.auto_wakeup_time);
     }
   }
 
@@ -12786,8 +12933,15 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
   document.getElementById('btnDropdownUnlockWorkstation')?.addEventListener('click', () => {
     moreToolsMenuDropdown?.classList.add('hidden');
-    modalSendPassword?.classList.remove('hidden');
-    inputSecurePassword?.focus();
+    btnMoreToolsMenu?.classList.remove('btn-active');
+    openSendPasswordModal('unlock_workstation');
+  });
+
+  document.getElementById('btnSecureDesktopElevate')?.addEventListener('click', () => {
+    if (isConnected && ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'request_admin_elevation' }));
+      showToast(t('toast.uac_sent') || 'Đã gửi yêu cầu nâng quyền System Service trên máy trạm.', 'info');
+    }
   });
 
   document.getElementById('btnDropdownRemoteHostConfig')?.addEventListener('click', () => {
@@ -12820,52 +12974,50 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       showToast(t('toast.not_connected'), 'info');
       return;
     }
-    const fpsVal = document.getElementById('inpHostFpsLimit') ? parseInt(document.getElementById('inpHostFpsLimit').value, 10) : (currentFpsLimit || 0);
-    const streamModeVal = document.getElementById('selHostStreamMode') ? document.getElementById('selHostStreamMode').value : (currentStreamMode || 'adaptive_vfr');
-    syncFpsLimitUI(fpsVal);
-    frameCount = 0;
-    lastFpsUpdate = performance.now();
-    lastAcceptedFrameTickTime = 0;
-    fpsTokenBucket = Math.max(6, Math.ceil((currentFpsLimit || 60) * 0.15));
-    lastTokenRefillTime = performance.now();
-    updateStreamModeUI(streamModeVal);
-    const colorFilterVal = document.getElementById('selHostColorFilter') ? document.getElementById('selHostColorFilter').value : (currentColorFilter || 'normal');
-    const autoLockVal = document.getElementById('chkHostAutoLock') ? Boolean(document.getElementById('chkHostAutoLock').checked) : isAutoLockDisconnectEnabled;
+    const streamModeVal = document.getElementById('selHostStreamMode')?.value || currentStreamMode || 'adaptive_vfr';
+    const colorFilterVal = document.getElementById('selHostColorFilter')?.value || currentColorFilter || 'normal';
+    const autoLockEl = document.getElementById('chkHostAutoLock');
+    const autoLockVal = autoLockEl ? Boolean(autoLockEl.checked) : isAutoLockDisconnectEnabled;
     const idleSaverVal = Boolean(document.getElementById('chkHostIdleSaver')?.checked);
-    const presetVal = document.getElementById('selHostPreset') ? document.getElementById('selHostPreset').value : 'balanced';
-    const qualityVal = document.getElementById('inpHostQuality') ? parseInt(document.getElementById('inpHostQuality').value, 10) : (currentQuality || 80);
-    const resolutionVal = document.getElementById('selHostResolution') ? document.getElementById('selHostResolution').value : '0x0';
     const dpiAwareVal = Boolean(document.getElementById('chkHostDpiAware')?.checked);
     const autoUpdateVal = Boolean(document.getElementById('chkHostAutoUpdate')?.checked);
-    const virtualAudioVal = document.getElementById('chkHostVirtualAudio') ? Boolean(document.getElementById('chkHostVirtualAudio').checked) : isAudioActive;
+    const virtualAudioEl = document.getElementById('chkHostVirtualAudio');
+    const virtualAudioVal = virtualAudioEl ? Boolean(virtualAudioEl.checked) : Boolean(currentHostConfigState.virtual_audio);
     const imageClipboardVal = Boolean(document.getElementById('chkHostImageClipboard')?.checked);
+    const keepAwakeVal = Boolean(document.getElementById('chkHostAntiSleep')?.checked);
+    const permPinRaw = (document.getElementById('inpHostPermPin')?.value || '').trim();
 
+    updateStreamModeUI(streamModeVal);
     updateColorFilterUI(colorFilterVal);
     isAutoLockDisconnectEnabled = autoLockVal;
     isIdleFpsSaverEnabled = idleSaverVal;
     document.getElementById('badgeAutoLockActive')?.classList.toggle('hidden', !autoLockVal);
+
     const cfgPayload = {
       autostart: Boolean(document.getElementById('chkHostAutostart')?.checked),
-      anti_sleep: Boolean(document.getElementById('chkHostAntiSleep')?.checked),
+      keep_awake: keepAwakeVal,
+      anti_sleep: keepAwakeVal,
       stealth_mode: Boolean(document.getElementById('chkHostStealth')?.checked),
       auto_lock_on_disconnect: autoLockVal,
       idle_fps_saver: idleSaverVal,
-      fps_limit: fpsVal,
-      uncapped_fps: fpsVal <= 0,
       stream_mode: streamModeVal,
       color_filter: colorFilterVal,
-      preset: presetVal,
-      quality: qualityVal,
-      resolution: resolutionVal,
       dpi_aware: dpiAwareVal,
       auto_update: autoUpdateVal,
       virtual_audio: virtualAudioVal,
       image_clipboard: imageClipboardVal
     };
+    if (permPinRaw) {
+      cfgPayload.perm_pin = permPinRaw;
+    }
     if (hostIsAdmin) {
-      cfgPayload.run_as_service = Boolean(document.getElementById('chkHostService247')?.checked);
-      cfgPayload.block_input = document.getElementById('chkHostBlockInput') ? Boolean(document.getElementById('chkHostBlockInput').checked) : false;
-      cfgPayload.privacy_curtain = document.getElementById('chkHostCurtain') ? Boolean(document.getElementById('chkHostCurtain').checked) : isCurtainActive;
+      const svcChecked = Boolean(document.getElementById('chkHostService247')?.checked);
+      const blkEl = document.getElementById('chkHostBlockInput');
+      const curEl = document.getElementById('chkHostCurtain');
+      cfgPayload.service_mode = svcChecked;
+      cfgPayload.run_as_service = svcChecked;
+      cfgPayload.block_input = blkEl ? Boolean(blkEl.checked) : Boolean(currentHostConfigState.block_input ?? isInputBlocked);
+      cfgPayload.privacy_curtain = curEl ? Boolean(curEl.checked) : Boolean(currentHostConfigState.privacy_curtain ?? isCurtainActive);
       cfgPayload.auto_wakeup = Boolean(document.getElementById('chkHostAutoWake')?.checked);
       cfgPayload.auto_wakeup_time = document.getElementById('inpHostWakeTime')?.value || '07:00';
     }
@@ -13101,11 +13253,11 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     });
     if (mac && mac.trim()) {
       if (isConnected && ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'wake_on_lan_request', mac_address: mac.trim() }));
+        ws.send(JSON.stringify({ type: 'wake_on_lan_request', mac: mac.trim(), mac_address: mac.trim() }));
+        recordClientAudit('WAKE_ON_LAN', { mac: mac.trim() });
       } else {
-        showToast(t('toast.wol_sent_mac', { mac: mac.trim() }), 'success');
+        showToast(t('toast.wol_offline_error') || 'Cần kết nối tới máy trạm trong mạng LAN để gửi Wake-on-LAN.', 'warning');
       }
-      recordClientAudit('WAKE_ON_LAN', { mac: mac.trim() });
     }
   });
 
@@ -13147,6 +13299,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     if (query && query.trim()) {
       ws.send(JSON.stringify({
         type: 'file_search_request',
+        path: remoteCurrentPath || 'desktop',
         root_dir: remoteCurrentPath || 'desktop',
         query: query.trim()
       }));

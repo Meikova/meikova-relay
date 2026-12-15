@@ -122,7 +122,7 @@ def is_running_from_permanent_dir() -> bool:
         return False
 
 
-def copy_exe_to_dir(target_dir: Path, source_config_path: Optional[Path] = None) -> Path:
+def copy_exe_to_dir(target_dir: Path, source_config_path: Optional[Path] = None, overwrite_config: bool = False) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     target_exe = target_dir / get_permanent_exe_path().name
 
@@ -150,14 +150,31 @@ def copy_exe_to_dir(target_dir: Path, source_config_path: Optional[Path] = None)
             pass
 
     perm_config = target_dir / "config.json"
-    if source_config_path and source_config_path.exists() and source_config_path != perm_config:
+    if source_config_path and source_config_path.exists() and source_config_path.resolve() != perm_config.resolve():
         try:
-            if not perm_config.exists():
+            if overwrite_config or not perm_config.exists():
                 shutil.copy2(str(source_config_path), str(perm_config))
         except Exception:
             pass
 
     return target_exe if target_exe.exists() else Path(sys.executable)
+
+
+def sync_config_to_program_data(source_config_path: Optional[Path] = None) -> bool:
+    """Synchronizes user config.json into %ProgramData%\\MeikovaRelayHost\\config.json so LocalSystem Service uses current Room/PIN."""
+    if sys.platform != "win32":
+        return False
+    src = source_config_path or (get_user_install_dir() / "config.json")
+    if not src.exists():
+        return False
+    try:
+        admin_dir = get_admin_install_dir()
+        dst = admin_dir / "config.json"
+        if src.resolve() != dst.resolve():
+            shutil.copy2(str(src), str(dst))
+        return True
+    except Exception:
+        return False
 
 
 def cleanup_legacy_source_files(target_dir: Optional[Path] = None) -> int:
@@ -525,15 +542,18 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
 
     try:
         admin_dir = get_admin_install_dir()
-        exe_path = copy_exe_to_dir(admin_dir, source_config_path)
+        src_cfg = source_config_path or (get_user_install_dir() / "config.json")
+        exe_path = copy_exe_to_dir(admin_dir, src_cfg, overwrite_config=True)
+        sync_config_to_program_data(src_cfg)
 
-        # Install and start Windows Service
-        ok, msg = manage_windows_service("install")
+        # Install/upgrade and start Windows Service (LocalSystem -> Session 1 SYSTEM worker)
+        ok, msg = manage_windows_service("install", start_type="auto")
         if ok:
+            manage_windows_service("stop")
             manage_windows_service("start")
             # Also register machine-wide highest task
             setup_task_scheduler_autostart(enable=True)
-            return True, "Cài đặt Quản trị viên thành công! Windows Service 24/7 đang hoạt động."
+            return True, "Cài đặt Quản trị viên thành công! Windows Service 24/7 (LocalSystem) đang hoạt động."
         return False, msg
     except Exception as e:
         return False, f"Lỗi cài đặt Quản trị viên: {e}"
@@ -655,7 +675,7 @@ def is_windows_service_installed() -> bool:
         return False
 
 
-def manage_windows_service(action: str = "install") -> Tuple[bool, str]:
+def manage_windows_service(action: str = "install", start_type: str = "auto") -> Tuple[bool, str]:
     if sys.platform != "win32":
         return False, "Only supported on Windows"
 
@@ -663,25 +683,50 @@ def manage_windows_service(action: str = "install") -> Tuple[bool, str]:
     exe_path = admin_dir / "MeikovaRelayHost.exe"
     if not exe_path.exists():
         exe_path = ensure_permanent_deployment()
-    bin_cmd = f'"{exe_path}" --service'
+    if getattr(sys, "frozen", False) or exe_path.suffix.lower() == ".exe":
+        bin_cmd = f'"{exe_path}" --service'
+    else:
+        script_path = str(Path(__file__).resolve().parent / "gui_agent.py")
+        bin_cmd = f'"{sys.executable}" "{script_path}" --service'
+
+    sc_start = "demand" if str(start_type).strip().lower() == "demand" else "auto"
 
     if action == "install":
-        args = [
-            "sc.exe", "create", SERVICE_NAME,
-            f"binPath= {bin_cmd}",
-            f"DisplayName= {SERVICE_DISPLAY_NAME}",
-            "start= auto"
-        ]
+        sync_config_to_program_data()
         try:
+            already_exists = is_windows_service_installed()
+            if already_exists:
+                args = [
+                    "sc.exe", "config", SERVICE_NAME,
+                    f"binPath= {bin_cmd}",
+                    f"DisplayName= {SERVICE_DISPLAY_NAME}",
+                    f"start= {sc_start}",
+                    "obj= LocalSystem",
+                ]
+            else:
+                args = [
+                    "sc.exe", "create", SERVICE_NAME,
+                    f"binPath= {bin_cmd}",
+                    f"DisplayName= {SERVICE_DISPLAY_NAME}",
+                    f"start= {sc_start}",
+                    "obj= LocalSystem",
+                ]
             res = subprocess.run(args, capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW)
             if res.returncode == 0:
                 subprocess.run(
-                    ["sc.exe", "description", SERVICE_NAME, "Meikova Relay Unattended Access Service"],
+                    ["sc.exe", "description", SERVICE_NAME, "Meikova Relay Unattended Access Service (LocalSystem Winlogon Bridge)"],
                     capture_output=True,
                     check=False,
                     creationflags=WIN_NO_WINDOW
                 )
-                return True, "Windows Service installed successfully (start=auto)"
+                # Configure automatic SCM recovery on crash or auto-updater binary swap (exit code != 0)
+                subprocess.run(
+                    ["sc.exe", "failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/3000/restart/5000/restart/10000"],
+                    capture_output=True,
+                    check=False,
+                    creationflags=WIN_NO_WINDOW
+                )
+                return True, f"Windows Service configured successfully (start={sc_start}, LocalSystem)"
             return False, res.stderr.strip() or res.stdout.strip()
         except Exception as e:
             return False, str(e)

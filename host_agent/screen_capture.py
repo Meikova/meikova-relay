@@ -386,10 +386,26 @@ class NativeWin32Capture:
         else:
             self.ci = None
 
-    def _attach_desktop(self) -> bool:
-        """Attaches current thread to the active input desktop (handles Winlogon & UAC desktops)."""
+    @staticmethod
+    def _get_desktop_name(hdesk) -> str:
+        if not user32 or not hdesk:
+            return ""
+        try:
+            UOI_NAME = 2
+            buf = ctypes.create_unicode_buffer(128)
+            needed = ctypes.c_uint32(0)
+            ok = user32.GetUserObjectInformationW(hdesk, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+            if ok:
+                return str(buf.value or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _attach_desktop(self) -> Tuple[bool, str, bool]:
+        """Attaches current thread to active input desktop (Default / Winlogon / Screen-saver).
+        Returns (attached_ok, desktop_name, switched_from_previous)."""
         if not user32:
-            return False
+            return False, "", False
         try:
             hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
             if hwinsta:
@@ -397,11 +413,21 @@ class NativeWin32Capture:
                 user32.CloseWindowStation(hwinsta)
             hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
             if not hdesk:
+                # 0x0001 = DESKTOP_READOBJECTS fallback probe if full access denied
                 for desk_name in ('Winlogon', 'default', 'Screen-saver'):
                     hdesk = user32.OpenDesktopW(desk_name, 0, False, 0x01FF)
                     if hdesk:
                         break
             if hdesk:
+                dname = self._get_desktop_name(hdesk)
+                prev_name = getattr(self, "_active_desktop_name", "")
+                switched = bool(prev_name and dname and prev_name.lower() != dname.lower())
+                if not switched and getattr(self, "hdesk", None) and dname and prev_name.lower() == dname.lower():
+                    try:
+                        user32.CloseDesktop(hdesk)
+                    except Exception:
+                        pass
+                    return True, dname, False
                 user32.SetThreadDesktop(hdesk)
                 if getattr(self, "hdesk", None) and self.hdesk != hdesk:
                     try:
@@ -409,10 +435,11 @@ class NativeWin32Capture:
                     except Exception:
                         pass
                 self.hdesk = hdesk
-                return True
+                self._active_desktop_name = dname or "Default"
+                return True, self._active_desktop_name, switched or (not prev_name)
         except Exception:
             pass
-        return False
+        return False, "", False
 
     def refresh_dc(self) -> bool:
         """Releases stale DCs, re-attaches to active input desktop, and acquires fresh user32.GetDC(0)."""
@@ -488,6 +515,10 @@ class NativeWin32Capture:
         return True
 
     def grab(self, left: int, top: int, w: int, h: int, suppress_standard_cursor: bool = False):
+        # Always verify active desktop; switch DC immediately on Default <-> Winlogon transitions
+        ok_desk, _dname, switched = self._attach_desktop()
+        if switched:
+            self.refresh_dc()
         if not self._ensure_bitmap(w, h):
             return None, None, False
         # Pure SRCCOPY without CAPTUREBLT prevents Windows 10/11 DWM composition stall (~30ms lock)
@@ -622,6 +653,8 @@ class ScreenCapture:
         self._bg_stop_event = threading.Event()
         self._bg_wake_event = threading.Event()
         self._last_poll_ts: float = 0.0
+        self.current_desktop_name: str = "Default"
+        self.secure_desktop_access_denied: bool = False
 
     def notify_input_activity(self, duration: float = 0.12, force_reencode: bool = False):
         """Marks the screen as actively receiving user keyboard/mouse input so the background producer
@@ -685,26 +718,45 @@ class ScreenCapture:
         return cam_map.get(monitor_idx)
 
     def _attach_window_station(self, force: bool = False) -> bool:
-        """Attaches current calling thread to active input desktop (throttled to avoid per-frame kernel overhead)."""
+        """Per-frame active input desktop probe (Default <-> Winlogon / UAC) with zero handle leak."""
         if not user32:
             return True
-        now = time.perf_counter()
-        if not force and getattr(self._tls, "attached", False):
-            last_ts = getattr(self._tls, "last_attach_ts", 0.0)
-            if now - last_ts < 1.0:
-                return True
         try:
-            hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
-            if hwinsta:
-                user32.SetProcessWindowStation(hwinsta)
-                user32.CloseWindowStation(hwinsta)
+            if not getattr(self._tls, "winsta_attached", False):
+                hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
+                if hwinsta:
+                    user32.SetProcessWindowStation(hwinsta)
+                    user32.CloseWindowStation(hwinsta)
+                self._tls.winsta_attached = True
             hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
             if not hdesk:
+                # Non-SYSTEM processes receive ERROR_ACCESS_DENIED (5) when Winlogon / UAC is active
+                err_code = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+                if err_code == 0 and hasattr(ctypes, "windll"):
+                    try:
+                        err_code = int(ctypes.windll.kernel32.GetLastError() or 0)
+                    except Exception:
+                        err_code = 0
+                if err_code == 5:
+                    self.secure_desktop_access_denied = True
+                    self.current_desktop_name = "Winlogon"
+                    return False
                 for desk_name in ('Winlogon', 'default', 'Screen-saver'):
                     hdesk = user32.OpenDesktopW(desk_name, 0, False, 0x01FF)
                     if hdesk:
                         break
             if hdesk:
+                self.secure_desktop_access_denied = False
+                dname = NativeWin32Capture._get_desktop_name(hdesk) or "Default"
+                prev_name = getattr(self._tls, "desktop_name", "")
+                switched = bool(prev_name and dname.lower() != prev_name.lower())
+                if not force and prev_name and not switched:
+                    try:
+                        user32.CloseDesktop(hdesk)
+                    except Exception:
+                        pass
+                    self.current_desktop_name = dname
+                    return True
                 user32.SetThreadDesktop(hdesk)
                 old_hdesk = getattr(self._tls, "hdesk", None)
                 if old_hdesk and old_hdesk != hdesk:
@@ -713,8 +765,24 @@ class ScreenCapture:
                     except Exception:
                         pass
                 self._tls.hdesk = hdesk
+                self._tls.desktop_name = dname
+                self.current_desktop_name = dname
+                if switched:
+                    # Desktop switched (Default <-> Winlogon): invalidate stale DC, geometry cache & delta reference
+                    self._cached_geom = None
+                    self._last_frame_hash = None
+                    if hasattr(self, "invalidate_delta_reference"):
+                        self.invalidate_delta_reference()
+                    if hasattr(self, "request_video_keyframe"):
+                        self.request_video_keyframe()
+                    cap_tls = getattr(self._tls, "native_cap", None)
+                    if cap_tls is not None:
+                        try:
+                            cap_tls.refresh_dc()
+                        except Exception:
+                            pass
             self._tls.attached = True
-            self._tls.last_attach_ts = now
+            self._tls.last_attach_ts = time.perf_counter()
             return True
         except Exception:
             return False
@@ -1401,13 +1469,19 @@ class ScreenCapture:
             if encoded:
                 return encoded
         sub = np.ascontiguousarray(full_arr[ry : ry + rh, rx : rx + rw])
-        if grayscale and cv2 is not None:
-            sub_gray = cv2.cvtColor(sub, cv2.COLOR_BGRA2GRAY)
-            if _CTYPES_TJ.available and sub_gray.flags["C_CONTIGUOUS"]:
-                encoded = _CTYPES_TJ.encode_raw(sub_gray, rw, rh, rw, TJPF_GRAY, quality, subsampling, True)
-                if encoded:
-                    return encoded
-            return self._encode_cv2_jpeg(sub_gray, quality, subsampling, grayscale=True)
+        if grayscale:
+            if cv2 is not None:
+                sub_gray = cv2.cvtColor(sub, cv2.COLOR_BGRA2GRAY)
+                if _CTYPES_TJ.available and sub_gray.flags["C_CONTIGUOUS"]:
+                    encoded = _CTYPES_TJ.encode_raw(sub_gray, rw, rh, rw, TJPF_GRAY, quality, subsampling, True)
+                    if encoded:
+                        return encoded
+                return self._encode_cv2_jpeg(sub_gray, quality, subsampling, grayscale=True)
+            # Pillow grayscale fallback when OpenCV is unavailable (prevents color leaks in MKD1 delta rects)
+            img = Image.frombuffer("RGB", (rw, rh), sub.tobytes(), "raw", "BGRX", 0, 1).convert("L")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=quality, optimize=False)
+            return buf.getvalue()
         if _PY_TJ is not None:
             try:
                 subsamp_map = {0: TJSAMP_444, 1: TJSAMP_422, 2: TJSAMP_420}
@@ -1804,10 +1878,13 @@ class ScreenCapture:
             is_input_active = now < getattr(self, "_input_dirty_until", 0.0)
 
             # Tier 1A (Windows GPU DXGI Desktop Duplication via bettercam/dxcam on single-monitor OR selected monitor in multi-monitor setups)
+            # Never use DXGI on Winlogon / Screen-saver Secure Desktop where DuplicateOutput returns DXGI_ERROR_ACCESS_LOST / frozen frames
+            is_secure_desktop = str(getattr(self, "current_desktop_name", "Default") or "Default").lower() != "default"
             enc_mode = str(getattr(self, "encoder_mode", "auto") or "auto").lower()
             dxgi_single_target = (len(self.monitors) == 1) or (self.active_monitor_id >= 1)
             try_dxgi = (
                 sys.platform == "win32"
+                and not is_secure_desktop
                 and dxcam_lib is not None
                 and dxgi_single_target
                 and enc_mode in ("auto", "dxcam", "dxgi")

@@ -21,8 +21,8 @@
   <meta name="apple-mobile-web-app-title" content="Meikova Relay">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   
-  <link rel="stylesheet" href="/css/tokens.css?v=1.8.7">
-  <link rel="stylesheet" href="/css/style.css?v=1.8.7">
+  <link rel="stylesheet" href="/css/tokens.css?v=1.9.0">
+  <link rel="stylesheet" href="/css/style.css?v=1.9.0">
 </head>
 <body>
 
@@ -175,7 +175,7 @@
           <div class="landing-hero-left">
             <div class="landing-telemetry-badge mono-font">
               <span class="status-dot online"></span>
-              <span data-i18n="landing.badge">v1.8.7 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS</span>
+              <span data-i18n="landing.badge">v1.9.0 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS</span>
             </div>
 
             <h1 class="landing-hero-title brand-font" data-i18n="landing.hero_title">ĐIỀU KHIỂN TỪ XA ĐA NỀN TẢNG CHÍNH XÁC CAO</h1>
@@ -1164,6 +1164,12 @@
             <span id="networkSyncText" data-i18n="deck.network_syncing">Đang đồng bộ khung hình mới nhất...</span>
           </div>
         </div>
+        <!-- Secure Desktop / Lock Screen Privilege Notice Banner -->
+        <div id="secureDesktopBanner" class="secure-desktop-banner hidden" role="alert">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span id="secureDesktopBannerText" data-i18n="deck.secure_desktop_locked">Màn hình khóa / UAC đang bật. Cần chạy Host dưới Windows System Service (LocalSystem) để điều khiển.</span>
+          <button type="button" id="btnSecureDesktopElevate" class="btn-pill" style="height: 24px; padding: 0 10px; font-size: 0.7rem; background: #fbbf24; color: #000; font-weight: 700; flex-shrink: 0;" data-i18n="deck.secure_desktop_elevate">Cấp quyền System</button>
+        </div>
         <div id="unconnectedScreenGuard" class="unconnected-screen-guard">
           <!-- Ambient orbital scanner backdrop -->
           <div class="guard-ambient-backdrop" aria-hidden="true">
@@ -1190,7 +1196,7 @@
           </div>
           <div class="guard-telemetry guard-telemetry--br mono-font" aria-hidden="true">
             <span class="telemetry-label" data-i18n="deck.telemetry_engine">ENGINE</span>
-            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.8.7</span>
+            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.9.0</span>
           </div>
 
           <!-- Central Ambient Glass Instrument Card -->
@@ -1360,6 +1366,7 @@
           <option value="crisp_hd" data-i18n="remote.opt_crisp_hd">HD Nét (85%)</option>
           <option value="balanced" selected data-i18n="remote.opt_balanced">30 FPS Cân bằng</option>
           <option value="grayscale" data-i18n="remote.opt_grayscale">Tiết kiệm băng thông</option>
+          <option value="eco" data-i18n="remote.opt_eco">Tiết kiệm băng thông (ECO 540p)</option>
         </select>
 
         <!-- 1-Click Display Auto-Sync Button -->
@@ -2058,6 +2065,30 @@
             </div>
             <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
           </button>
+          <button type="button" class="quality-menu-item" data-preset="native_120_1to1">
+            <span class="quality-item-badge">1:1 120</span>
+            <div class="quality-item-text">
+              <div class="quality-item-title" data-i18n="deck.quality_native_120_1to1">1:1 @ 120 FPS Turbo</div>
+              <div class="quality-item-desc" data-i18n="deck.quality_native_120_1to1_desc">Độ phân giải gốc 1:1 nén SIMD 4:2:0 Q85 khóa cứng 120 FPS</div>
+            </div>
+            <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+          </button>
+          <button type="button" class="quality-menu-item" data-preset="extreme_144">
+            <span class="quality-item-badge">144HZ</span>
+            <div class="quality-item-text">
+              <div class="quality-item-title" data-i18n="deck.quality_extreme_144">144 FPS Extreme (Esports)</div>
+              <div class="quality-item-desc" data-i18n="deck.quality_extreme_144_desc">Tốc độ quét 144Hz cực đại cho màn hình Gaming &amp; LAN</div>
+            </div>
+            <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+          </button>
+          <button type="button" class="quality-menu-item" data-preset="ultra_120">
+            <span class="quality-item-badge">120HZ</span>
+            <div class="quality-item-text">
+              <div class="quality-item-title" data-i18n="deck.quality_ultra_120">120 FPS Siêu mượt</div>
+              <div class="quality-item-desc" data-i18n="deck.quality_ultra_120_desc">Độ trễ tối thiểu, tối ưu gaming &amp; cuộn mượt mà</div>
+            </div>
+            <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+          </button>
           <button type="button" class="quality-menu-item" data-preset="crisp_2k_4k">
             <span class="quality-item-badge">ULTRA</span>
             <div class="quality-item-text">
@@ -2082,6 +2113,14 @@
             </div>
             <span class="quality-check"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
           </button>
+          <button type="button" class="quality-menu-item" data-preset="wan_60_turbo">
+            <span class="quality-item-badge">WAN60</span>
+            <div class="quality-item-text">
+              <div class="quality-item-title" data-i18n="deck.quality_wan_60_turbo">WAN 60 FPS Turbo (Quốc tế)</div>
+              <div class="quality-item-desc" data-i18n="deck.quality_wan_60_turbo_desc">Tối ưu gói tin siêu gọn giữ 60 FPS mượt qua Cloud / WAN</div>
+            </div>
+            <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+          </button>
           <button type="button" class="quality-menu-item" data-preset="speed_60">
             <span class="quality-item-badge">FAST</span>
             <div class="quality-item-text">
@@ -2091,10 +2130,18 @@
             <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
           </button>
           <button type="button" class="quality-menu-item" data-preset="grayscale">
-            <span class="quality-item-badge">ECO</span>
+            <span class="quality-item-badge">MONO</span>
             <div class="quality-item-text">
               <div class="quality-item-title" data-i18n="deck.quality_grayscale">Tiết kiệm Băng thông (ECO Q40)</div>
               <div class="quality-item-desc" data-i18n="deck.quality_grayscale_desc">Chế độ đơn sắc siêu nhẹ (~10 KB/khung) khi mạng 3G/4G yếu</div>
+            </div>
+            <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
+          </button>
+          <button type="button" class="quality-menu-item" data-preset="eco">
+            <span class="quality-item-badge">ECO</span>
+            <div class="quality-item-text">
+              <div class="quality-item-title" data-i18n="deck.quality_eco">Tiết kiệm băng thông (ECO)</div>
+              <div class="quality-item-desc" data-i18n="deck.quality_eco_desc">Thu nhỏ 540p siêu tiết kiệm băng thông cho mạng 3G/4G rất yếu</div>
             </div>
             <span class="quality-check hidden"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></span>
           </button>
@@ -2412,6 +2459,7 @@
         <button type="button" class="term-quick-chip mono-font" data-term-cmd="netstat -ano">netstat -ano</button>
         <button type="button" class="term-quick-chip mono-font" data-term-cmd="tasklist">tasklist</button>
         <button type="button" class="term-quick-chip mono-font" data-term-cmd="dir">dir / ls</button>
+        <button type="button" id="btnTermCtrlC" class="term-quick-chip mono-font" style="border-color: rgba(239, 68, 68, 0.45); color: #f87171;" data-i18n-title="terminal.btn_ctrl_c_title" title="Gửi tín hiệu ngắt lệnh đang chạy (Ctrl+C)">Ctrl+C</button>
       </div>
       <div id="terminalScreen" class="terminal-screen mono-font" tabindex="0" title="Nhấn vào màn hình để gõ lệnh trực tiếp" data-i18n-title="terminal.screen_title"><div id="terminalOutput"></div><div class="terminal-prompt-row">
           <span class="terminal-prompt-prefix">PS &gt;&nbsp;</span>
@@ -2450,8 +2498,8 @@
         </div>
         <div class="telemetry-card">
           <div class="telemetry-card-title" data-i18n="tasks.os_title">Hệ điều hành</div>
-          <div class="telemetry-value brand-font" style="font-size: 1.15rem; padding-top: 4px;">Windows 11</div>
-          <div class="telemetry-sub mono-font" style="margin-top: 14px;">64-bit Workstation</div>
+          <div class="telemetry-value brand-font" id="taskHostOsName" style="font-size: 1.15rem; padding-top: 4px;">--</div>
+          <div class="telemetry-sub mono-font" id="taskHostOsArch" style="margin-top: 14px;" data-i18n="tasks.measuring">Đang đo...</div>
         </div>
       </div>
 
@@ -3262,11 +3310,32 @@
               <label for="dlAdvQuality" data-i18n="dl_modal.adv_quality">Chế độ hình ảnh mặc định</label>
               <select id="dlAdvQuality" class="instrument-input mono-font">
                 <option value="auto_sync" data-i18n="modal.opt_auto_sync">Auto-Sync (Tự động tối ưu)</option>
-                <option value="native_1to1">1:1 Pixel-Perfect (4:4:4)</option>
-                <option value="ultra_120">Ultra 120+ FPS</option>
-                <option value="crisp_2k_4k">2K / 4K Ultra Crisp</option>
+                <option value="native_1to1" data-i18n="remote.opt_native_1to1">1:1 Pixel-Perfect (4:4:4)</option>
+                <option value="native_120_1to1" data-i18n="deck.quality_native_120_1to1">1:1 @ 120 FPS Turbo</option>
+                <option value="ultra_120" data-i18n="remote.opt_ultra_120">Ultra 120+ FPS</option>
+                <option value="extreme_144" data-i18n="deck.quality_extreme_144">144 FPS Extreme</option>
+                <option value="crisp_2k_4k" data-i18n="remote.opt_crisp_2k_4k">2K / 4K Ultra Crisp</option>
+                <option value="crisp_hd" data-i18n="remote.opt_crisp_hd">HD Nét (85%)</option>
                 <option value="balanced" data-i18n="modal.opt_balanced">Balanced (Tiêu chuẩn)</option>
+                <option value="wan_60_turbo" data-i18n="remote.opt_wan_60_turbo">WAN 60 FPS Turbo</option>
+                <option value="speed_60" data-i18n="remote.opt_speed_60">60 FPS Mượt mà</option>
+                <option value="grayscale" data-i18n="remote.opt_grayscale">Đơn sắc (Mono)</option>
+                <option value="eco" data-i18n="remote.opt_eco">Tiết kiệm (ECO 540p)</option>
               </select>
+            </div>
+            <div class="dl-adv-field">
+              <label for="dlAdvResolution" data-i18n="dl_modal.adv_resolution">Độ phân giải mục tiêu</label>
+              <select id="dlAdvResolution" class="instrument-input mono-font">
+                <option value="0x0" data-i18n="dl_modal.adv_res_native">Giữ gốc (Native)</option>
+                <option value="1280x720">1280x720 (HD)</option>
+                <option value="1920x1080">1920x1080 (FHD)</option>
+                <option value="2560x1440">2560x1440 (2K QHD)</option>
+                <option value="3840x2160">3840x2160 (4K UHD)</option>
+              </select>
+            </div>
+            <div class="dl-adv-field">
+              <label for="dlAdvPermPin" data-i18n="dl_modal.adv_perm_pin">Mã PIN cố định (Permanent PIN)</label>
+              <input type="text" id="dlAdvPermPin" class="instrument-input mono-font" maxlength="32" placeholder="Để trống nếu dùng PIN ngẫu nhiên" data-i18n-placeholder="dl_modal.adv_perm_pin_ph">
             </div>
             <div class="dl-adv-field">
               <label for="dlAdvWakeTime" data-i18n="dl_modal.adv_wake_time">Hẹn giờ tự thức dậy (Auto-Wakeup)</label>
@@ -3290,6 +3359,12 @@
             <label class="dl-adv-check"><input type="checkbox" id="dlAdvAutoWakeup"> <span data-i18n="dl_modal.adv_autowake">Bật BIOS RTC Auto-Wakeup</span></label>
             <label class="dl-adv-check"><input type="checkbox" id="dlAdvBlockInput"> <span data-i18n="dl_modal.adv_block_input">Khóa chuột/phím khi kết nối</span></label>
             <label class="dl-adv-check"><input type="checkbox" id="dlAdvCurtain"> <span data-i18n="dl_modal.adv_curtain">Bật màn hình riêng tư (Curtain)</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvAutoLock"> <span data-i18n="dl_modal.adv_autolock">Tự khóa màn hình khi ngắt kết nối</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvIdleSaver"> <span data-i18n="dl_modal.adv_idle_saver">Tiết kiệm CPU khi màn hình tĩnh</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvDpiAware" checked> <span data-i18n="dl_modal.adv_dpi_aware">Tương thích màn hình High DPI</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvAutoUpdate" checked> <span data-i18n="dl_modal.adv_auto_update">Tự động cập nhật không gián đoạn</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvVirtualAudio"> <span data-i18n="dl_modal.adv_virtual_audio">Kích hoạt âm thanh máy trạm (Audio)</span></label>
+            <label class="dl-adv-check"><input type="checkbox" id="dlAdvImageClipboard" checked> <span data-i18n="dl_modal.adv_image_clipboard">Đồng bộ Clipboard hình ảnh &amp; tệp</span></label>
           </div>
           <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 8px; flex-wrap: wrap;">
             <span class="mono-font" style="font-size: 0.7rem; color: var(--text-muted);" data-i18n="dl_modal.adv_summary_hint">Các bộ cài bên dưới sẽ tự động nhúng toàn bộ tham số nâng cao đã chọn.</span>
@@ -3692,10 +3767,41 @@
             <span id="tunnelStatusBadgeDot" class="status-dot tunnel-dot tunnel-dot--idle"></span>
             <div id="tunnelStatusText" class="tunnel-status-text" data-i18n="tunnel.status_idle">Đang tắt</div>
           </div>
-          <button id="btnToggleTunnel" class="btn-pill btn-tunnel-action" type="button">
-            <span id="btnToggleTunnelText" data-i18n="tunnel.action_start">Bật</span>
-          </button>
+          <div style="display: flex; align-items: center; gap: 6px;">
+            <button id="btnRestartTunnel" class="btn-pill hidden" type="button" style="padding: 6px 10px; font-size: 0.75rem;" data-i18n="tunnel.action_restart">Khởi động lại</button>
+            <button id="btnToggleTunnel" class="btn-pill btn-tunnel-action" type="button">
+              <span id="btnToggleTunnelText" data-i18n="tunnel.action_start">Bật</span>
+            </button>
+          </div>
         </div>
+        <details id="tunnelAdvancedDetails" style="margin-top: 10px; text-align: left;">
+          <summary class="mono-font" style="cursor: pointer; font-size: 0.72rem; color: var(--text-muted); user-select: none;" data-i18n="tunnel.adv_toggle">Tùy chọn nâng cao (Giao thức / IP / Named Tunnel)</summary>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px;">
+            <div>
+              <label for="selTunnelProtocol" class="mono-font" style="display:block; font-size:0.68rem; color:var(--text-muted); margin-bottom:3px;" data-i18n="tunnel.protocol_label">Giao thức kết nối</label>
+              <select id="selTunnelProtocol" class="instrument-input mono-font" style="width:100%; font-size:0.74rem; padding:5px 8px;">
+                <option value="http2">HTTP/2 (TCP)</option>
+                <option value="quic">QUIC (UDP)</option>
+              </select>
+            </div>
+            <div>
+              <label for="selTunnelIpVersion" class="mono-font" style="display:block; font-size:0.68rem; color:var(--text-muted); margin-bottom:3px;" data-i18n="tunnel.ip_version_label">Phiên bản IP Edge</label>
+              <select id="selTunnelIpVersion" class="instrument-input mono-font" style="width:100%; font-size:0.74rem; padding:5px 8px;">
+                <option value="auto" data-i18n="tunnel.ip_auto">Tự động (Auto)</option>
+                <option value="4">IPv4</option>
+                <option value="6">IPv6</option>
+              </select>
+            </div>
+            <div style="grid-column: 1 / -1;">
+              <label for="inpTunnelToken" class="mono-font" style="display:block; font-size:0.68rem; color:var(--text-muted); margin-bottom:3px;" data-i18n="tunnel.named_token_label">Tunnel Token (Tùy chọn)</label>
+              <input type="password" id="inpTunnelToken" class="instrument-input mono-font" style="width:100%; font-size:0.74rem; padding:5px 8px; box-sizing:border-box;" placeholder="Dán token Cloudflare Named Tunnel nếu có" data-i18n-placeholder="tunnel.named_token_ph" autocomplete="off">
+            </div>
+            <div style="grid-column: 1 / -1;">
+              <label for="inpTunnelHostname" class="mono-font" style="display:block; font-size:0.68rem; color:var(--text-muted); margin-bottom:3px;" data-i18n="tunnel.named_host_label">Tên miền riêng (Hostname)</label>
+              <input type="text" id="inpTunnelHostname" class="instrument-input mono-font" style="width:100%; font-size:0.74rem; padding:5px 8px; box-sizing:border-box;" placeholder="VD: relay.domain.com" data-i18n-placeholder="tunnel.named_host_ph" autocomplete="off">
+            </div>
+          </div>
+        </details>
       </div>
 
       <!-- Active Tunnel URL & QR Box -->
@@ -3789,7 +3895,7 @@
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
       </div>
-      <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;" data-i18n="modal.send_password_desc">
+      <p id="sendPasswordDesc" style="font-size: 12px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.5;" data-i18n="modal.send_password_desc">
         Mật khẩu sẽ được truyền trực tiếp vào bàn phím máy trạm qua chuỗi ký tự mà không lưu vào bộ nhớ tạm (Clipboard).
       </p>
       <input type="password" id="inputSecurePassword" class="input-field" placeholder="Nhập mật khẩu cần truyền..." data-i18n-placeholder="snippets.password_placeholder" style="width: 100%; margin-bottom: 14px; box-sizing: border-box;">
@@ -4016,6 +4122,118 @@
               <span class="ambient-toggle__slider"></span>
             </label>
           </div>
+
+          <div class="host-cfg-row">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #f43f5e; background: rgba(244, 63, 94, 0.12); border: 1px solid rgba(244, 63, 94, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.auto_lock">Tự khóa khi ngắt kết nối</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.auto_lock_desc">Khóa màn hình máy trạm ngay lập tức khi phiên điều khiển từ xa kết thúc.</div>
+              </div>
+            </div>
+            <label class="ambient-toggle">
+              <input type="checkbox" id="chkHostAutoLock">
+              <span class="ambient-toggle__slider"></span>
+            </label>
+          </div>
+
+          <div class="host-cfg-row">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #06b6d4; background: rgba(6, 182, 212, 0.12); border: 1px solid rgba(6, 182, 212, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.virtual_audio">Truyền âm thanh máy trạm</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.virtual_audio_desc">Thu âm thanh hệ thống qua WASAPI Loopback truyền thời gian thực.</div>
+              </div>
+            </div>
+            <label class="ambient-toggle">
+              <input type="checkbox" id="chkHostVirtualAudio">
+              <span class="ambient-toggle__slider"></span>
+            </label>
+          </div>
+
+          <div class="host-cfg-row">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #fbbf24; background: rgba(251, 191, 36, 0.12); border: 1px solid rgba(251, 191, 36, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.block_input">Chặn chuột &amp; bàn phím vật lý</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.block_input_desc">Vô hiệu hóa can thiệp trực tiếp từ người ngồi trước máy trạm (Cần Admin).</div>
+              </div>
+            </div>
+            <label class="ambient-toggle">
+              <input type="checkbox" id="chkHostBlockInput">
+              <span class="ambient-toggle__slider"></span>
+            </label>
+          </div>
+
+          <div class="host-cfg-row">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #34d399; background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.curtain">Màn hình riêng tư (Curtain)</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.curtain_desc">Tối đen màn hình vật lý máy trạm chống người ngoài nhìn trộm (Cần Admin).</div>
+              </div>
+            </div>
+            <label class="ambient-toggle">
+              <input type="checkbox" id="chkHostCurtain">
+              <span class="ambient-toggle__slider"></span>
+            </label>
+          </div>
+
+          <div class="host-cfg-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: var(--accent); background: oklch(var(--acc) / 0.12); border: 1px solid oklch(var(--acc) / 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.stream_mode">Phương thức truyền hình (Stream Mode)</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.stream_mode_desc">Điều chỉnh nhịp đẩy khung hình giữa tiết kiệm băng thông, mượt liên tục hoặc hủy khung trễ.</div>
+              </div>
+            </div>
+            <select id="selHostStreamMode" class="instrument-input mono-font" style="width: 100%; padding: 6px 10px; font-size: 0.78rem;">
+              <option value="adaptive_vfr" data-i18n="deck.stream_mode_vfr">Adaptive VFR</option>
+              <option value="continuous_cfr" data-i18n="deck.stream_mode_cfr">Continuous CFR</option>
+              <option value="low_latency_drop" data-i18n="deck.stream_mode_drop">Zero-Queue Drop</option>
+            </select>
+          </div>
+
+          <div class="host-cfg-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #a855f7; background: rgba(168, 85, 247, 0.12); border: 1px solid rgba(168, 85, 247, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 2a10 10 0 0 0 0 20V2z"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.color_filter">Bộ lọc hiển thị (Visual Filter)</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.color_filter_desc">Áp dụng bộ lọc tăng độ nét chữ, bảo vệ mắt ban đêm hoặc tương phản cao.</div>
+              </div>
+            </div>
+            <select id="selHostColorFilter" class="instrument-input mono-font" style="width: 100%; padding: 6px 10px; font-size: 0.78rem;">
+              <option value="normal" data-i18n="deck.color_filter_normal">Standard</option>
+              <option value="crisp_text" data-i18n="deck.color_filter_crisp">Crisp Text</option>
+              <option value="night_shield" data-i18n="deck.color_filter_night">Night Shield</option>
+              <option value="high_contrast" data-i18n="deck.color_filter_contrast">High Contrast</option>
+            </select>
+          </div>
+
+          <div class="host-cfg-row" style="flex-direction: column; align-items: stretch; gap: 8px;">
+            <div class="host-cfg-row__left">
+              <div class="host-cfg-icon" style="color: #eab308; background: rgba(234, 179, 8, 0.12); border: 1px solid rgba(234, 179, 8, 0.3);">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+              </div>
+              <div class="host-cfg-row__text">
+                <div class="host-cfg-row__title" data-i18n="host_cfg.perm_pin">Mã PIN cố định (Permanent PIN)</div>
+                <div class="host-cfg-row__desc" data-i18n="host_cfg.perm_pin_desc">Đặt mật mã cố định 4-32 ký tự để truy cập không cần đổi PIN mỗi lần khởi động lại.</div>
+              </div>
+            </div>
+            <input type="text" id="inpHostPermPin" class="instrument-input mono-font" maxlength="32" placeholder="Để trống nếu giữ nguyên" data-i18n-placeholder="host_cfg.perm_pin_ph" style="width: 100%; padding: 6px 10px; font-size: 0.78rem; box-sizing: border-box;">
+          </div>
         </div>
 </div>
 
@@ -4058,13 +4276,13 @@
     </div>
   </div>
 
-  <script src="/js/i18n.js?v=1.8.7"></script>
-  <script src="/js/sync_engine.js?v=1.8.7"></script>
-  <script src="/js/app.js?v=1.8.7"></script>
+  <script src="/js/i18n.js?v=1.9.0"></script>
+  <script src="/js/sync_engine.js?v=1.9.0"></script>
+  <script src="/js/app.js?v=1.9.0"></script>
   <script>
     if ('serviceWorker' in navigator && !window.pywebview) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js?v=1.8.7').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.9.0').then((reg) => {
           document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
               reg.update().catch(() => {});

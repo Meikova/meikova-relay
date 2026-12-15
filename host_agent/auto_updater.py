@@ -188,8 +188,13 @@ def apply_update(
             except Exception:
                 pass
 
-        # Filter out existing --updated from argv to avoid duplication
+        # When running as Session-1 --system-worker under Windows SCM Service, do NOT spawn a duplicate
+        # detached child; exit with code 42 so Session-0 SCM restarts BOTH Service and Worker cleanly on new binary.
         raw_args = restart_args if restart_args is not None else sys.argv[1:]
+        if "--system-worker" in raw_args:
+            os._exit(42)
+
+        # Filter out existing --updated from argv to avoid duplication
         clean_args = [a for a in raw_args if a != "--updated"]
         args = [str(target), "--updated"] + clean_args
 

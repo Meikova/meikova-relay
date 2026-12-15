@@ -313,13 +313,18 @@ def set_display_resolution(width: int, height: int, refresh_rate: int = 60) -> D
             from ctypes import wintypes
             user32 = ctypes.windll.user32
             buf = ctypes.create_string_buffer(256)
-            ctypes.c_uint16.from_buffer(buf, 68).value = 188
+            # Exact Win32 DEVMODEW structure size (220 bytes; 188 was ANSI DEVMODEA)
+            ctypes.c_uint16.from_buffer(buf, 68).value = 220
             if user32.EnumDisplaySettingsW(None, -1, buf):
-                ctypes.c_uint32.from_buffer(buf, 72).value = 0x00080000 | 0x00100000
+                ctypes.c_uint32.from_buffer(buf, 72).value = 0x00080000 | 0x00100000 | 0x00400000
                 ctypes.c_uint32.from_buffer(buf, 172).value = width
                 ctypes.c_uint32.from_buffer(buf, 176).value = height
                 ctypes.c_uint32.from_buffer(buf, 184).value = refresh_rate
                 ret = user32.ChangeDisplaySettingsW(buf, 0)
+                if ret != 0:
+                    # Retry without forcing refresh rate in case panel only supports native Hz at target resolution
+                    ctypes.c_uint32.from_buffer(buf, 72).value = 0x00080000 | 0x00100000
+                    ret = user32.ChangeDisplaySettingsW(buf, 0)
                 if ret == 0:
                     logger.info(f"[VirtualDisplay] Applied native display resolution {width}x{height} via Win32.")
                     _last_res_change_time_ref[0] = time.monotonic()
@@ -334,7 +339,8 @@ def set_display_resolution(width: int, height: int, refresh_rate: int = 60) -> D
             "height": height,
             "native": False,
             "virtual_canvas": True,
-            "message": f"Đã điều chỉnh phân giải màn hình ảo thành {width}x{height}"
+            "requires_virtual_display": True,
+            "message": f"Màn hình vật lý không hỗ trợ trực tiếp {width}x{height}; đang dùng khung ảo (cần cài Virtual Display Driver cho độ phân giải gốc cao hơn)"
         }
 
     # 2. Linux
