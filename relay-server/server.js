@@ -46,6 +46,54 @@ try {
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
 } catch (_) {}
 
+// 30-second cached resolver for the REAL latest published GitHub Release tag
+// Prevents setup.bat from writing APP_VERSION into .installed_version when Render deploys ahead of GitHub Actions binary upload
+let _ghReleaseTagCache = { version: null, fetchedAt: 0 };
+function resolveLatestPublishedReleaseVersion() {
+  if (process.env.MEIKOVA_TEST_MODE === '1' || process.env.NODE_ENV === 'test') {
+    return Promise.resolve(APP_VERSION);
+  }
+  const now = Date.now();
+  if (_ghReleaseTagCache.version && (now - _ghReleaseTagCache.fetchedAt) < 30000) {
+    return Promise.resolve(_ghReleaseTagCache.version);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (ver) => {
+      if (settled) return;
+      settled = true;
+      resolve(ver || APP_VERSION);
+    };
+    try {
+      const req = https.request(
+        {
+          hostname: 'github.com',
+          path: '/Meikova/meikova-relay/releases/latest',
+          method: 'HEAD',
+          headers: { 'User-Agent': `MeikovaRelayServer/${APP_VERSION}` },
+          timeout: 1800
+        },
+        (res) => {
+          const loc = String(res.headers.location || '');
+          const m = loc.match(/\/releases\/tag\/v(\d+\.\d+\.\d+)/i);
+          if (m && m[1]) {
+            _ghReleaseTagCache = { version: m[1], fetchedAt: Date.now() };
+            res.resume();
+            return done(m[1]);
+          }
+          res.resume();
+          done(_ghReleaseTagCache.version || APP_VERSION);
+        }
+      );
+      req.on('timeout', () => { req.destroy(); done(_ghReleaseTagCache.version || APP_VERSION); });
+      req.on('error', () => done(_ghReleaseTagCache.version || APP_VERSION));
+      req.end();
+    } catch (_) {
+      done(_ghReleaseTagCache.version || APP_VERSION);
+    }
+  });
+}
+
 
 
 const MIME_TYPES = {
@@ -1766,6 +1814,10 @@ const server = http.createServer(async (req, res) => {
     // 6. Download: Pre-configured Setup Batch Script (SSOT 28-param with CLI parser %*)
     if (pathname === '/api/download/setup.bat' && req.method === 'GET') {
       const cfg = extractHostConfigFromUrl(url, session, req);
+      const setupTargetVer = await resolveLatestPublishedReleaseVersion();
+      const pendingBuildNotice = (setupTargetVer !== APP_VERSION)
+        ? `echo [i] Ban v${APP_VERSION} dang duoc GitHub dong goi - se cai ban moi nhat hien co v${setupTargetVer} (tu cap nhat khi xong).\r\n`
+        : '';
       const batContent = `@echo off
 setlocal DisableDelayedExpansion
 title Meikova Relay Host - Cai dat may tram tu dong
@@ -1812,8 +1864,8 @@ echo.
 echo [1/4] Don dep ma nguon legacy (neu co)...
 powershell -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%TARGET_DIR%' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.py','.pyc','.pyw' } | Remove-Item -Force -ErrorAction SilentlyContinue; if (Test-Path '%TARGET_DIR%\\__pycache__') { Remove-Item -Path '%TARGET_DIR%\\__pycache__' -Recurse -Force -ErrorAction SilentlyContinue }"
 
-echo [2/4] Kiem tra va cap nhat ban Standalone Desktop (v${APP_VERSION})...
-powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gui_agent\\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 600"
+echo [2/4] Kiem tra va cap nhat ban Standalone Desktop (v${setupTargetVer})...
+${pendingBuildNotice}powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match 'gui_agent\\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 600"
 
 set "NEED_DL=1"
 set "CUR_VER="
@@ -1828,19 +1880,19 @@ del /f /q "%TARGET_DIR%\\.installed_version" >nul 2>&1
 goto :CHECK_EXISTING_DONE
 
 :EXISTING_EXE_OK
-if "%CUR_VER%"=="${APP_VERSION}" set "NEED_DL=0"
+if "%CUR_VER%"=="${setupTargetVer}" set "NEED_DL=0"
 :CHECK_EXISTING_DONE
 
 if "%NEED_DL%"=="0" (
-    echo [OK] Da co san phien ban moi nhat v${APP_VERSION} - Bo qua tai lai!
+    echo [OK] Da co san phien ban moi nhat v${setupTargetVer} - Bo qua tai lai!
     goto :AFTER_EXE_DL
 )
 
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
-echo [*] Dang tai MeikovaRelayHost.exe v${APP_VERSION} (~80MB)... Vui long cho tai xong 100%%, KHONG nhan Ctrl+C!
+echo [*] Dang tai MeikovaRelayHost.exe v${setupTargetVer} (~115MB)... Vui long cho tai xong 100%%, KHONG nhan Ctrl+C!
 where curl.exe >nul 2>&1
 if errorlevel 1 goto :PS_DL
-curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 2 -A "MeikovaRelaySetup/${APP_VERSION}" "${cfg.origin}/api/download/MeikovaRelayHost.exe" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 2 -A "MeikovaRelaySetup/${setupTargetVer}" "${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
 if errorlevel 1 (
     echo [!] Qua trinh tai bi gian doan hoac that bai. Dang don dep file tam...
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
@@ -1849,7 +1901,7 @@ if errorlevel 1 (
 goto :VERIFY_EXE_DL
 
 :PS_DL
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${APP_VERSION}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe', (Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')) } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message); exit 1 }"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${setupTargetVer}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}', (Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')) } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 (
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
     goto :AFTER_EXE_DL
@@ -1865,8 +1917,17 @@ if errorlevel 1 (
     goto :AFTER_EXE_DL
 )
 move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
->"%TARGET_DIR%\\.installed_version" echo ${APP_VERSION}
-echo [OK] Da cap nhat thanh cong len phien ban v${APP_VERSION}!
+if errorlevel 1 (
+    powershell -ExecutionPolicy Bypass -Command "Stop-Process -Name MeikovaRelayHost -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 900"
+    move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+)
+if errorlevel 1 (
+    del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
+    echo [!] Khong the ghi de MeikovaRelayHost.exe vi tien trinh dang bi khoa. Giu nguyen phien ban cu.
+    goto :AFTER_EXE_DL
+)
+>"%TARGET_DIR%\\.installed_version" echo ${setupTargetVer}
+echo [OK] Da cap nhat thanh cong len phien ban v${setupTargetVer}!
 :AFTER_EXE_DL
 
 set "USE_STANDALONE=0"
@@ -2092,7 +2153,11 @@ exit /b %ERRORLEVEL%
         }
       }
 
-      const releaseBase = 'https://github.com/Meikova/meikova-relay/releases/latest/download';
+      const reqTagRaw = String(url.searchParams.get('tag') || '').trim();
+      const validTag = /^v\d+\.\d+\.\d+$/.test(reqTagRaw) ? reqTagRaw : '';
+      const releaseBase = validTag
+        ? `https://github.com/Meikova/meikova-relay/releases/download/${validTag}`
+        : 'https://github.com/Meikova/meikova-relay/releases/latest/download';
       res.writeHead(307, {
         'Location': `${releaseBase}/${art.name}`,
         'Cache-Control': 'no-cache'
