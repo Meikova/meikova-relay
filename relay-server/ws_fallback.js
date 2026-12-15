@@ -65,13 +65,16 @@ class WebSocket extends EventEmitter {
     this._buffer = Buffer.alloc(0);
     this._fragments = [];
     this._fragOpcode = 0;
-    this.bufferedAmount = 0;
 
     if (isServer) {
       this._attachSocket(urlOrSocket);
     } else if (typeof urlOrSocket === 'string') {
       this._connectClient(urlOrSocket);
     }
+  }
+
+  get bufferedAmount() {
+    return this._socket ? (this._socket.writableLength || 0) : 0;
   }
 
   _attachSocket(socket) {
@@ -288,11 +291,11 @@ class WebSocketServer extends EventEmitter {
       ws.on('close', () => {
         this.clients.delete(ws);
       });
+      this.emit('connection', ws, req);
       if (head && head.length > 0) {
         ws._buffer = Buffer.concat([ws._buffer, head]);
         ws._parseFrames();
       }
-      this.emit('connection', ws, req);
     });
   }
 

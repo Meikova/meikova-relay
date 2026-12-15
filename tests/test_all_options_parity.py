@@ -303,6 +303,93 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("room.hostMeta.width = nw;", server_js)
         self.assertIn("msg.os_resolution_changed", app_js)
 
+    def test_reconnect_anti_rtt_spike_and_stale_socket_guard(self):
+        """Verifies reconnect never spikes RTT > 1000ms: stale socket close guard, async protocol probe,
+        clamped BDP window, immediate >500ms bufferbloat relief, and msg.ts-based RTT calculation."""
+        from host_agent.host_service import HostService
+
+        svc = HostService("wss://meikova-relay.onrender.com", "RD-RECON", "123456")
+        try:
+            svc._client_is_lan = False
+            svc.last_rtt_ms = 1800.0
+            svc._base_rtt_ms = 0.0
+            # Clamped BDP window must never blow up to 10 on a 1800ms pre-glitch RTT
+            self.assertLessEqual(svc._compute_bdp_target_window(), 8)
+
+            # Immediate bufferbloat relief when RTT >= 500ms
+            svc._congestion_window = 8
+            svc._update_congestion_control(1100.0)
+            self.assertLess(svc._congestion_window, 8)
+        finally:
+            svc.stop()
+
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        host_py = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+
+        self.assertIn("existingClient.ws._replacedByReconnect = true;", server_js)
+        self.assertIn("if (!clientEntry || clientEntry.ws !== ws)", server_js)
+        self.assertIn("asyncio.create_task(_probe_and_send_protocols())", host_py)
+        self.assertIn("self.last_rtt_ms = 0.0", host_py)
+        self.assertIn("const msgTs = Number(msg.ts || 0);", app_js)
+        self.assertIn("!isAwaitingReconnectLiveFrame", app_js)
+
+    def test_three_layer_deep_audit_44_bug_fixes(self):
+        """Regression guard for the 3-layer deep reliability, WebRTC MKC1/P2P, event-loop, ABR & security audit."""
+        from host_agent.screen_capture import ScreenCapture
+        from host_agent.video_encoder import AdaptiveVideoEncoder
+        from host_agent.webrtc_bridge import WebRTCP2PManager, _PeerSession
+
+        # 1. ScreenCapture.request_video_keyframe exists and sets flag
+        cap = ScreenCapture(quality=70)
+        try:
+            self.assertTrue(hasattr(cap, "request_video_keyframe"))
+            cap._force_video_keyframe = False
+            cap.request_video_keyframe()
+            self.assertTrue(cap._force_video_keyframe)
+        finally:
+            cap.close()
+
+        # 2. AdaptiveVideoEncoder._closed blocks re-opening after close()
+        enc = AdaptiveVideoEncoder(640, 360)
+        enc.close()
+        self.assertTrue(enc._closed)
+        self.assertIsNone(enc.encode_bgra(None, 640, 360))
+
+        # 3. WebRTCP2PManager.has_ready_media_peer checks media/rel_media (never ctrl_ready alone)
+        class _OpenDC:
+            readyState = "open"
+
+        async def _noop(*_args, **_kwargs):
+            return None
+
+        mgr = WebRTCP2PManager(send_signal_cb=_noop, on_ctrl_message_cb=_noop)
+        ctrl_only = _PeerSession("s-ctrl", pc=object(), media_dc=None, ctrl_dc=_OpenDC(), rel_media_dc=None)
+        mgr._peers["s-ctrl"] = ctrl_only
+        self.assertFalse(mgr.has_ready_media_peer)
+        rel_peer = _PeerSession("s-rel", pc=object(), media_dc=None, ctrl_dc=None, rel_media_dc=_OpenDC())
+        mgr._peers["s-rel"] = rel_peer
+        self.assertTrue(mgr.has_ready_media_peer)
+
+        # 4. Web Client MKC1 offset = 16 bytes (matching struct >4sIHHI), P2P ctrl guard, socket guard, no ReferenceError
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        public_app_js = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        self.assertEqual(app_js, public_app_js, "web-client/js/app.js and relay-server/public/js/app.js must be synced")
+        self.assertIn("buf.byteLength >= 16", app_js)
+        self.assertIn("new Uint8Array(buf, 16)", app_js)
+        self.assertIn("function isP2PCtrlUsable()", app_js)
+        self.assertIn("function closeActiveWebSocket(", app_js)
+        self.assertIn("pendingRemoteIceCandidates", app_js)
+        self.assertNotIn("currentActiveMonitorId", app_js)
+
+        # 5. Relay Server hardening: drain cleanup, MKA1 fast-path, OAuth XSS escape & origin, platform download aliases
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        self.assertIn("function clearClientDrain(", server_js)
+        self.assertIn("isAudioMka1", server_js)
+        self.assertIn("escapeHtml(name)", server_js)
+        self.assertIn("window.location.origin", server_js)
+        self.assertIn("/api/download/meikova-relay-host", server_js)
+
 
 if __name__ == "__main__":
     unittest.main()

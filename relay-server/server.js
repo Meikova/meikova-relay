@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.11.1';
+let APP_VERSION = '1.12.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -200,6 +200,7 @@ async function resolveIceServers() {
   // 1. Optional Cloudflare Calls Global Anycast TURN (1,000 GB/month free, routes via SIN/HKG PoPs)
   const cfTurnId = (process.env.CF_TURN_TOKEN_ID || process.env.CF_TURN_KEY_ID || '').trim();
   const cfTurnToken = (process.env.CF_TURN_API_TOKEN || '').trim();
+  let cfTurnFailed = false;
   if (cfTurnId && cfTurnToken) {
     try {
       const cfResp = await new Promise((resolve, reject) => {
@@ -231,8 +232,11 @@ async function resolveIceServers() {
       if (cfResp && cfResp.iceServers) {
         if (Array.isArray(cfResp.iceServers)) result.push(...cfResp.iceServers);
         else result.push(cfResp.iceServers);
+      } else {
+        cfTurnFailed = true;
       }
     } catch (err) {
+      cfTurnFailed = true;
       console.warn('[ICE] Cloudflare TURN minting skipped:', err.message);
     }
   }
@@ -249,7 +253,7 @@ async function resolveIceServers() {
     }
   }
 
-  _cachedIceConfig = { expiresAt: now + 5 * 60 * 1000, iceServers: result };
+  _cachedIceConfig = { expiresAt: now + (cfTurnFailed ? 20000 : 5 * 60 * 1000), iceServers: result };
   return result;
 }
 
@@ -294,8 +298,14 @@ async function verifyGoogleIdToken(idToken) {
   const creds = getGoogleCredentials();
   if (creds && creds.clientId && payload.aud && payload.aud !== creds.clientId) throw new Error('INVALID_AUDIENCE');
 
-  const keys = await fetchGoogleJwks();
-  const jwk = keys.find(k => k.kid === header.kid);
+  let keys = await fetchGoogleJwks();
+  let jwk = keys.find(k => k.kid === header.kid);
+  if (!jwk && !process.env.GOOGLE_JWKS_JSON) {
+    // Handle live Google JWKS key rotation without waiting for the 60-minute cache TTL
+    _googleJwksCache.expiresAt = 0;
+    keys = await fetchGoogleJwks();
+    jwk = keys.find(k => k.kid === header.kid);
+  }
   if (!jwk) throw new Error('UNKNOWN_SIGNING_KEY');
   const pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
   const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
@@ -459,11 +469,27 @@ const server = http.createServer(async (req, res) => {
     // 0.0 System & Agent Version API (For Live Auto-Updater)
     if ((pathname === '/api/version' || pathname === '/api/system/version') && (req.method === 'GET' || req.method === 'HEAD')) {
       const origin = `${req.headers['x-forwarded-proto'] || 'http'}://${req.headers.host}`;
+      const latestVer = await resolveLatestPublishedReleaseVersion();
+      const ua = String(req.headers['user-agent'] || '').toLowerCase();
+      const reqPlat = String(url.searchParams.get('platform') || '').toLowerCase();
+      const tagQ = `?tag=v${latestVer}`;
+      let dlUrl = `${origin}/api/download/MeikovaRelayHost.exe${tagQ}`;
+      if (reqPlat === 'linux' || (!reqPlat && ua.includes('linux') && !ua.includes('windows'))) {
+        dlUrl = `${origin}/api/download/meikova-relay-host${tagQ}`;
+      } else if (reqPlat === 'darwin' || reqPlat === 'macos' || (!reqPlat && (ua.includes('darwin') || ua.includes('macintosh') || ua.includes('mac os')) && !ua.includes('windows'))) {
+        dlUrl = `${origin}/api/download/MeikovaRelayHost${tagQ}`;
+      }
       return jsonResponse(res, 200, {
         name: 'Meikova Relay',
-        version: APP_VERSION,
-        min_host_version: APP_VERSION,
-        download_url: `${origin}/api/download/MeikovaRelayHost.exe`,
+        version: latestVer,
+        server_version: APP_VERSION,
+        min_host_version: latestVer,
+        download_url: dlUrl,
+        download_urls: {
+          win32: `${origin}/api/download/MeikovaRelayHost.exe${tagQ}`,
+          linux: `${origin}/api/download/meikova-relay-host${tagQ}`,
+          darwin: `${origin}/api/download/MeikovaRelayHost${tagQ}`
+        },
         setup_bat_url: `${origin}/api/download/setup.bat`,
         timestamp: Date.now()
       }, req.method === 'HEAD');
@@ -589,8 +615,8 @@ const server = http.createServer(async (req, res) => {
         data = `${proto}://${hostHeader}`.replace(/\/+$/, '');
       }
 
-      if (data.length > 2048) {
-        return jsonResponse(res, 400, { code: 'QR_DATA_TOO_LONG', error: 'data too long' });
+      if (Buffer.byteLength(data, 'utf8') > 367) {
+        return jsonResponse(res, 400, { code: 'QR_DATA_TOO_LONG', error: 'data exceeds QR Version 12 capacity (367 bytes)' });
       }
 
       const svg = generateQrSvg(data, 180);
@@ -820,7 +846,11 @@ const server = http.createServer(async (req, res) => {
 
 
       if (!global.desktopAuthTickets) global.desktopAuthTickets = new Map();
-      global.desktopAuthTickets.set(ticket, { status: 'pending', expiresAt: Date.now() + 300000 });
+      const nowTicketTs = Date.now();
+      for (const [k, v] of global.desktopAuthTickets.entries()) {
+        if (v && v.expiresAt && nowTicketTs > v.expiresAt) global.desktopAuthTickets.delete(k);
+      }
+      global.desktopAuthTickets.set(ticket, { status: 'pending', expiresAt: nowTicketTs + 300000 });
 
 
 
@@ -976,7 +1006,7 @@ const server = http.createServer(async (req, res) => {
 
     <h2>ĐÃ ĐĂNG NHẬP GOOGLE</h2>
 
-    <p>Chào mừng <strong>${name}</strong> (${email}).<br>Đã cấp phiên đăng nhập cho Meikova Relay Mobile.<br>Nhấn nút bên dưới để quay lại app.</p>
+    <p>Chào mừng <strong>${escapeHtml(name)}</strong> (${escapeHtml(email)}).<br>Đã cấp phiên đăng nhập cho Meikova Relay Mobile.<br>Nhấn nút bên dưới để quay lại app.</p>
 
     <div class="actions">
 
@@ -1049,7 +1079,7 @@ const server = http.createServer(async (req, res) => {
 
     <h2>ĐÃ ĐĂNG NHẬP GOOGLE</h2>
 
-    <p>Tài khoản <strong>${email}</strong> đã kết nối với ứng dụng Desktop.<br>Bạn có thể đóng tab này và quay lại Meikova Relay.</p>
+    <p>Tài khoản <strong>${escapeHtml(email)}</strong> đã kết nối với ứng dụng Desktop.<br>Bạn có thể đóng tab này và quay lại Meikova Relay.</p>
 
     <button type="button" id="close-btn" class="btn-close" onclick="attemptClose()">Đóng tab này</button>
 
@@ -1126,7 +1156,7 @@ const server = http.createServer(async (req, res) => {
 
     <div class="badge"><span class="dot"></span> XÁC THỰC GOOGLE THÀNH CÔNG</div>
 
-    <h2>Xin chào, ${name}</h2>
+    <h2>Xin chào, ${escapeHtml(name)}</h2>
 
     <p>Đang chuyển hướng về bảng điều khiển Meikova Relay...</p>
 
@@ -1134,11 +1164,11 @@ const server = http.createServer(async (req, res) => {
 
   <script>
 
-    try { localStorage.setItem('meikova_relay_token', '${auth.token}'); } catch(e){}
+    try { localStorage.setItem('meikova_relay_token', ${JSON.stringify(auth.token)}); } catch(e){}
 
     try {
       if (window.opener && !window.opener.closed) {
-        window.opener.postMessage({ type: 'GOOGLE_AUTH_SUCCESS', token: '${auth.token}', user: ${JSON.stringify(auth.user)} }, '*');
+        window.opener.postMessage({ type: 'GOOGLE_AUTH_SUCCESS', token: ${JSON.stringify(auth.token)}, user: ${JSON.stringify(auth.user)} }, window.location.origin);
         setTimeout(function() { window.close(); }, 600);
       }
     } catch(e){}
@@ -1157,7 +1187,7 @@ const server = http.createServer(async (req, res) => {
 
           <h2>Lỗi trao đổi mã với Google</h2>
 
-          <p>${err.message}</p>
+          <p>${escapeHtml(err && err.message ? err.message : 'Unknown error')}</p>
 
         </div>`);
       }
@@ -1174,6 +1204,10 @@ const server = http.createServer(async (req, res) => {
       }
 
       const entry = global.desktopAuthTickets.get(ticket);
+      if (entry.expiresAt && Date.now() > entry.expiresAt) {
+        global.desktopAuthTickets.delete(ticket);
+        return jsonResponse(res, 404, { success: false, message: 'Ticket không tồn tại hoặc đã hết hạn' });
+      }
       if (entry.status === 'success') {
         global.desktopAuthTickets.delete(ticket);
         return jsonResponse(res, 200, { success: true, token: entry.token, user: entry.user });
@@ -1477,7 +1511,37 @@ const server = http.createServer(async (req, res) => {
       }
 
       const target = room.clients.get(sessionId);
-      await DB.logAudit({
+      // Perform synchronous state eviction BEFORE async DB audit to avoid TOCTOU with reconnecting sessions
+      clearClientDrain(target);
+      const targetMachine = target.machineId || target.ws?.machineId;
+      const hostMachine = room.hostMeta?.machineId;
+      if (targetMachine && hostMachine) {
+        removeRemoteEdge(targetMachine, hostMachine, sessionId);
+      }
+      room.clients.delete(sessionId);
+      if (room.clientWs === target.ws) room.clientWs = null;
+      if (room.clients.size === 0) room.isStreaming = false;
+      if (target.ws && target.ws.readyState === WebSocket.OPEN) {
+        try {
+          target.ws.send(JSON.stringify({
+            type: 'session_killed',
+            message: `Phiên làm việc của bạn đã bị ngắt bởi ${session.username || session.email || 'người điều khiển khác'}.`
+          }));
+          target.ws.close(1000, 'Session terminated by admin');
+        } catch (_) { }
+      }
+      broadcastSessionList(room);
+      if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+        try {
+          room.hostWs.send(JSON.stringify({
+            type: 'client_disconnected',
+            clientCount: room.clients.size,
+            sessionId: sessionId,
+            username: target.username
+          }));
+        } catch (_) { }
+      }
+      DB.logAudit({
         action: 'SESSION_KILLED',
         userId: session.id,
         username: session.username || session.email,
@@ -1487,20 +1551,7 @@ const server = http.createServer(async (req, res) => {
         targetDevice: room.hostMeta?.deviceName,
         targetOs: room.hostMeta?.osInfo,
         details: { killedSessionId: sessionId, killedUser: target.username, killedIp: target.clientIp }
-      });
-      target.ws.send(JSON.stringify({
-        type: 'session_killed',
-        message: `Phiên làm việc của bạn đã bị ngắt bởi ${session.username || session.email || 'người điều khiển khác'}.`
-      }));
-      try {
-        target.ws.close(1000, 'Session terminated by admin');
-      } catch { }
-
-      room.clients.delete(sessionId);
-      broadcastSessionList(room);
-      if (room.clients.size === 0 && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-        room.hostWs.send(JSON.stringify({ type: 'client_disconnected' }));
-      }
+      }).catch(() => { });
 
       return jsonResponse(res, 200, { success: true, message: 'Đã ngắt phiên kết nối thành công' });
     }
@@ -1957,7 +2008,11 @@ powershell -ExecutionPolicy Bypass -Command "Expand-Archive -Path '%TARGET_DIR%\
 del /f /q "%TARGET_DIR%\\agent-package.zip" >nul 2>&1
 if exist "%TARGET_DIR%\\host_agent" powershell -ExecutionPolicy Bypass -Command "Copy-Item -Path '%TARGET_DIR%\\host_agent\\*' -Destination '%TARGET_DIR%' -Recurse -Force -ErrorAction SilentlyContinue"
 
-python -m pip install websockets Pillow pystray pywebview --quiet >nul 2>&1
+if exist "%TARGET_DIR%\\requirements.txt" (
+    python -m pip install -r "%TARGET_DIR%\\requirements.txt" --quiet >nul 2>&1
+) else (
+    python -m pip install websockets Pillow pystray pywebview --quiet >nul 2>&1
+)
 goto :WRITE_CONFIG
 
 :DOWNLOAD_FAIL
@@ -2111,6 +2166,8 @@ exit /b %ERRORLEVEL%
       '/api/download/portable.zip': { name: 'MeikovaRelayHost-windows-x64.zip', type: 'application/zip' },
       '/api/download/meikova-relay-portable.zip': { name: 'MeikovaRelayHost-windows-x64.zip', type: 'application/zip' },
       '/api/download/MeikovaRelayHost-portable.zip': { name: 'MeikovaRelayHost-windows-x64.zip', type: 'application/zip' },
+      '/api/download/meikova-relay-host': { name: 'meikova-relay-host', type: 'application/octet-stream' },
+      '/api/download/MeikovaRelayHost': { name: 'MeikovaRelayHost', type: 'application/octet-stream' },
       '/api/download/meikova-relay-host_amd64.deb': { name: 'meikova-relay-host_amd64.deb', type: 'application/vnd.debian.binary-package' },
       '/api/download/meikova-relay.deb': { name: 'meikova-relay-host_amd64.deb', type: 'application/vnd.debian.binary-package' },
       '/api/download/meikova-relay-host-linux-x64.tar.gz': { name: 'meikova-relay-host-linux-x64.tar.gz', type: 'application/gzip' },
@@ -2181,7 +2238,7 @@ mkdir -p "$TARGET_DIR"
 cd "$TARGET_DIR"
 
 echo "[1/3] Downloading agent package..."
-curl -sSL "$ORIGIN/api/download/agent-package.zip" -o agent-package.zip
+curl -fsSL "$ORIGIN/api/download/agent-package.zip" -o agent-package.zip
 if command -v unzip &> /dev/null; then
     unzip -q -o agent-package.zip
 else
@@ -2219,6 +2276,7 @@ cat << EOF > config.json
   "device_name": "$CONF_NAME",
   "room_id": "$CONF_ROOM",
   "pin": "$CONF_PIN",
+  "perm_pin": "${cfg.perm_pin}",
   "fps": ${cfg.fps},
   "quality": ${cfg.quality},
   "preset": "${cfg.preset}",
@@ -2268,6 +2326,8 @@ try:
         elif a in ('--room', '--room-id') and i+1 < len(args): i += 1; c['room_id'] = args[i]
         elif a.startswith('--pin='): c['pin'] = a.split('=')[1]
         elif a == '--pin' and i+1 < len(args): i += 1; c['pin'] = args[i]
+        elif a.startswith('--perm-pin='): p = a.split('=')[1]; c['perm_pin'] = p; c['pin'] = p
+        elif a == '--perm-pin' and i+1 < len(args): i += 1; c['perm_pin'] = args[i]; c['pin'] = args[i]
         elif a.startswith('--name='): c['device_name'] = a.split('=')[1]
         elif a in ('--name', '--device-name') and i+1 < len(args): i += 1; c['device_name'] = args[i]
         elif a.startswith('--preset='): c['preset'] = a.split('=')[1]
@@ -2363,7 +2423,7 @@ mkdir -p "$TARGET_DIR"
 cd "$TARGET_DIR"
 
 echo "[1/3] Downloading agent package..."
-curl -sSL "$ORIGIN/api/download/agent-package.zip" -o agent-package.zip
+curl -fsSL "$ORIGIN/api/download/agent-package.zip" -o agent-package.zip
 if command -v unzip &> /dev/null; then
     unzip -q -o agent-package.zip
 else
@@ -2401,6 +2461,7 @@ cat << EOF > config.json
   "device_name": "$CONF_NAME",
   "room_id": "$CONF_ROOM",
   "pin": "$CONF_PIN",
+  "perm_pin": "${cfg.perm_pin}",
   "fps": ${cfg.fps},
   "quality": ${cfg.quality},
   "preset": "${cfg.preset}",
@@ -2450,6 +2511,8 @@ try:
         elif a in ('--room', '--room-id') and i+1 < len(args): i += 1; c['room_id'] = args[i]
         elif a.startswith('--pin='): c['pin'] = a.split('=')[1]
         elif a == '--pin' and i+1 < len(args): i += 1; c['pin'] = args[i]
+        elif a.startswith('--perm-pin='): p = a.split('=')[1]; c['perm_pin'] = p; c['pin'] = p
+        elif a == '--perm-pin' and i+1 < len(args): i += 1; c['perm_pin'] = args[i]; c['pin'] = args[i]
         elif a.startswith('--name='): c['device_name'] = a.split('=')[1]
         elif a in ('--name', '--device-name') and i+1 < len(args): i += 1; c['device_name'] = args[i]
         elif a.startswith('--preset='): c['preset'] = a.split('=')[1]
@@ -2788,38 +2851,46 @@ function broadcastSessionList(room, targetWs = null) {
 
 
 
+function clearClientDrain(client) {
+  if (!client) return;
+  client._drainScheduled = false;
+  if (client.drainTimer) {
+    clearInterval(client.drainTimer);
+    client.drainTimer = null;
+  }
+  const sock = client.ws && client.ws._socket;
+  if (sock && client._onDrainCb && typeof sock.removeListener === 'function') {
+    try { sock.removeListener('drain', client._onDrainCb); } catch (_) { }
+  }
+  client._onDrainCb = null;
+  client.latestPendingFrame = null;
+}
+
 async function closeRoomClients(roomId, reason = 'Máy trạm đã ngắt kết nối', expectedHostWs = null) {
   if (!roomId) return;
-  try {
-    await DB.setDeviceOnlineStatus(roomId, false);
-  } catch (err) {
-    console.error(`[DB Error in closeRoomClients]: ${err.message}`);
-  }
-
-  if (!rooms.has(roomId)) return;
   const room = rooms.get(roomId);
+  if (!room) {
+    if (!expectedHostWs) {
+      DB.setDeviceOnlineStatus(roomId, false).catch(() => { });
+    }
+    return;
+  }
   if (expectedHostWs && room.hostWs && room.hostWs !== expectedHostWs) {
     console.log(`[closeRoomClients] Skipped for room ${roomId}: active hostWs differs from closing socket`);
     return;
   }
 
+  // Perform ALL synchronous in-memory teardown BEFORE any async DB calls (prevents TOCTOU wiping a reconnecting host!)
   removeAllEdgesForRoom(room);
-  try {
-    await DB.setDeviceOnlineStatus(roomId, false);
-  } catch (err) {
-    console.error(`[DB Error in closeRoomClients]: ${err.message}`);
-  }
-
-  if (!expectedHostWs || room.hostWs === expectedHostWs) {
-    room.hostWs = null;
-  }
-
-
+  room.hostWs = null;
+  room.isStreaming = false;
+  room.curtainActive = false;
 
   if (room.clients && room.clients.size > 0) {
     for (const client of room.clients.values()) {
+      clearClientDrain(client);
       try {
-        if (client.ws.readyState === WebSocket.OPEN) {
+        if (client.ws && client.ws.readyState === WebSocket.OPEN) {
           client.ws.send(JSON.stringify({ type: 'host_disconnected', message: reason }));
           client.ws.close(1000, reason);
         }
@@ -2827,24 +2898,28 @@ async function closeRoomClients(roomId, reason = 'Máy trạm đã ngắt kết 
         console.error(`Error closing client session ${client.id}:`, err);
       }
     }
-
     room.clients.clear();
   }
-
-
 
   if (room.clientWs && room.clientWs.readyState === WebSocket.OPEN) {
     try {
       room.clientWs.send(JSON.stringify({ type: 'host_disconnected', message: reason }));
       room.clientWs.close(1000, reason);
     } catch { }
+  }
+  room.clientWs = null;
 
-    room.clientWs = null;
+  if (rooms.get(roomId) === room) {
+    rooms.delete(roomId);
   }
 
-
-
-  rooms.delete(roomId);
+  try {
+    if (!rooms.get(roomId)?.hostWs) {
+      await DB.setDeviceOnlineStatus(roomId, false);
+    }
+  } catch (err) {
+    console.error(`[DB Error in closeRoomClients]: ${err.message}`);
+  }
 }
 
 
@@ -2919,12 +2994,17 @@ wss.on('connection', (ws, req) => {
     // 1. Forward raw binary frames (Screen frames to ALL active clients)
 
     if (isBinary) {
-      // Enforce real-time rate limit & authenticated room membership BEFORE forwarding binary payloads (OWASP A10)
+      // Enforce authenticated room membership BEFORE forwarding binary payloads (OWASP A10)
       if (!currentRoomId || !role) {
         return;
       }
-      if (!securityShield.consumeRealtimeToken(ws, 1)) {
-        return;
+      // Rate-limit client binary moves while never silently corrupting authenticated Host video GOP or Client button-up/down MKI1 packets
+      if (role === 'client') {
+        const msgLenChk = message ? (message.byteLength || message.length || 0) : 0;
+        const isCriticalMki1 = msgLenChk >= 5 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x49 && message[3] === 0x31 && message[4] !== 1;
+        if (!isCriticalMki1 && !securityShield.consumeRealtimeToken(ws, 1)) {
+          return;
+        }
       }
       if (role === 'host' && currentRoomId) {
         const room = rooms.get(currentRoomId);
@@ -2941,7 +3021,15 @@ wss.on('connection', (ws, req) => {
               const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
               const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
 
-              // Fresh-Keyframe Gate: after connect, reconnect, or explicit flush keyframe request,
+              // Dedicated fast-path for MKA1 Opus audio packets: never overwrite queued video IDR keyframes or poison video ABR frame_acks!
+              if (isAudioMka1) {
+                if (client.ws.bufferedAmount < 256 * 1024) {
+                  try { client.ws.send(message, { binary: true }, () => { }); } catch (_) { }
+                }
+                continue;
+              }
+
+              // Fresh-Keyframe Gate: after connect, reconnect, drop, or explicit flush keyframe request,
               // drop stale pre-glitch MKR0 / MKD1 / MKV1 P-frames until a real full JPEG or IDR keyframe arrives.
               if (client._awaitingFreshKeyframe) {
                 if (isMkr0 || isDeltaFrame || isVideoDeltaFrame) {
@@ -2959,9 +3047,7 @@ wss.on('connection', (ws, req) => {
                   }
                   continue;
                 }
-                if (!isAudioMka1) {
-                  client._awaitingFreshKeyframe = false;
-                }
+                client._awaitingFreshKeyframe = false;
               }
 
               if (msgLen === 4) {
@@ -2984,10 +3070,12 @@ wss.on('connection', (ws, req) => {
               // allow at most 2 frames (min 128KB, max 384KB) in Node userspace buffer before slotting latestPendingFrame!
               const highWaterMark = Math.max(128 * 1024, Math.min(384 * 1024, msgLen * 2));  // ponytail: was 1.5MB, reduced to 384KB max to prevent bufferbloat
               const lowWaterMark = Math.max(64 * 1024, Math.floor(highWaterMark * 0.5));  // ponytail: reduced proportionally
+              client._lowWaterMark = lowWaterMark;
               if (client.ws.bufferedAmount > highWaterMark) {
                 const needsKeyframeOnDrop = isDeltaFrame || isVideoDeltaFrame;
                 if (needsKeyframeOnDrop) {
-                  // Dropping an MKD1 or inter-frame MKV1 requires a fresh keyframe to avoid visual corruption
+                  // Dropping an MKD1 or inter-frame MKV1 requires gating until a fresh IDR/Full keyframe arrives
+                  client._awaitingFreshKeyframe = true;
                   client.latestPendingFrame = null;
                 } else {
                   client.latestPendingFrame = message;
@@ -3013,31 +3101,27 @@ wss.on('connection', (ws, req) => {
                     } catch (_) { }
                   }
                 }
-                const flushPendingOnDrain = () => {
-                  client._drainScheduled = false;
-                  if (client.drainTimer) {
-                    clearInterval(client.drainTimer);
-                    client.drainTimer = null;
-                  }
-                  if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
-                    client.latestPendingFrame = null;
-                    return;
-                  }
-                  const newest = client.latestPendingFrame;
-                  client.latestPendingFrame = null;
-                  if (newest) {
-                    try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
-                  }
-                };
                 if (!client._drainScheduled) {
                   client._drainScheduled = true;
+                  const flushPendingOnDrain = () => {
+                    const newest = client.latestPendingFrame;
+                    clearClientDrain(client);
+                    if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
+                      return;
+                    }
+                    if (newest) {
+                      try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
+                    }
+                  };
+                  client._onDrainCb = flushPendingOnDrain;
                   const sock = client.ws._socket;
                   if (sock && typeof sock.once === 'function') {
                     sock.once('drain', flushPendingOnDrain);
                   }
                   // Safety fallback timer if socket already drained below lowWaterMark without firing 'drain'
                   client.drainTimer = setInterval(() => {
-                    if (!client.ws || client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount <= lowWaterMark) {
+                    const lwm = client._lowWaterMark || 64 * 1024;
+                    if (!client.ws || client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount <= lwm) {
                       flushPendingOnDrain();
                     }
                   }, 12);
@@ -3045,15 +3129,28 @@ wss.on('connection', (ws, req) => {
                 continue;
               }
 
-              client.latestPendingFrame = null;
+              // Preserve an unsent queued MKV1 IDR keyframe before forwarding an incoming P-frame so GOP order stays intact
+              const pendingFrame = client.latestPendingFrame;
+              if (pendingFrame && isVideoDeltaFrame) {
+                const pendLen = pendingFrame.byteLength || pendingFrame.length || 0;
+                const pendIsIdr = pendLen >= 14 && pendingFrame[0] === 0x4D && pendingFrame[1] === 0x4B && pendingFrame[2] === 0x56 && pendingFrame[3] === 0x31 && ((pendingFrame[5] & 0x01) !== 0);
+                clearClientDrain(client);
+                if (pendIsIdr) {
+                  try { client.ws.send(pendingFrame, { binary: true }, () => { }); } catch (_) { }
+                }
+              } else {
+                client.latestPendingFrame = null;
+              }
               try { client.ws.send(message, { binary: true }, (err) => { }); } catch (e) { }
             }
           }
         }
       } else if (role === 'client' && currentRoomId) {
+        if (ws._replacedByReconnect) return;
         const room = rooms.get(currentRoomId);
+        const clientEntry = room && room.clients && ws.sessionId ? room.clients.get(ws.sessionId) : null;
         const msgLen = message ? (message.byteLength || message.length || 0) : 0;
-        if (room && room.clients && ws.sessionId && room.clients.has(ws.sessionId) && room.hostWs && room.hostWs.readyState === WebSocket.OPEN && msgLen <= 256 * 1024 && room.hostWs.bufferedAmount < 512 * 1024) {
+        if (clientEntry && clientEntry.ws === ws && room.hostWs && room.hostWs.readyState === WebSocket.OPEN && msgLen <= 256 * 1024 && room.hostWs.bufferedAmount < 512 * 1024) {
           try { room.hostWs.send(message, { binary: true }); } catch (_) { }
         }
       }
@@ -3083,13 +3180,24 @@ wss.on('connection', (ws, req) => {
 
     const type = data.type;
     const isAuthenticatedSession = Boolean((role === 'client' || role === 'host') && currentRoomId);
+    const isExemptControl = isAuthenticatedSession && (
+      type === 'frame_ack' ||
+      type === 'pong' ||
+      type === 'client_leave' ||
+      type === 'client_disconnect' ||
+      type === 'file_upload_finish' ||
+      type === 'file_download_finish' ||
+      type === 'host_closing'
+    );
     const isRealtimeInputOrMedia = isAuthenticatedSession && (
       type === 'mouse_move' ||
       type === 'mouse_down' ||
       type === 'mouse_up' ||
+      type === 'mouse_double_click' ||
       type === 'mouse_wheel' ||
       type === 'key_down' ||
       type === 'key_up' ||
+      type === 'system_hotkey' ||
       type === 'text_input' ||
       type === 'cursor_update' ||
       type === 'audio_chunk' ||
@@ -3100,10 +3208,14 @@ wss.on('connection', (ws, req) => {
       type === 'webrtc_answer' ||
       type === 'webrtc_ice' ||
       type === 'webrtc_request_offer' ||
-      type === 'p2p_status'
+      type === 'p2p_status' ||
+      type === 'file_upload_chunk' ||
+      type === 'file_upload_progress' ||
+      type === 'file_download_chunk' ||
+      type === 'tunnel_data'
     );
 
-    if (!(isAuthenticatedSession && type === 'frame_ack')) {
+    if (!isExemptControl) {
       const allowed = isRealtimeInputOrMedia
         ? securityShield.consumeRealtimeToken(ws, 1)
         : securityShield.consumeToken(ws, 1);
@@ -3135,18 +3247,19 @@ wss.on('connection', (ws, req) => {
 
 
 
-      role = 'host';
-      currentRoomId = roomId;
-      ws.machineId = hostMachineId;
       const room = getOrCreateRoom(roomId);
 
       const incomingHostSecret = String(data.host_secret || data.hostSecret || '').trim();
       const hasActiveHost = Boolean(room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
       if (room.hostSecret) {
         const secretMismatch = incomingHostSecret && room.hostSecret !== incomingHostSecret;
-        const missingSecretRemoteHijack = !incomingHostSecret && hasActiveHost && (
+        const isSameHostIdentity = Boolean(
+          hostMachineId && room.hostMeta?.machineId && hostMachineId === room.hostMeta.machineId &&
+          (!room.hostIp || ws.clientIp === room.hostIp)
+        );
+        const missingSecretRemoteHijack = !incomingHostSecret && hasActiveHost && !isSameHostIdentity && (
           pin !== room.pin ||
-          (room.hostIp && ws.clientIp !== room.hostIp && (!hostMachineId || hostMachineId !== room.hostMeta?.machineId))
+          (room.hostIp && ws.clientIp !== room.hostIp)
         );
         if (secretMismatch || missingSecretRemoteHijack) {
           console.warn(`[SecurityShield] Unauthorized host attempt for room ${roomId} from ${ws.clientIp}`);
@@ -3159,6 +3272,10 @@ wss.on('connection', (ws, req) => {
           return;
         }
       }
+      // Assign authenticated host role ONLY AFTER secret & ownership verification passes
+      role = 'host';
+      currentRoomId = roomId;
+      ws.machineId = hostMachineId;
       if (!room.hostSecret) {
         room.hostSecret = incomingHostSecret || securityShield.generateHostSecret();
       }
@@ -3192,7 +3309,6 @@ wss.on('connection', (ws, req) => {
         hasPermPin: Boolean(room.permPin),
         hostConfig: data.host_config || {}
       };
-      DB.touchDeviceAccess(roomId, room.hostMeta).catch(() => { });
       if (!room.streamConfig) {
         room.streamConfig = {
           width: room.hostMeta.width,
@@ -3202,61 +3318,10 @@ wss.on('connection', (ws, req) => {
         };
       }
 
-
-
-      // Register device in DB safely (foreign-key safe)
-
-      let targetUserId = null;
-      const candidateUser = data.user_id || data.account || data.user_email;
-      if (candidateUser) {
-        try {
-          const matchedUser = await DB.findUserByIdentifier(candidateUser);
-          if (matchedUser) {
-            targetUserId = matchedUser.id;
-          }
-        } catch (err) {
-          console.warn(`[Host Online] User lookup warning for '${candidateUser}': ${err.message}`);
-        }
-      }
-
-
-
-      try {
-        await DB.upsertDevice({
-          userId: targetUserId,
-          machineId: hostMachineId,
-          deviceName: room.hostMeta.deviceName,
-          roomId: roomId,
-          pin: pin,
-          resolution: `${room.hostMeta.width}x${room.hostMeta.height}`,
-          osInfo: room.hostMeta.osInfo
-        });
-      } catch (err) {
-        console.error(`[Host Online] Device upsert warning for room ${roomId}: ${err.message}`);
-      }
-
-
-
-      try {
-        await DB.logAudit({
-          action: 'HOST_ONLINE',
-          roomId,
-          clientIp: ws.clientIp,
-          clientDevice: ws.clientDevice,
-          targetDevice: room.hostMeta.deviceName,
-          targetOs: room.hostMeta.osInfo,
-          details: { width: data.width, height: data.height, monitors: (data.monitors || []).length, machineId: hostMachineId }
-        });
-      } catch (err) {
-        console.warn(`[Host Online] Audit log warning: ${err.message}`);
-      };
-
-
-
+      // Send status:'ok' SYNCHRONOUSLY before any DB awaits so a reconnecting client NEVER delivers
+      // client_connected as the host's first WS message (prevents 5-second host reconnect livelock!)
       console.log(`[Host Online] Room: ${roomId} | Device: ${room.hostMeta.deviceName} | IP: ${ws.clientIp}`);
       ws.send(JSON.stringify({ status: 'ok', role: 'host', room_id: roomId, host_secret: room.hostSecret }));
-
-
 
       if (room.clients && room.clients.size > 0) {
         const firstClient = Array.from(room.clients.values())[0];
@@ -3283,6 +3348,45 @@ wss.on('connection', (ws, req) => {
         }
       }
 
+      // Persist device & audit asynchronously, verifying this socket is still active before writing online state
+      const candidateUser = data.user_id || data.account || data.user_email;
+      const metaSnapshot = { ...room.hostMeta };
+      (async () => {
+        try {
+          let targetUserId = null;
+          if (candidateUser) {
+            try {
+              const matchedUser = await DB.findUserByIdentifier(candidateUser);
+              if (matchedUser) targetUserId = matchedUser.id;
+            } catch (err) {
+              console.warn(`[Host Online] User lookup warning for '${candidateUser}': ${err.message}`);
+            }
+          }
+          if (rooms.get(roomId)?.hostWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+          await DB.upsertDevice({
+            userId: targetUserId,
+            machineId: hostMachineId,
+            deviceName: metaSnapshot.deviceName,
+            roomId: roomId,
+            pin: pin,
+            resolution: `${metaSnapshot.width}x${metaSnapshot.height}`,
+            osInfo: metaSnapshot.osInfo
+          });
+          DB.touchDeviceAccess(roomId, metaSnapshot).catch(() => { });
+          await DB.logAudit({
+            action: 'HOST_ONLINE',
+            roomId,
+            clientIp: ws.clientIp,
+            clientDevice: ws.clientDevice,
+            targetDevice: metaSnapshot.deviceName,
+            targetOs: metaSnapshot.osInfo,
+            details: { width: data.width, height: data.height, monitors: (data.monitors || []).length, machineId: hostMachineId }
+          });
+        } catch (err) {
+          console.error(`[Host Online] Device/audit warning for room ${roomId}: ${err.message}`);
+        }
+      })();
+
       return;
     }
 
@@ -3295,10 +3399,6 @@ wss.on('connection', (ws, req) => {
       const pin = String(data.pin || '').trim();
       const clientMachineId = String(data.machine_id || data.machineId || req.headers['x-machine-id'] || '').trim() || null;
       const clientCustomName = String(data.client_name || data.clientName || data.device_name || '').trim() || null;
-      const room = rooms.get(roomId);
-
-
-
       if (data.token) {
         const sess = await DB.validateSession(data.token);
         if (sess) {
@@ -3310,12 +3410,12 @@ wss.on('connection', (ws, req) => {
         ws.username = data.username;
       }
 
-
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // Re-fetch room AFTER async DB session validation so a recreated room is never missed
+      const room = rooms.get(roomId);
 
       if (clientMachineId) ws.machineId = clientMachineId;
       if (clientCustomName) ws.clientName = clientCustomName;
-
-
 
       // 5-Strike Lockout & Anti-Brute-Force Shield
       const lockoutKey = securityShield.getLockoutKey(ws.clientIp, roomId);
@@ -3336,9 +3436,12 @@ wss.on('connection', (ws, req) => {
       const isPinValid = isRoomOnline && (!room.pin || room.pin === pin || (Boolean(room.permPin) && room.permPin === pin));
 
       if (!isRoomOnline || !isPinValid) {
-        const strike = securityShield.recordFailedAttempt(lockoutKey);
+        // Do NOT count offline-room polling by authenticated operators / reconnects toward 15-min PIN brute-force lockout
+        // (prevents guaranteed self-lockout during 30-90s Windows remote reboot polling!)
+        const shouldCountStrike = isRoomOnline || (!ws.userId && !data.is_reconnect);
+        const strike = shouldCountStrike ? securityShield.recordFailedAttempt(lockoutKey) : { count: 0, locked: false, remainingSec: 0 };
         await securityShield.uniformDelay(300, 50);
-        await DB.logAudit({
+        DB.logAudit({
           action: 'CONNECT_AUTH_FAILED',
           userId: ws.userId,
           username: ws.username,
@@ -3347,8 +3450,8 @@ wss.on('connection', (ws, req) => {
           roomId,
           targetDevice: room?.hostMeta?.deviceName,
           targetOs: room?.hostMeta?.osInfo,
-          details: { status: 'failed', attempts: strike.count, locked: strike.locked }
-        });
+          details: { status: 'failed', roomOnline: isRoomOnline, attempts: strike.count, locked: strike.locked }
+        }).catch(() => { });
 
         if (strike.locked) {
           ws.send(JSON.stringify({
@@ -3445,12 +3548,16 @@ wss.on('connection', (ws, req) => {
           existingClient.clientIp === ws.clientIp
         );
         if (isSameSession || isSameMachineReload) {
+          clearClientDrain(existingClient);
           if (existingClient.machineId && targetHostMachineId) {
             removeRemoteEdge(existingClient.machineId, targetHostMachineId, oldSessId);
           }
           room.clients.delete(oldSessId);
-          if (existingClient.ws && existingClient.ws !== ws && existingClient.ws.readyState === WebSocket.OPEN) {
-            try { existingClient.ws.close(4001, 'Session replaced by reconnect'); } catch (_) { }
+          if (existingClient.ws && existingClient.ws !== ws) {
+            existingClient.ws._replacedByReconnect = true;
+            if (existingClient.ws.readyState === WebSocket.OPEN) {
+              try { existingClient.ws.close(4001, 'Session replaced by reconnect'); } catch (_) { }
+            }
           }
         }
       }
@@ -3483,26 +3590,9 @@ wss.on('connection', (ws, req) => {
         connectTime: Date.now(),
         _awaitingFreshKeyframe: true
       };
-      room.clients.set(sessionId, clientInfo);
-      room.clientWs = ws; // backward compat reference
 
-
-
-      await DB.logAudit({
-        action: 'SESSION_CONNECTED',
-        userId: ws.userId,
-        username: ws.username,
-        clientIp: ws.clientIp,
-        clientDevice: ws.clientDevice,
-        roomId,
-        targetDevice: room.hostMeta?.deviceName,
-        targetOs: room.hostMeta?.osInfo,
-        details: { status: 'connected', resolution: `${room.hostMeta?.width}x${room.hostMeta?.height}`, sessionId, machineId: clientMachineId }
-      });
-
-
-
-      console.log(`[Client Connected] Room: ${roomId} | Session: ${sessionId} | User: ${ws.username} | Total: ${room.clients.size}`);
+      // Send status:'ok', register in room.clients, and notify Host SYNCHRONOUSLY (no DB await gap where frames leak pre-ACK!)
+      console.log(`[Client Connected] Room: ${roomId} | Session: ${sessionId} | User: ${ws.username} | Total: ${room.clients.size + 1}`);
       ws.send(JSON.stringify({
         status: 'ok',
         role: 'client',
@@ -3520,14 +3610,10 @@ wss.on('connection', (ws, req) => {
         }));
       }
 
-
-
-
-
-
+      room.clients.set(sessionId, clientInfo);
+      room.clientWs = ws; // backward compat reference
 
       // VẤN ĐỀ 6: Send client_connected with FULL operator details to Host
-
       if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
         room.hostWs.send(JSON.stringify({
           type: 'client_connected',
@@ -3541,6 +3627,18 @@ wss.on('connection', (ws, req) => {
           machineId: ws.machineId || 'unknown'
         }));
       }
+
+      DB.logAudit({
+        action: 'SESSION_CONNECTED',
+        userId: ws.userId,
+        username: ws.username,
+        clientIp: ws.clientIp,
+        clientDevice: ws.clientDevice,
+        roomId,
+        targetDevice: room.hostMeta?.deviceName,
+        targetOs: room.hostMeta?.osInfo,
+        details: { status: 'connected', resolution: `${room.hostMeta?.width}x${room.hostMeta?.height}`, sessionId, machineId: clientMachineId }
+      }).catch(() => { });
 
       return;
     }
@@ -3583,7 +3681,40 @@ wss.on('connection', (ws, req) => {
       const targetSessionId = data.session_id || data.targetSessionId;
       if (room && room.clients && room.clients.has(targetSessionId)) {
         const target = room.clients.get(targetSessionId);
-        await DB.logAudit({
+        // Synchronous eviction BEFORE DB audit (prevents TOCTOU deleting a reconnecting session or crashing on closed socket)
+        clearClientDrain(target);
+        const targetMachine = target.machineId || target.ws?.machineId;
+        const hostMachine = room.hostMeta?.machineId;
+        if (targetMachine && hostMachine) {
+          removeRemoteEdge(targetMachine, hostMachine, targetSessionId);
+        }
+        room.clients.delete(targetSessionId);
+        if (room.clientWs === target.ws) room.clientWs = null;
+        if (room.clients.size === 0) room.isStreaming = false;
+        if (target.ws && target.ws.readyState === WebSocket.OPEN) {
+          try {
+            target.ws.send(JSON.stringify({
+              type: 'session_killed',
+              message: `Phiên kết nối của bạn đã bị ngắt bởi ${ws.username || 'người điều khiển khác'}.`
+            }));
+            target.ws.close(1000, 'Session terminated');
+          } catch (_) { }
+        }
+        broadcastSessionList(room);
+        if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+          try {
+            room.hostWs.send(JSON.stringify({
+              type: 'client_disconnected',
+              clientCount: room.clients.size,
+              sessionId: targetSessionId,
+              username: target.username
+            }));
+          } catch (_) { }
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          try { ws.send(JSON.stringify({ type: 'kill_session_success', session_id: targetSessionId })); } catch (_) { }
+        }
+        DB.logAudit({
           action: 'SESSION_KILLED',
           userId: ws.userId,
           username: ws.username,
@@ -3592,33 +3723,7 @@ wss.on('connection', (ws, req) => {
           roomId: currentRoomId,
           targetDevice: room.hostMeta?.deviceName,
           details: { killedSessionId: targetSessionId, killedUser: target.username, killedIp: target.clientIp }
-        });
-        target.ws.send(JSON.stringify({
-          type: 'session_killed',
-          message: `Phiên kết nối của bạn đã bị ngắt bởi ${ws.username || 'người điều khiển khác'}.`
-        }));
-        try { target.ws.close(1000, 'Session terminated'); } catch { }
-
-        const targetMachine = target.machineId || target.ws?.machineId;
-        const hostMachine = room.hostMeta?.machineId;
-        if (targetMachine && hostMachine) {
-          removeRemoteEdge(targetMachine, hostMachine, targetSessionId);
-        }
-
-        room.clients.delete(targetSessionId);
-        broadcastSessionList(room);
-        if (room.clients.size === 0 && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-          room.hostWs.send(JSON.stringify({ type: 'client_disconnected', clientCount: 0 }));
-        } else if (room.clients.size > 0 && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-          room.hostWs.send(JSON.stringify({
-            type: 'client_disconnected',
-            clientCount: room.clients.size,
-            sessionId: targetSessionId,
-            username: target.username
-          }));
-        }
-
-        ws.send(JSON.stringify({ type: 'kill_session_success', session_id: targetSessionId }));
+        }).catch(() => { });
       }
 
       return;
@@ -3628,15 +3733,21 @@ wss.on('connection', (ws, req) => {
 
     // --- Explicit Client Leave (Immediate Session Cleanup) ---
     if ((type === 'client_leave' || type === 'client_disconnect') && role === 'client' && currentRoomId) {
+      if (ws._replacedByReconnect) {
+        try { ws.close(1000, 'Stale replaced client'); } catch (_) { }
+        return;
+      }
       const room = rooms.get(currentRoomId);
-      if (room && room.clients && ws.sessionId && room.clients.has(ws.sessionId)) {
-        const clientEntry = room.clients.get(ws.sessionId);
-        const cMachine = clientEntry?.machineId || ws.machineId;
+      const clientEntry = room && room.clients && ws.sessionId ? room.clients.get(ws.sessionId) : null;
+      if (clientEntry && clientEntry.ws === ws) {
+        clearClientDrain(clientEntry);
+        const cMachine = clientEntry.machineId || ws.machineId;
         const hMachine = room.hostMeta?.machineId;
         if (cMachine && hMachine) {
           removeRemoteEdge(cMachine, hMachine, ws.sessionId);
         }
         room.clients.delete(ws.sessionId);
+        if (room.clientWs === ws) room.clientWs = null;
         broadcastSessionList(room);
         if (room.clients.size === 0) room.isStreaming = false;
         if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
@@ -3655,10 +3766,11 @@ wss.on('connection', (ws, req) => {
     // --- Host Initiated Client Disconnect ("NGẮT PHIÊN" button on Host GUI) ---
     if ((type === 'host_disconnect_clients' || type === 'client_disconnected') && role === 'host' && currentRoomId) {
       const room = rooms.get(currentRoomId);
-      if (room && room.clients && room.clients.size > 0) {
+      if (room && room.hostWs === ws && room.clients && room.clients.size > 0) {
         console.log(`[Host Disconnected Clients] Room: ${currentRoomId} | Clearing ${room.clients.size} client session(s)`);
         removeAllEdgesForRoom(room);
         for (const client of room.clients.values()) {
+          clearClientDrain(client);
           if (client.ws && client.ws.readyState === WebSocket.OPEN) {
             try {
               client.ws.send(JSON.stringify({
@@ -3671,10 +3783,11 @@ wss.on('connection', (ws, req) => {
           }
         }
         room.clients.clear();
+        room.clientWs = null;
         room.isStreaming = false;
         room.curtainActive = false;
         broadcastSessionList(room);
-        await DB.logAudit({
+        DB.logAudit({
           action: 'HOST_DISCONNECTED_CLIENTS',
           roomId: currentRoomId,
           clientIp: ws.clientIp,
@@ -3682,7 +3795,7 @@ wss.on('connection', (ws, req) => {
           targetDevice: room.hostMeta?.deviceName,
           targetOs: room.hostMeta?.osInfo,
           details: { initiatedBy: 'host_gui' }
-        });
+        }).catch(() => { });
       }
       return;
     }
@@ -3690,18 +3803,21 @@ wss.on('connection', (ws, req) => {
     // --- Host Graceful Shutdown ---
 
     if (type === 'host_closing' && role === 'host' && currentRoomId) {
-      console.log(`[Host Explicit Close] Room: ${currentRoomId}`);
       const room = rooms.get(currentRoomId);
-      await DB.logAudit({
+      if (!room || room.hostWs !== ws) return;
+      console.log(`[Host Explicit Close] Room: ${currentRoomId}`);
+      const devName = room.hostMeta?.deviceName;
+      const devOs = room.hostMeta?.osInfo;
+      await closeRoomClients(currentRoomId, 'Máy trạm đã tắt dịch vụ', ws);
+      DB.logAudit({
         action: 'HOST_OFFLINE',
         roomId: currentRoomId,
         clientIp: ws.clientIp,
         clientDevice: ws.clientDevice,
-        targetDevice: room?.hostMeta?.deviceName,
-        targetOs: room?.hostMeta?.osInfo,
+        targetDevice: devName,
+        targetOs: devOs,
         details: { status: 'stopped_by_user' }
-      });
-      await closeRoomClients(currentRoomId, 'Máy trạm đã tắt dịch vụ', ws);
+      }).catch(() => { });
       return;
     }
 
@@ -3784,7 +3900,7 @@ wss.on('connection', (ws, req) => {
             targetOs: room.hostMeta?.osInfo,
             details: { sender, length: msgText.length }
           });
-        } else if (role === 'host') {
+        } else if (role === 'host' && room.hostWs === ws) {
           // Forward from Host to ALL connected clients
 
           if (room.clients) {
@@ -4057,15 +4173,14 @@ wss.on('connection', (ws, req) => {
     // --- Forward Bidirectional Control / Inputs / Files / Clipboard ---
 
     if (role === 'client' && currentRoomId) {
+      if (ws._replacedByReconnect) return;
       const room = rooms.get(currentRoomId);
-      if (room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
-        if (type === 'request_keyframe' && room.clients && ws.sessionId) {
-          const ce = room.clients.get(ws.sessionId);
-          if (ce) {
-            ce.latestPendingFrame = null;
-            if (data.flush || data.force_fresh) {
-              ce._awaitingFreshKeyframe = true;
-            }
+      const activeCe = room && room.clients && ws.sessionId ? room.clients.get(ws.sessionId) : null;
+      if (activeCe && activeCe.ws === ws && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+        if (type === 'request_keyframe') {
+          activeCe.latestPendingFrame = null;
+          if (data.flush || data.force_fresh) {
+            activeCe._awaitingFreshKeyframe = true;
           }
         }
         if (type === 'toggle_privacy_curtain') {
@@ -4086,6 +4201,7 @@ wss.on('connection', (ws, req) => {
       }
     } else if (role === 'host' && currentRoomId) {
       const room = rooms.get(currentRoomId);
+      if (!room || room.hostWs !== ws) return;
       if (room) {
         if (type === 'host_ready' || type === 'resolution_changed') {
           const nw = parseInt(data.width, 10);
@@ -4152,18 +4268,19 @@ wss.on('connection', (ws, req) => {
 
         const msgStr = message.toString();
         const targetSid = data.targetSessionId ? String(data.targetSessionId) : '';
-        if (targetSid && targetSid !== 'default' && room.clients.has(targetSid)) {
+        if (targetSid && targetSid !== 'default') {
+          // Never broadcast private targeted signaling (webrtc_offer/webrtc_ice) to other clients if targetSid left!
           const targetClient = room.clients.get(targetSid);
-        if (targetClient && targetClient.ws && targetClient.ws.readyState === WebSocket.OPEN) {
-          try { targetClient.ws.send(msgStr); } catch (_) { }
-        }
-      } else {
-        for (const client of room.clients.values()) {
-          if (client.ws.readyState === WebSocket.OPEN) {
-            try { client.ws.send(msgStr); } catch (_) { }
+          if (targetClient && targetClient.ws && targetClient.ws.readyState === WebSocket.OPEN) {
+            try { targetClient.ws.send(msgStr); } catch (_) { }
+          }
+        } else {
+          for (const client of room.clients.values()) {
+            if (client.ws.readyState === WebSocket.OPEN) {
+              try { client.ws.send(msgStr); } catch (_) { }
+            }
           }
         }
-      }
       }
     }
   });
@@ -4176,31 +4293,37 @@ wss.on('connection', (ws, req) => {
       if (role === 'host') {
         if (room && room.hostWs === ws) {
           console.log(`[Host Offline] Room: ${currentRoomId}`);
-          await DB.logAudit({
+          const devName = room.hostMeta?.deviceName;
+          const devOs = room.hostMeta?.osInfo;
+          // Run synchronous room teardown BEFORE any DB await so a rapidly reconnecting host is never wiped
+          await closeRoomClients(currentRoomId, 'Máy trạm đã ngắt kết nối', ws);
+          DB.logAudit({
             action: 'HOST_OFFLINE',
             roomId: currentRoomId,
             clientIp: ws.clientIp,
             clientDevice: ws.clientDevice,
-            targetDevice: room?.hostMeta?.deviceName,
-            targetOs: room?.hostMeta?.osInfo,
+            targetDevice: devName,
+            targetOs: devOs,
             details: { status: 'offline' }
-          });
-          await closeRoomClients(currentRoomId, 'Máy trạm đã ngắt kết nối', ws);
+          }).catch(() => { });
         } else {
           console.log(`[Stale Host Socket Closed] Room: ${currentRoomId} - ignored because active host is different`);
         }
       } else if (role === 'client') {
-        console.log(`[Client Disconnected] Room: ${currentRoomId} | Session: ${ws.sessionId}`);
-
-        // Immediate synchronous state cleanup before async DB audit
+        if (ws._replacedByReconnect) {
+          console.log(`[Stale Client Socket Closed] Room: ${currentRoomId} | Session: ${ws.sessionId} - ignored (replaced by reconnect)`);
+          return;
+        }
+        // Immediate synchronous state cleanup ONLY if this socket is still the active socket for ws.sessionId
         if (room && room.clients) {
           const clientEntry = room.clients.get(ws.sessionId);
-          if (clientEntry && clientEntry.drainTimer) {
-            clearInterval(clientEntry.drainTimer);
-            clientEntry.drainTimer = null;
-            clientEntry.latestPendingFrame = null;
+          if (!clientEntry || clientEntry.ws !== ws) {
+            console.log(`[Stale Client Socket Closed] Room: ${currentRoomId} | Session: ${ws.sessionId} - ignored because active client socket is different`);
+            return;
           }
-          const cMachine = clientEntry?.machineId || ws.machineId;
+          console.log(`[Client Disconnected] Room: ${currentRoomId} | Session: ${ws.sessionId}`);
+          clearClientDrain(clientEntry);
+          const cMachine = clientEntry.machineId || ws.machineId;
           const hMachine = room.hostMeta?.machineId;
           if (cMachine && hMachine) {
             removeRemoteEdge(cMachine, hMachine, ws.sessionId);
@@ -4219,6 +4342,8 @@ wss.on('connection', (ws, req) => {
               username: ws.username
             }));
           }
+        } else {
+          console.log(`[Client Disconnected] Room: ${currentRoomId} | Session: ${ws.sessionId}`);
         }
 
         const durationSec = Math.round((Date.now() - (ws.connectTime || Date.now())) / 1000);
@@ -4235,7 +4360,7 @@ wss.on('connection', (ws, req) => {
         }).catch(() => { });
       }
 
-      if (!room.hostWs && (!room.clients || room.clients.size === 0)) {
+      if (rooms.get(currentRoomId) === room && !room.hostWs && (!room.clients || room.clients.size === 0)) {
         rooms.delete(currentRoomId);
       }
     }

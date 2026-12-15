@@ -203,3 +203,43 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Verification:**
   - `node --check relay-server/public/js/app.js` -> **Exit Code 0**
   - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 338 tests — OK (skipped=1)**, **Exit Code 0**
+
+
+---
+
+## 12. Reconnect RTT > 1000ms Spike & Input/Video Delay Elimination (Post-v1.11.1)
+- **Root Causes Eliminated:**
+  1. **Stale Client Socket Close Destroying Reconnected Session (`relay-server/server.js`):** Marked replaced sockets with `_replacedByReconnect = true` and guarded `ws.on('close')` with `if (!clientEntry || clientEntry.ws !== ws) return;` so closing an evicted socket during `reconnect_session_id` reuse NEVER deletes the new client or fires a spurious `client_disconnected (clientCount: 0)` that shuts down H.264 & WebRTC on Host.
+  2. **Blocking `probe_all_protocols()` Inside Host `_listen_events()` (`host_agent/host_service.py`):** Moved `probe_all_protocols()` onto a background `asyncio.create_task()` so `client_connected` never blocks `sync_display_profile`, `frame_ack`, `ping`, or `MKI1` input for 1–4 seconds.
+  3. **BDP Congestion Window Explosion & Stale WebRTC Peer on Reconnect (`host_agent/host_service.py`):** Reset `last_rtt_ms = 0.0` on `client_connected`, started with conservative slow-start `cwnd = 2 (LAN) / 3 (WAN)`, clamped `_compute_bdp_target_window()` base RTT to `<= 250ms` (preventing pre-glitch 1500ms RTT from opening `cwnd = 10` = 2MB burst), immediately closed stale WebRTC peers for the reconnecting session, deduplicated `force_fresh` keyframe requests within `0.35s` of `initial_frame`, and added immediate bufferbloat relief in `_update_congestion_control()` whenever `rtt_ms >= 500ms`.
+  4. **Client Ping Loop Leak & Accurate Per-Packet RTT (`web-client/js/app.js`):** Cleared `pingIntervalId` in `handleAutoReconnecting()` / `disconnect()`, computed `pong` RTT from round-tripped `Date.now() - msg.ts`, gated `client_rtt` feedback until `!isAwaitingReconnectLiveFrame`, and scheduled an immediate post-settle baseline ping at `450ms`.
+- **Verification:**
+  - `node --check relay-server/server.js`, `relay-server/public/js/app.js` -> **Exit Code 0**
+  - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 339 tests — OK (skipped=1)**, **Exit Code 0**
+
+
+---
+
+## 13. Comprehensive 3-Layer Deep Audit (44 Bugs Resolved) & Official Release v1.12.0
+- **Scope:** Full parallel audit across Relay Server / DB, Host Agent / WebRTC / Encoder, and Web Client (`app.js`), eliminating 44 race conditions, protocol desyncs, event-loop stalls, ABR oscillations, and security edge cases.
+- **Wave 1 — Relay Server, DB, Tunnel & WS Fallback (`relay-server/server.js`, `db.js`, `tunnel_manager.js`, `ws_fallback.js` — 18 fixes):**
+  - Synchronous in-memory teardown BEFORE async DB calls in `closeRoomClients`, `host_closing`, `ws.on('close')`, and `/api/sessions/kill` with `rooms.get(roomId) === room` and `room.hostWs === ws` ownership guards.
+  - `init_host` & `init_client`: immediate synchronous `status: 'ok'` handshake before non-blocking DB upsert/audit (eliminating 5s reconnect livelock); same-machine/IP PIN rotation allowed during half-open window; 5-strike lockout bypassed on `!isRoomOnline` for authenticated/reconnect clients.
+  - Binary forwarding: `clearClientDrain(client)` cleans socket `'drain'` listeners; dedicated `MKA1` Opus audio fast-path (never overwrites queued video IDR or poisons `frame_ack`); `needsKeyframeOnDrop` sets `_awaitingFreshKeyframe = true` and preserves queued `MKV1` IDR before incoming P-frames.
+  - Token-bucket isolation: `file_*_chunk`, `tunnel_data`, `mouse_double_click`, `system_hotkey` routed to realtime bucket; authenticated Host media and non-move `MKI1` button down/up bypass per-packet throttling; `ping` remains rate-limited against bursts while protected from realtime starvation.
+  - Security & Packaging: escaped OAuth popup HTML (`escapeHtml`) and locked `postMessage` to `window.location.origin`; `desktopAuthTickets` TTL expiry & sweep; `/api/qr` UTF-8 367-byte ceiling; JWKS forced refresh on unknown `kid`; 20s negative-cache TTL on Cloudflare TURN failure; canonical local `user.id` mapping for Universal SSO (`db.js`); cached `findCloudflared()` and child-process identity guard (`tunnel_manager.js`); `ws_fallback.js` real `bufferedAmount` and pre-head `'connection'` emit; `/api/version` resolves latest published GitHub Release tag with per-OS `download_urls` + `/api/download/meikova-relay-host` & `MeikovaRelayHost` aliases.
+- **Wave 2 — Host Agent, ScreenCapture, VideoEncoder, WebRTC & Auto-Updater (`host_agent/*.py` — 12 fixes):**
+  - Implemented missing `ScreenCapture.request_video_keyframe()`, cached `_winsta_attached`, copied mutable GDI `curr_arr` (prevents DIBSection UAF), eliminated `maybe_encode_crisp_idle_frame()` field mutation via `quality_override`/`subsampling_override`, fixed `commit_sent_frame()` seq race, and removed sync capture fallback from `capture_frame(False)`.
+  - `AdaptiveVideoEncoder._closed` guard prevents reopening after `close()`; `_force_keyframe` cleared only after non-empty encoded payload is confirmed.
+  - `WebRTCP2PManager`: `has_ready_media_peer` checks `media_ready or rel_media_ready` (never `ctrl_ready`); never downgrades reliable keyframes to unordered `media_dc`; checks `cur_buf + total_len > MAX_DC_BUFFERED_BYTES`; publishes peer only after `setLocalDescription`; identity-guarded `on_connectionstatechange` / `_close_peer_locked`; per-`sid` `_ice_restart_used` cap.
+  - `HostService`: fixed `_send_ws_tunnel_msg` open check; thread-safe `_on_local_cursor_change` via `call_soon_threadsafe`; ABR bitrate ramp capped by `_preset_base_bitrate_kbps` (eliminating NVENC/FFmpeg reopen sawtooth); unified `_reset_inflight_tracking()` + bool return from `_deliver_binary_frame()` (zero inflight leak); coalescing skips orphaned `MKV1` P-frames; `frame is _last_sent_frame_ref` replaces `id()` hazard; offloaded `capture_frame(force=True)`, `get_host_config_snapshot()`, `clipboard_pull`, and backgrounded `file_download_request`.
+  - `auto_updater.py` & `gui_agent.py`: `_APPLY_LOCK` + singleton thread guard, PID-suffixed `.old` fallback, and lock-release callback passed on service start.
+- **Wave 3 — Web Client (`web-client/js/app.js` synced to `relay-server/public/js/app.js` — 14 fixes):**
+  - Fixed critical `MKC1` P2P fragment offset bug (`16` bytes matching `struct >4sIHHI`, was `14`, previously corrupting every >44KB WebRTC frame) with bounds validation, eviction `frame_ack`, and epoch guard.
+  - Epoch & identity guards across WebRTC (`closeWebRTCPeer`, `handleWebRTCOffer`, `pendingRemoteIceCandidates` early ICE queue), WebSocket (`closeActiveWebSocket`, `socket !== ws`), `renderQueuedFrame()`, `VideoDecoder.error`, `opusAudioDecoder`, `syncDisplayProfileWithHost()`, and `sendKeySequence`/`sendHotKeyCombo`.
+  - Fixed `document.hidden` reconnect deadlock (direct paint in `enqueueReadyFullSurface` during reconnect/hidden tab), `isP2PCtrlUsable()` guard, `frame_ack` leak fixes (`MKV1`, `MKD1`, empty rects, decoder error), removed `ReferenceError: currentActiveMonitorId`, monotonic `performance.now()` RTT + hidden-tab pause, `MKR0` updating `lastRealFrameRxTime`, stuck-key cleanup (`touchcancel`, `releaseAllHeldRemoteInputs` via `sendFastControl`), and accurate FPS reset.
+- **Verification:**
+  - `node --check` on all 6 modified JS files (`web-client/js/app.js`, `relay-server/public/js/app.js`, `relay-server/server.js`, `relay-server/db.js`, `relay-server/tunnel_manager.js`, `relay-server/ws_fallback.js`) -> **Exit Code 0**
+  - `py_compile` on all 6 modified Python files -> **Exit Code 0**
+  - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 340 tests — OK (skipped=1)**, **Exit Code 0**
+- **Release:** Bumped to `v1.12.0`, rebuilt `relay-server/agent-package.zip`, tagged `v1.12.0`, pushed `origin main` and `origin v1.12.0` with `[build] [release]`.

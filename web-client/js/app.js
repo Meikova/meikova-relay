@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.11.1';
+    const PWA_VER = '1.12.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -225,6 +225,9 @@
     if (metricFps) metricFps.textContent = '--';
     if (metricRes) metricRes.textContent = '--';
     pingSamples.length = 0;
+    if (typeof smoothedDisplayFps !== 'undefined') smoothedDisplayFps = 0;
+    if (typeof frameCount !== 'undefined') frameCount = 0;
+    if (typeof lastFpsUpdate !== 'undefined') lastFpsUpdate = performance.now();
     if (sparkCtx && sparklineCanvas) {
       sparkCtx.clearRect(0, 0, sparklineCanvas.width, sparklineCanvas.height);
     }
@@ -827,11 +830,17 @@
   let lastSessionPin = '';
   let isUserInitiatedDisconnect = false;
 
+  let lastTabVisibleTs = performance.now();
+  let pingInitTimerId = null;
+
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && isConnected) {
-      // Grace period after returning from a background tab so browser throttling does not trigger false stall
-      lastHostActivityTime = performance.now();
-      lastHostStallProbeTime = 0;
+    if (!document.hidden) {
+      lastTabVisibleTs = performance.now();
+      if (isConnected) {
+        // Grace period after returning from a background tab so browser throttling does not trigger false stall
+        lastHostActivityTime = lastTabVisibleTs;
+        lastHostStallProbeTime = 0;
+      }
     }
   });
 
@@ -1120,15 +1129,13 @@
   window.addEventListener('meikova-lang-changed', () => {
     syncUrlWithState(true);
     updateRoStatus();
-    remoteOverlaysHiddenAfterFrame = false;
-    pendingDeltaQueue.length = 0;
-    pendingFrameBlob = null;
     if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
     syncRemoteStageOverlays();
     updateTerminalStatusBadge();
     syncFpsLimitUI(currentFpsLimit);
     if (hostMonitors && hostMonitors.length > 0) {
-      populateMonitors(hostMonitors, currentActiveMonitorId || 0);
+      const curMonId = parseInt(monitorSelector?.value || '0', 10) || 0;
+      populateMonitors(hostMonitors, curMonId);
     } else {
       updateMonitorMenuUI(0);
     }
@@ -2699,10 +2706,9 @@
     }
 
     updateRoStatus();
-    remoteOverlaysHiddenAfterFrame = false;
-    pendingDeltaQueue.length = 0;
-    pendingFrameBlob = null;
-    if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
+    if (view !== 'remote' && typeof releaseAllHeldRemoteInputs === 'function') {
+      releaseAllHeldRemoteInputs(true);
+    }
     syncRemoteStageOverlays();
 
     if (updateUrl) {
@@ -3992,6 +3998,20 @@
     startRemoteSession(url, room, pin);
   });
 
+  function closeActiveWebSocket() {
+    if (ws) {
+      const oldWs = ws;
+      ws = null;
+      try {
+        oldWs.onopen = null;
+        oldWs.onclose = null;
+        oldWs.onerror = null;
+        oldWs.onmessage = null;
+        oldWs.close();
+      } catch (_) {}
+    }
+  }
+
   // --- REMOTE DESKTOP SESSION ---
   function startRemoteSession(relayUrl, roomId, pin, isAutoReconnect = false) {
     if (!isAutoReconnect) {
@@ -4000,6 +4020,21 @@
       resetSessionMetrics();
     }
     isUserInitiatedDisconnect = false;
+    isConnected = false;
+    remoteOverlaysHiddenAfterFrame = false;
+    hasCompletedInitialSync = false;
+    stopHostLivenessWatchdog();
+    if (pingInitTimerId) {
+      clearTimeout(pingInitTimerId);
+      pingInitTimerId = null;
+    }
+    if (pingIntervalId) {
+      clearInterval(pingIntervalId);
+      pingIntervalId = null;
+    }
+    closeActiveWebSocket();
+    flushClientMediaPipeline();
+
     lastSessionRelay = relayUrl || defaultWsUrl;
     lastSessionRoom = roomId;
     lastSessionPin = pin || '';
@@ -4040,21 +4075,13 @@
     if (guardOverlay) guardOverlay.classList.add('hidden');
     updateRoStatus();
 
-    if (ws) {
-      try {
-        ws.onopen = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.onmessage = null;
-        ws.close();
-      } catch (_) {}
-      ws = null;
-    }
-
+    let socket;
     try {
-      ws = new WebSocket(relayUrl);
-      ws.binaryType = 'arraybuffer';
-      ws.onerror = (err) => {
+      socket = new WebSocket(relayUrl);
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
+      socket.onerror = (err) => {
+        if (socket !== ws) return;
         console.warn('[Client WS Error]:', err);
       };
       syncRemoteStageOverlays();
@@ -4067,7 +4094,8 @@
       return;
     }
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (socket !== ws) return;
       remoteOverlaysHiddenAfterFrame = false;
       hasCompletedInitialSync = false;
       flushClientMediaPipeline();
@@ -4080,7 +4108,7 @@
           if (saved && saved.room === roomId) prevSessId = saved.sessionId || null;
         } catch (_) {}
       }
-      ws.send(JSON.stringify({
+      socket.send(JSON.stringify({
         type: 'init_client',
         room_id: roomId,
         pin: pin,
@@ -4093,7 +4121,8 @@
       }));
     };
 
-    ws.onmessage = async (event) => {
+    socket.onmessage = async (event) => {
+      if (socket !== ws) return;
       // 1. Binary = Video frame
       if (event.data instanceof Blob || event.data instanceof ArrayBuffer) {
         markHostSignalAlive();
@@ -4207,8 +4236,10 @@
             stopRestartReconnectPolling();
             showToast(t('toast.restart_success'), 'success');
           }
-          roStatus.textContent = `${roomId} // ${t('ro.connected')}`;
-          updateRoStatus();
+          if (!isAwaitingReconnectLiveFrame) {
+            roStatus.textContent = `${roomId} // ${t('ro.connected')}`;
+            updateRoStatus();
+          }
           updateTerminalStatusBadge();
           if (msg.hostMeta) {
             updateHostResolution(msg.hostMeta.width, msg.hostMeta.height);
@@ -4530,14 +4561,26 @@
           showToast(t('toast.upload_failed', { error: msg.message }), 'error');
           delete activeDownloads[msg.transfer_id];
         } else if (msg.type === 'pong') {
-          const rtt = Math.max(1, Math.round(performance.now() - lastPingSend));
+          const msgTs = Number(msg.ts || 0);
+          const nowMono = performance.now();
+          const nowWall = Date.now();
+          let rtt;
+          if (msgTs > 0 && msgTs < 1e12 && nowMono >= msgTs && (nowMono - msgTs) < 60000) {
+            rtt = Math.max(1, Math.round(nowMono - msgTs));
+          } else if (msgTs >= 1e12 && nowWall >= msgTs && (nowWall - msgTs) < 60000) {
+            rtt = Math.max(1, Math.round(nowWall - msgTs));
+          } else {
+            rtt = Math.max(1, Math.round(nowMono - lastPingSend));
+          }
           metricPing.textContent = rtt;
           recordPingSample(rtt);
           if (msg.host_online === false && isConnected && !isAwaitingRemoteRestart && !isUserInitiatedDisconnect) {
             handleAutoReconnecting('host_offline');
             return;
           }
-          if (ws && ws.readyState === WebSocket.OPEN) {
+          // Skip reporting browser background-tab throttled RTT back to Host (prevents false congestion collapse!)
+          const tabRecentlyResumed = (nowMono - lastTabVisibleTs) < 1500;
+          if (ws && ws.readyState === WebSocket.OPEN && !isAwaitingReconnectLiveFrame && !document.hidden && !tabRecentlyResumed) {
             try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
           }
         } else if (msg.type === 'chat_message') {
@@ -4715,7 +4758,8 @@
       }
     };
 
-    ws.onclose = (ev) => {
+    socket.onclose = (ev) => {
+      if (socket !== ws) return;
       if (isAwaitingRemoteRestart) {
         handleRemoteRestartReconnecting();
         return;
@@ -4737,10 +4781,7 @@
 
   function handleRemoteRestartReconnecting() {
     if (!isAwaitingRemoteRestart) return;
-    if (ws) {
-      try { ws.close(); } catch {}
-      ws = null;
-    }
+    closeActiveWebSocket();
     isConnected = false;
     hasPromptedHeadlessDisplay = false;
     roStatus.textContent = `${restartReconnectRoom} // ${t('ro.rebooting')}`;
@@ -4842,6 +4883,17 @@
       closeSurfaceObject(lastDecodedBitmap);
       lastDecodedBitmap = null;
     }
+    if (typeof opusAudioDecoder !== 'undefined' && opusAudioDecoder) {
+      try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
+      opusAudioDecoder = null;
+    }
+    if (typeof audioWorkletNode !== 'undefined' && audioWorkletNode && audioWorkletNode.port) {
+      try { audioWorkletNode.port.postMessage({ type: 'reset' }); } catch (_) {}
+    }
+    lastUserInputTime = 0;
+    smoothedDisplayFps = 0;
+    frameCount = 0;
+    lastFpsUpdate = performance.now();
   }
 
   function markHostSignalAlive(isFreshFullFramePainted = false) {
@@ -4894,8 +4946,9 @@
         lastHostStallProbeTime = now;
         if (ws && ws.readyState === WebSocket.OPEN) {
           try {
+            lastPingSend = performance.now();
             ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() }));
-            ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) }));
           } catch (_) {}
         }
       }
@@ -4944,22 +4997,22 @@
       autoReconnectCountdownTimer = null;
     }
     stopHostLivenessWatchdog();
+    if (pingInitTimerId) {
+      clearTimeout(pingInitTimerId);
+      pingInitTimerId = null;
+    }
+    if (pingIntervalId) {
+      clearInterval(pingIntervalId);
+      pingIntervalId = null;
+    }
+    if (typeof releaseAllHeldRemoteInputs === 'function') releaseAllHeldRemoteInputs(false);
     setNetworkSyncOverlay(false);
 
     isAutoReconnecting = true;
     isAwaitingReconnectLiveFrame = false;
     isConnected = false;
 
-    if (ws) {
-      try {
-        ws.onopen = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.onmessage = null;
-        ws.close();
-      } catch {}
-      ws = null;
-    }
+    closeActiveWebSocket();
     // Immediately wipe all queued pre-glitch blobs, deltas, P2P fragments, VSync surfaces & WebCodecs DPB
     flushClientMediaPipeline();
 
@@ -5052,6 +5105,14 @@
     stopAutoReconnect();
     stopRestartReconnectPolling();
     stopHostLivenessWatchdog();
+    if (pingInitTimerId) {
+      clearTimeout(pingInitTimerId);
+      pingInitTimerId = null;
+    }
+    if (pingIntervalId) {
+      clearInterval(pingIntervalId);
+      pingIntervalId = null;
+    }
     setNetworkSyncOverlay(false);
     isConnected = false;
 
@@ -5123,10 +5184,7 @@
     hasCompletedInitialSync = false;
     flushClientMediaPipeline();
     updateTransportBadge('hidden', '');
-    if (ws) {
-      try { ws.close(); } catch {}
-      ws = null;
-    }
+    closeActiveWebSocket();
     stopRecording();
     stopWebcam();
     isCurtainActive = false;
@@ -5214,13 +5272,25 @@
   });
 
   function startPingLoop() {
+    if (pingInitTimerId) {
+      clearTimeout(pingInitTimerId);
+      pingInitTimerId = null;
+    }
     if (pingIntervalId) clearInterval(pingIntervalId);
-    pingIntervalId = setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
+    // Measure an accurate baseline RTT shortly after connect/reconnect settles (skip while hidden to avoid throttled RTT!)
+    pingInitTimerId = setTimeout(() => {
+      pingInitTimerId = null;
+      if (isConnected && !document.hidden && ws && ws.readyState === WebSocket.OPEN) {
         lastPingSend = performance.now();
-        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        try { ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) })); } catch (_) {}
       }
-      if (isConnected && performance.now() - lastFpsUpdate > 2500) {
+    }, 450);
+    pingIntervalId = setInterval(() => {
+      if (!document.hidden && ws && ws.readyState === WebSocket.OPEN) {
+        lastPingSend = performance.now();
+        ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) }));
+      }
+      if (isConnected && !document.hidden && performance.now() - lastFpsUpdate > 2500) {
         if (metricFps) metricFps.textContent = '0';
       }
     }, 2000);
@@ -5350,9 +5420,19 @@
 
       let frames = 0;
       let start = performance.now();
+      let settled = false;
+      const finish = (estHz) => {
+        if (settled) return;
+        settled = true;
+        resolve({ screenW, screenH, viewW, viewH, dpr, estHz, isMobileDevice });
+      };
+      // Safety fallback if opened in a background tab where requestAnimationFrame is paused
+      const bgTimer = setTimeout(() => finish(60), 250);
       function check(ts) {
+        if (settled) return;
         frames++;
         if (ts - start >= 150) {
+          clearTimeout(bgTimer);
           const fps = Math.round((frames * 1000) / (ts - start));
           let estHz = Math.max(60, fps);
           if (fps >= 300) estHz = 360;
@@ -5362,7 +5442,7 @@
           else if (fps >= 105) estHz = 120;
           else if (fps >= 80) estHz = 90;
           else if (fps >= 68) estHz = 75;
-          resolve({ screenW, screenH, viewW, viewH, dpr, estHz, isMobileDevice });
+          finish(estHz);
         } else {
           requestAnimationFrame(check);
         }
@@ -5444,11 +5524,16 @@
       if (!silent) showToast(t('toast.not_connected'), 'info');
       return;
     }
+    const targetWs = ws;
+    const syncEpoch = streamSessionEpoch;
     const [cap, wcCaps, serverIce] = await Promise.all([
       detectClientDisplayCapabilities(),
       detectWebCodecsCapabilities(),
       fetchServerIceServers(),
     ]);
+    if (targetWs !== ws || syncEpoch !== streamSessionEpoch || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
     if (!silent) {
       showToast(t('toast.screen_analyzing', { info: `${cap.screenW}x${cap.screenH} @ ${cap.estHz}Hz` }), 'info');
     }
@@ -5479,7 +5564,7 @@
       payload.fps_limit = isUncapped ? 0 : currentFpsLimit;
       payload.uncapped = isUncapped;
     }
-    ws.send(JSON.stringify(payload));
+    targetWs.send(JSON.stringify(payload));
   }
 
   function handleDisplayProfileMatched(msg) {
@@ -5566,6 +5651,16 @@
   _mki1View.setUint8(2, 0x49); // I
   _mki1View.setUint8(3, 0x31); // 1
 
+  function isP2PCtrlUsable() {
+    return Boolean(
+      p2pPeerConnection &&
+      p2pPeerConnection.connectionState === 'connected' &&
+      webrtcCtrlChannel &&
+      webrtcCtrlChannel.readyState === 'open' &&
+      (webrtcCtrlChannel.bufferedAmount || 0) < 65536
+    );
+  }
+
   function sendBinaryInput(evCode, flagsBtn, nx = 0, ny = 0, dx = 0, dy = 0) {
     recordUserActivity();
     _mki1View.setUint8(4, evCode & 0xFF);
@@ -5575,7 +5670,7 @@
     _mki1View.setInt16(10, Math.max(-32768, Math.min(32767, Math.round(dx))), false);
     _mki1View.setInt16(12, Math.max(-32768, Math.min(32767, Math.round(dy))), false);
     const packet = _mki1Scratch.slice(0);
-    if (webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open') {
+    if (isP2PCtrlUsable()) {
       try {
         webrtcCtrlChannel.send(packet);
         return true;
@@ -5593,7 +5688,7 @@
   function sendFastControl(payloadObj) {
     if (!payloadObj) return false;
     const raw = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
-    if (webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open') {
+    if (isP2PCtrlUsable()) {
       try {
         webrtcCtrlChannel.send(raw);
         return true;
@@ -5770,9 +5865,12 @@
     if (incrementAck) {
       sendFastControl({ type: 'frame_ack', ts: Date.now() });
     }
-    // Zero-wait direct paint on desynchronized 2D canvas shaves up to 16.6ms of rAF wait per VideoFrame!
+    // Zero-wait direct paint on desynchronized 2D canvas shaves up to 16.6ms of rAF wait per VideoFrame,
+    // and guarantees reconnect live-frame confirmation even when document.hidden pauses requestAnimationFrame!
     const nowPaint = performance.now();
-    if (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 5.0) {
+    const forceDirectPaint = isAwaitingReconnectLiveFrame || document.hidden ||
+      (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 5.0);
+    if (forceDirectPaint) {
       lastDirectPaintTs = nowPaint;
       if (vsyncRafId) {
         cancelAnimationFrame(vsyncRafId);
@@ -5796,6 +5894,7 @@
     videoDecoderAwaitingKf = true;
     videoDecoderBroken = false;
     videoDecoderErrorCount = 0;
+    lastVideoKfReqMs = 0;
   }
 
   function parseAvcCodecFromAnnexB(bytes) {
@@ -5903,6 +6002,7 @@
             enqueueReadyFullSurface(vFrame, false);
           },
           error: (err) => {
+            if (decoderEpoch !== streamSessionEpoch) return;
             console.warn('[MeikovaRelay] WebCodecs VideoDecoder error:', err);
             videoDecoderErrorCount += 1;
             videoDecoderAwaitingKf = true;
@@ -5919,6 +6019,7 @@
         });
       } catch (err) {
         console.warn('[MeikovaRelay] VideoDecoder init unsupported:', err);
+        sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });
         notifyHostVideoCodecFallback('init_unsupported');
         return;
       }
@@ -5942,6 +6043,7 @@
           videoDecoderLastKey = cfgKey;
         } catch (cfgErr) {
           console.warn('[MeikovaRelay] VideoDecoder configure failed:', cfgErr);
+          sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });
           notifyHostVideoCodecFallback('configure_failed');
           return;
         }
@@ -5974,23 +6076,35 @@
     }
   }
 
+  const pendingRemoteIceCandidates = [];
+
   function closeWebRTCPeer() {
     p2pFragmentMap.clear();
-    if (webrtcMediaChannel) {
-      try { webrtcMediaChannel.close(); } catch (_) {}
-      webrtcMediaChannel = null;
+    pendingRemoteIceCandidates.length = 0;
+    for (const ch of [webrtcMediaChannel, webrtcRelMediaChannel, webrtcCtrlChannel]) {
+      if (ch) {
+        try {
+          ch.onopen = null;
+          ch.onclose = null;
+          ch.onmessage = null;
+          ch.onerror = null;
+          ch.close();
+        } catch (_) {}
+      }
     }
-    if (webrtcRelMediaChannel) {
-      try { webrtcRelMediaChannel.close(); } catch (_) {}
-      webrtcRelMediaChannel = null;
-    }
-    if (webrtcCtrlChannel) {
-      try { webrtcCtrlChannel.close(); } catch (_) {}
-      webrtcCtrlChannel = null;
-    }
+    webrtcMediaChannel = null;
+    webrtcRelMediaChannel = null;
+    webrtcCtrlChannel = null;
     if (p2pPeerConnection) {
-      try { p2pPeerConnection.close(); } catch (_) {}
+      const oldPc = p2pPeerConnection;
       p2pPeerConnection = null;
+      try {
+        oldPc.onicecandidate = null;
+        oldPc.ontrack = null;
+        oldPc.onconnectionstatechange = null;
+        oldPc.ondatachannel = null;
+        oldPc.close();
+      } catch (_) {}
     }
     const rvEl = document.getElementById('remoteVideo');
     if (rvEl) {
@@ -6000,6 +6114,7 @@
   }
 
   function handleP2PDataMessage(data) {
+    const msgEpoch = streamSessionEpoch;
     if (typeof data === 'string') {
       try {
         const msg = JSON.parse(data);
@@ -6008,28 +6123,30 @@
       return;
     }
     const handleBuf = (buf) => {
+      if (msgEpoch !== streamSessionEpoch) return;
       if (!(buf instanceof ArrayBuffer)) return;
-      if (buf.byteLength >= 14) {
+      // MKC1 multi-chunk WebRTC frame reassembly header is 16 bytes: struct.Struct(">4sIHHI")
+      if (buf.byteLength >= 16) {
         const u8 = new Uint8Array(buf, 0, 4);
-        // Check MKC1 multi-chunk WebRTC frame reassembly header
         if (u8[0] === 0x4D && u8[1] === 0x4B && u8[2] === 0x43 && u8[3] === 0x31) {
           const dv = new DataView(buf);
           const fid = dv.getUint32(4, false);
           const cidx = dv.getUint16(8, false);
           const totalChunks = dv.getUint16(10, false);
           const totalLen = dv.getUint32(12, false);
-          if (totalChunks < 1 || cidx >= totalChunks) return;
+          if (totalChunks < 1 || cidx >= totalChunks || totalLen < 1 || totalLen > 32 * 1024 * 1024) return;
           let entry = p2pFragmentMap.get(fid);
           if (!entry) {
             if (p2pFragmentMap.size >= 6) {
               const oldestKey = p2pFragmentMap.keys().next().value;
               p2pFragmentMap.delete(oldestKey);
+              sendFastControl({ type: 'frame_ack', dropped: true, need_keyframe: true, ts: Date.now() });
             }
             entry = { totalChunks, totalLen, parts: new Array(totalChunks), received: 0 };
             p2pFragmentMap.set(fid, entry);
           }
           if (!entry.parts[cidx]) {
-            entry.parts[cidx] = new Uint8Array(buf, 14);
+            entry.parts[cidx] = new Uint8Array(buf, 16);
             entry.received += 1;
           }
           if (entry.received === entry.totalChunks) {
@@ -6059,16 +6176,20 @@
 
   async function handleWebRTCOffer(msg) {
     if (typeof RTCPeerConnection !== 'function' || !msg || !msg.sdp) return;
+    const offerEpoch = streamSessionEpoch;
+    const offerWs = ws;
     closeWebRTCPeer();
+    let pc = null;
     try {
       const iceServers = Array.isArray(msg.iceServers) && msg.iceServers.length > 0
         ? msg.iceServers
         : [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
-      const pc = new RTCPeerConnection({ iceServers });
+      pc = new RTCPeerConnection({ iceServers });
       p2pPeerConnection = pc;
 
       pc.onicecandidate = (ev) => {
-        if (ev.candidate && ws && ws.readyState === WebSocket.OPEN) {
+        if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
+        if (ev.candidate && ws && ws === offerWs && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({
             type: 'webrtc_ice',
             session_id: mySessionId || 'default',
@@ -6082,6 +6203,7 @@
       };
 
       pc.ontrack = (ev) => {
+        if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
         const rvEl = document.getElementById('remoteVideo');
         if (rvEl && ev.streams && ev.streams[0]) {
           rvEl.srcObject = ev.streams[0];
@@ -6097,6 +6219,7 @@
       };
 
       pc.onconnectionstatechange = () => {
+        if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
         const st = pc.connectionState;
         if (st === 'connected') {
           updateTransportBadge('p2p', activeVideoCodecLabel);
@@ -6104,7 +6227,7 @@
           updateTransportBadge('relay', activeVideoCodecLabel);
           if (st === 'failed' || st === 'closed') {
             closeWebRTCPeer();
-            if (ws && ws.readyState === WebSocket.OPEN) {
+            if (ws && ws === offerWs && ws.readyState === WebSocket.OPEN) {
               try { ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, ts: Date.now() })); } catch (_) {}
             }
           }
@@ -6112,30 +6235,60 @@
       };
 
       pc.ondatachannel = (ev) => {
+        if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
         const ch = ev.channel;
         ch.binaryType = 'arraybuffer';
+        const onChOpen = () => {
+          if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
+          updateTransportBadge('p2p', activeVideoCodecLabel);
+        };
+        const onChClose = () => {
+          if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
+          updateTransportBadge('relay', activeVideoCodecLabel);
+        };
+        const onChMsg = (e) => {
+          if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) return;
+          handleP2PDataMessage(e.data);
+        };
         if (ch.label === 'rtc_media') {
           webrtcMediaChannel = ch;
-          ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
-          ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
-          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+          ch.onopen = onChOpen;
+          ch.onclose = onChClose;
+          ch.onmessage = onChMsg;
         } else if (ch.label === 'rtc_media_rel') {
           webrtcRelMediaChannel = ch;
-          ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
-          ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
-          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+          ch.onopen = onChOpen;
+          ch.onclose = onChClose;
+          ch.onmessage = onChMsg;
         } else if (ch.label === 'rtc_ctrl') {
           webrtcCtrlChannel = ch;
-          ch.onopen = () => updateTransportBadge('p2p', activeVideoCodecLabel);
-          ch.onclose = () => updateTransportBadge('relay', activeVideoCodecLabel);
-          ch.onmessage = (e) => handleP2PDataMessage(e.data);
+          ch.onopen = onChOpen;
+          ch.onclose = onChClose;
+          ch.onmessage = onChMsg;
         }
       };
 
       await pc.setRemoteDescription({ type: msg.sdpType || 'offer', sdp: msg.sdp });
+      if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) {
+        try { pc.close(); } catch (_) {}
+        return;
+      }
+      // Flush any early trickle ICE candidates that arrived while setRemoteDescription was pending
+      while (pendingRemoteIceCandidates.length > 0) {
+        const queuedCand = pendingRemoteIceCandidates.shift();
+        try { await pc.addIceCandidate(queuedCand); } catch (_) {}
+      }
       const answer = await pc.createAnswer();
+      if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) {
+        try { pc.close(); } catch (_) {}
+        return;
+      }
       await pc.setLocalDescription(answer);
-      if (ws && ws.readyState === WebSocket.OPEN && pc.localDescription) {
+      if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) {
+        try { pc.close(); } catch (_) {}
+        return;
+      }
+      if (ws && ws === offerWs && ws.readyState === WebSocket.OPEN && pc.localDescription) {
         ws.send(JSON.stringify({
           type: 'webrtc_answer',
           session_id: mySessionId || 'default',
@@ -6145,13 +6298,23 @@
       }
     } catch (err) {
       console.warn('[MeikovaRelay] WebRTC handshake fallback to WS Relay:', err);
-      closeWebRTCPeer();
-      updateTransportBadge('relay', activeVideoCodecLabel);
+      if (pc && pc === p2pPeerConnection) {
+        closeWebRTCPeer();
+        updateTransportBadge('relay', activeVideoCodecLabel);
+      } else if (pc) {
+        try { pc.close(); } catch (_) {}
+      }
     }
   }
 
   async function handleWebRTCIce(msg) {
     if (!p2pPeerConnection || !msg || !msg.candidate) return;
+    if (!p2pPeerConnection.remoteDescription) {
+      if (pendingRemoteIceCandidates.length < 64) {
+        pendingRemoteIceCandidates.push(msg.candidate);
+      }
+      return;
+    }
     try {
       await p2pPeerConnection.addIceCandidate(msg.candidate);
     } catch (_) {}
@@ -6175,7 +6338,7 @@
   // (lastRealFrameRxTime < lastUserInputTime and waited > stallThreshold), displays a sleek translucent sync
   // indicator, and requests a rate-limited fresh keyframe without amplifying congestion.
   setInterval(() => {
-    if (!isConnected || currentView !== 'remote' || !ws || ws.readyState !== WebSocket.OPEN) {
+    if (!isConnected || isAutoReconnecting || isAwaitingReconnectLiveFrame || currentView !== 'remote' || !ws || ws.readyState !== WebSocket.OPEN) {
       if (isNetworkSyncOverlayVisible) setNetworkSyncOverlay(false);
       return;
     }
@@ -6266,6 +6429,9 @@
         return;
       }
       markHostSignalAlive(false);
+      // MKR0 confirms Host captured and verified no pixel delta -> satisfy interactive sync watchdog on static clicks!
+      lastRealFrameRxTime = now;
+      if (isNetworkSyncOverlayVisible) setNetworkSyncOverlay(false);
       lastAcceptedFrameTickTime = now;
       recordRenderedFrameTick();
       return;
@@ -6299,7 +6465,10 @@
             sendFastControl({ type: 'frame_ack', ts: Date.now() });
           }
         }
-        pendingFrameBlob = null;
+        if (pendingFrameBlob !== null) {
+          pendingFrameBlob = null;
+          sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });
+        }
         handleMKV1VideoPacket(data);
         return;
       }
@@ -6315,12 +6484,10 @@
           return;
         }
         if (pendingDeltaQueue.length >= 6) {
-          // Extreme client decode stall: flush delta backlog & request 1 clean keyframe
-          const dropped = pendingDeltaQueue.length;
+          // Extreme client decode stall: flush delta backlog + incoming delta & request 1 clean keyframe
+          const dropped = pendingDeltaQueue.length + 1;
           pendingDeltaQueue.length = 0;
-          for (let i = 0; i < dropped; i++) {
-            sendFastControl({ type: 'frame_ack', ts: Date.now() });
-          }
+          sendFastControl({ type: 'frame_ack', dropped: true, dropped_count: dropped, need_keyframe: true, ts: Date.now() });
           sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
           return;
         }
@@ -6342,8 +6509,7 @@
       }
     }
     if (pendingFrameBlob !== null) {
-      recordRenderedFrameTick();
-      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });
     }
     pendingFrameBlob = data instanceof ArrayBuffer ? new Blob([data], { type: 'image/jpeg' }) : data;
 
@@ -6412,7 +6578,10 @@
       rects.push({ x: rx, y: ry, w: rw, h: rh, blob });
       offset += jlen;
     }
-    if (rects.length === 0) return;
+    if (rects.length === 0) {
+      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      return;
+    }
 
     const decoded = await Promise.all(rects.map(r => decodeBlob(r.blob)));
     if (myEpoch !== streamSessionEpoch) {
@@ -6436,10 +6605,12 @@
         await renderDeltaPacket(deltaBuf);
       } catch (err) {
         console.warn('[MeikovaRelay] Delta render fallback error:', err);
-        sendFastControl({ type: 'frame_ack', ts: Date.now() });
+        if (myEpoch === streamSessionEpoch) {
+          sendFastControl({ type: 'frame_ack', ts: Date.now() });
+        }
       }
+      // NEVER clobber isFrameRendering when an obsolete epoch resolves after flushClientMediaPipeline!
       if (myEpoch !== streamSessionEpoch) {
-        isFrameRendering = false;
         return;
       }
       if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
@@ -6457,18 +6628,18 @@
       const imgObj = await decodeBlob(blobToRender);
       if (myEpoch !== streamSessionEpoch) {
         closeSurfaceObject(imgObj);
-        isFrameRendering = false;
         return;
       }
       lastDecodedBlobSize = blobToRender.size;
       enqueueReadyFullSurface(imgObj, true);
     } catch (err) {
       console.warn('[MeikovaRelay] Frame render fallback error:', err);
-      sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      if (myEpoch === streamSessionEpoch) {
+        sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      }
     }
 
     if (myEpoch !== streamSessionEpoch) {
-      isFrameRendering = false;
       return;
     }
     if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
@@ -7405,8 +7576,11 @@
       setDisplayScaleMode(false);
     }
 
-    // Flush stale pending frame immediately
-    pendingFrameBlob = null;
+    // Flush stale pending frame immediately (ACK to preserve Host frames_in_flight)
+    if (pendingFrameBlob !== null) {
+      pendingFrameBlob = null;
+      sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });
+    }
 
     const presetPayload = {
       type: 'set_quality_preset',
@@ -7794,6 +7968,20 @@
     }
   }, { passive: false });
 
+  remoteCanvas.addEventListener('touchcancel', () => {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    if (isHoldDragActive) {
+      isHoldDragActive = false;
+      if (isConnected) {
+        sendFastControl({ type: 'mouse_up', button: 0 });
+      }
+    }
+    activeMouseButtons.delete(0);
+  }, { passive: true });
+
   // --- CURSOR SYNCHRONIZATION ---
   let currentHostCursor = 'default';
 
@@ -7836,7 +8024,7 @@
     }
 
     const now = performance.now();
-    const isP2POpen = Boolean(webrtcCtrlChannel && webrtcCtrlChannel.readyState === 'open');
+    const isP2POpen = isP2PCtrlUsable();
     const minInterval = isP2POpen ? 8 : ((ws && ws.bufferedAmount > 64 * 1024) ? 28 : 12); // 120Hz P2P, ~83Hz clean WS, ~35Hz congested
     if (now - lastMove >= minInterval) {
       pendingMouseMoveCoords = null;
@@ -7870,21 +8058,33 @@
   const pressedRemoteVks = new Map();
 
   function releaseAllHeldRemoteInputs(sendOverWs = true) {
-    if (sendOverWs && isConnected && ws && ws.readyState === WebSocket.OPEN) {
+    if (mouseMoveTrailingTimer) {
+      clearTimeout(mouseMoveTrailingTimer);
+      mouseMoveTrailingTimer = null;
+    }
+    pendingMouseMoveCoords = null;
+    if (typeof wheelFlushTimer !== 'undefined' && wheelFlushTimer) {
+      clearTimeout(wheelFlushTimer);
+      wheelFlushTimer = null;
+    }
+    if (typeof longPressTimer !== 'undefined' && longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    if (typeof isCanvasPanning !== 'undefined') isCanvasPanning = false;
+    if (typeof isHoldDragActive !== 'undefined') isHoldDragActive = false;
+
+    if (sendOverWs && isConnected) {
       pressedRemoteVks.forEach((vk, code) => {
-        try {
-          ws.send(JSON.stringify({
-            type: 'key_up',
-            code: code,
-            vk: vk,
-            is_extended: EXTENDED_KEY_CODES.has(code)
-          }));
-        } catch (_) {}
+        sendFastControl({
+          type: 'key_up',
+          code: code,
+          vk: vk,
+          is_extended: EXTENDED_KEY_CODES.has(code)
+        });
       });
       activeMouseButtons.forEach((btn) => {
-        try {
-          ws.send(JSON.stringify({ type: 'mouse_up', button: btn }));
-        } catch (_) {}
+        sendFastControl({ type: 'mouse_up', button: btn });
       });
     }
     pressedRemoteVks.clear();
@@ -7976,6 +8176,11 @@
   remoteCanvas.addEventListener('mouseup', (e) => {
     if (!isConnected) return;
     e.preventDefault();
+    if (mouseMoveTrailingTimer) {
+      clearTimeout(mouseMoveTrailingTimer);
+      mouseMoveTrailingTimer = null;
+    }
+    pendingMouseMoveCoords = null;
     if (!activeMouseButtons.has(e.button)) return;
     activeMouseButtons.delete(e.button);
     const coords = getNormalizedCoords(e);
@@ -8440,8 +8645,13 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     initAudioContext();
     if (!opusAudioDecoder || opusAudioDecoder.state === 'closed') {
       try {
-        opusAudioDecoder = new AudioDecoder({
+        const audioEpoch = streamSessionEpoch;
+        const dec = new AudioDecoder({
           output: (audioData) => {
+            if (audioEpoch !== streamSessionEpoch || dec !== opusAudioDecoder) {
+              try { audioData.close(); } catch (_) {}
+              return;
+            }
             try {
               const frames = audioData.numberOfFrames;
               const left = new Float32Array(frames);
@@ -8457,10 +8667,13 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
             try { audioData.close(); } catch (_) {}
           },
           error: () => {
-            opusAudioDecoder = null;
+            if (audioEpoch === streamSessionEpoch && dec === opusAudioDecoder) {
+              opusAudioDecoder = null;
+            }
           }
         });
-        opusAudioDecoder.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: ch });
+        opusAudioDecoder = dec;
+        dec.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: ch });
       } catch (_) {
         opusAudioDecoder = null;
         return;
@@ -8897,7 +9110,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
   // --- KEYBOARD CAPTURE (PREVENT LEAKS INTO TEXT INPUTS & FULL VIETNAMESE SUPPORT) ---
   window.addEventListener('keydown', (e) => {
-    if (!isConnected || currentView !== 'remote') return;
+    if (!isConnected || isAwaitingReconnectLiveFrame || currentView !== 'remote') return;
 
     // Do NOT capture keys when user is typing into an input field or textarea
     const activeEl = document.activeElement;
@@ -9023,16 +9236,24 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   });
 
   function sendKeySequence(vks) {
+    const seqEpoch = streamSessionEpoch;
     vks.forEach(vk => {
-      ws.send(JSON.stringify({ type: 'key_down', vk }));
-      setTimeout(() => ws.send(JSON.stringify({ type: 'key_up', vk })), 50);
+      sendFastControl({ type: 'key_down', vk });
+      setTimeout(() => {
+        if (seqEpoch === streamSessionEpoch && isConnected) {
+          sendFastControl({ type: 'key_up', vk });
+        }
+      }, 50);
     });
   }
 
   function sendHotKeyCombo(vks) {
-    vks.forEach(vk => ws.send(JSON.stringify({ type: 'key_down', vk })));
+    const seqEpoch = streamSessionEpoch;
+    vks.forEach(vk => sendFastControl({ type: 'key_down', vk }));
     setTimeout(() => {
-      [...vks].reverse().forEach(vk => ws.send(JSON.stringify({ type: 'key_up', vk })));
+      if (seqEpoch === streamSessionEpoch && isConnected) {
+        [...vks].reverse().forEach(vk => sendFastControl({ type: 'key_up', vk }));
+      }
     }, 100);
   }
 
@@ -9911,8 +10132,10 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
           isAwaitingRemoteRestart = true;
           restartReconnectRoom = currentRoom;
           restartReconnectPin = currentPin;
-          restartReconnectRelay = defaultWsUrl;
-          ws.send(JSON.stringify({ type: 'power_action', action: 'restart' }));
+          restartReconnectRelay = lastSessionRelay || defaultWsUrl;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'power_action', action: 'restart' }));
+          }
           showToast(t('toast.reboot_sent'), 'warning', 5000);
         }
       }

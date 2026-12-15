@@ -261,6 +261,9 @@ ensureInit().catch(err => {
   console.error('[DB] Async initialization failed:', err.message);
 });
 
+const _ssoUserCache = new Map();
+const SSO_USER_CACHE_TTL_MS = 5 * 60 * 1000;
+
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
@@ -391,14 +394,26 @@ const DB = {
         if (verifyUniversalToken) {
           const ssoUser = verifyUniversalToken(token);
           if (ssoUser) {
-            // JIT Provisioning / Mirror into local users table
-            try {
-              await this.upsertLocalUserFromSSO(ssoUser);
-            } catch (err) {
-              console.warn('[DB] SSO JIT provisioning notice:', err.message);
+            // JIT Provisioning / Mirror into local users table (cached 5 min to eliminate per-request SQLite write lock)
+            let canonicalId = ssoUser.sub;
+            const nowMs = Date.now();
+            const cachedSso = _ssoUserCache.get(ssoUser.sub);
+            if (cachedSso && nowMs < cachedSso.expiresAt) {
+              canonicalId = cachedSso.localId;
+            } else {
+              try {
+                const localUser = await this.upsertLocalUserFromSSO(ssoUser);
+                if (localUser && localUser.id) {
+                  canonicalId = localUser.id;
+                  _ssoUserCache.set(ssoUser.sub, { localId: canonicalId, expiresAt: nowMs + SSO_USER_CACHE_TTL_MS });
+                }
+              } catch (err) {
+                console.warn('[DB] SSO JIT provisioning notice:', err.message);
+              }
             }
             return {
-              id: ssoUser.sub,
+              id: canonicalId,
+              gateway_sub: ssoUser.sub,
               username: ssoUser.username,
               email: ssoUser.email || null,
               display_name: ssoUser.display_name || ssoUser.username,

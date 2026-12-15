@@ -54,23 +54,19 @@ class CloudflaredTunnelManager {
     this.edgeLocation = null; // 'Hong Kong', 'Singapore', etc.
     this.latencyMs = null; // Measured round-trip latency in ms
     this._startPromise = null;
+    this._cachedBin = undefined;
+    this._cachedBinTs = 0;
     this.onStateChange = null;
     this.tunnelToken = (process.env.TUNNEL_TOKEN || process.env.CLOUDFLARE_TUNNEL_TOKEN || '').trim() || null;
     this.tunnelHostname = (process.env.TUNNEL_HOSTNAME || '').trim() || null;
   }
 
-  findCloudflared() {
-    // 1. Check PATH
-    try {
-      const cmd = process.platform === 'win32' ? 'where cloudflared' : 'which cloudflared';
-      const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf-8' }).trim();
-      if (out) {
-        const firstLine = out.split(/\r?\n/)[0].trim();
-        if (fs.existsSync(firstLine)) return firstLine;
-      }
-    } catch (_) {}
-
-    // 2. Standard filesystem paths
+  findCloudflared(forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && this._cachedBin !== undefined && (now - this._cachedBinTs) < 60000) {
+      return this._cachedBin;
+    }
+    // 1. Check standard filesystem paths FIRST (zero execSync event-loop stall!)
     const candidates = [];
     if (process.platform === 'win32') {
       const progFilesX86 = process.env['ProgramFiles(x86)'];
@@ -91,10 +87,28 @@ class CloudflaredTunnelManager {
 
     for (const cand of candidates) {
       if (cand && fs.existsSync(cand)) {
+        this._cachedBin = cand;
+        this._cachedBinTs = now;
         return cand;
       }
     }
 
+    // 2. Fallback PATH lookup (cached for 60s so HTTP polls never stall Node event loop)
+    try {
+      const cmd = process.platform === 'win32' ? 'where cloudflared' : 'which cloudflared';
+      const out = execSync(cmd, { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf-8', timeout: 1500 }).trim();
+      if (out) {
+        const firstLine = out.split(/\r?\n/)[0].trim();
+        if (fs.existsSync(firstLine)) {
+          this._cachedBin = firstLine;
+          this._cachedBinTs = now;
+          return firstLine;
+        }
+      }
+    } catch (_) {}
+
+    this._cachedBin = null;
+    this._cachedBinTs = now;
     return null;
   }
 
@@ -251,10 +265,12 @@ class CloudflaredTunnelManager {
         }
       };
 
-      if (this.process.stdout) this.process.stdout.on('data', handleData);
-      if (this.process.stderr) this.process.stderr.on('data', handleData);
+      const childProc = this.process;
+      if (childProc.stdout) childProc.stdout.on('data', (d) => { if (this.process === childProc) handleData(d); });
+      if (childProc.stderr) childProc.stderr.on('data', (d) => { if (this.process === childProc) handleData(d); });
 
-      this.process.on('error', (err) => {
+      childProc.on('error', (err) => {
+        if (this.process !== childProc) return;
         if (!resolved) {
           resolved = true;
           clearTimeout(timeout);
@@ -266,7 +282,8 @@ class CloudflaredTunnelManager {
         }
       });
 
-      this.process.on('close', (code) => {
+      childProc.on('close', (code) => {
+        if (this.process !== childProc) return;
         if (!resolved) {
           resolved = true;
           clearTimeout(timeout);

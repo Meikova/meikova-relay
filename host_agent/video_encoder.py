@@ -194,6 +194,7 @@ class AdaptiveVideoEncoder:
         self._disabled_codecs: Dict[str, float] = {}
         self._last_bitrate_reopen_ts: float = 0.0
         self._active_bitrate_kbps: int = self.bitrate_kbps
+        self._closed: bool = False
 
     @property
     def available(self) -> bool:
@@ -247,7 +248,10 @@ class AdaptiveVideoEncoder:
             self._force_keyframe = True
 
     def close(self):
-        self.reset()
+        with self._lock:
+            self._closed = True
+            self._close_ctx_locked()
+            self._force_keyframe = True
 
     def _close_ctx_locked(self):
         if self._ctx is not None:
@@ -487,6 +491,8 @@ class AdaptiveVideoEncoder:
             return None
 
         with self._lock:
+            if self._closed:
+                return None
             if self._ctx is None or self._width != w_even or self._height != h_even:
                 if not self._open_ctx_locked(w_even, h_even):
                     return None
@@ -498,7 +504,6 @@ class AdaptiveVideoEncoder:
                 want_kf = bool(force_keyframe or self._force_keyframe)
                 if want_kf:
                     yuv_frame.pict_type = av.video.frame.PictureType.I
-                    self._force_keyframe = False
                 else:
                     yuv_frame.pict_type = av.video.frame.PictureType.NONE
 
@@ -510,6 +515,8 @@ class AdaptiveVideoEncoder:
                 raw_payload = b"".join(bytes(p) for p in packets)
                 if not raw_payload:
                     return None
+                if want_kf:
+                    self._force_keyframe = False
 
                 if self._codec_id == CODEC_H264:
                     raw_payload = _nal_stream_to_annexb(raw_payload)

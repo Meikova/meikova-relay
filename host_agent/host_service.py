@@ -73,7 +73,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.11.1"
+APP_VERSION = "1.12.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -610,7 +610,7 @@ class HostService:
             pass
 
     async def _send_ws_tunnel_msg(self, msg: dict):
-        if self.ws and getattr(self.ws, "open", False):
+        if self.ws and not getattr(self.ws, "closed", False) and getattr(self.ws, "close_code", None) is None:
             try:
                 await self.ws.send(json.dumps(msg))
             except Exception as e:
@@ -734,14 +734,16 @@ class HostService:
     def _on_local_cursor_change(self, cursor: str):
         if self.has_active_client and self.loop and self.loop.is_running():
             pkt = {"type": "cursor_update", "cursor": cursor}
-            mgr = getattr(self, "webrtc_manager", None)
-            if mgr is not None and mgr.send_json_to_peers(pkt):
-                return
-            if self.ws:
-                asyncio.run_coroutine_threadsafe(
-                    self.ws.send(json.dumps(pkt)),
-                    self.loop
-                )
+            def _dispatch_cursor():
+                mgr = getattr(self, "webrtc_manager", None)
+                if mgr is not None and mgr.send_json_to_peers(pkt):
+                    return
+                if self.ws and not getattr(self.ws, "closed", False):
+                    asyncio.create_task(self.ws.send(json.dumps(pkt)))
+            try:
+                self.loop.call_soon_threadsafe(_dispatch_cursor)
+            except Exception:
+                pass
 
     def _on_terminal_output(self, output_text: str):
         if self.ws and self.has_active_client and self.loop and self.loop.is_running():
@@ -923,7 +925,7 @@ class HostService:
             except Exception:
                 pass
 
-    def apply_quality_preset(self, preset: str) -> str:
+    def apply_quality_preset(self, preset: str, preserve_cwnd: bool = False) -> str:
         """Applies visual resolution and compression parameters while preserving crisp UI text
         and honoring any custom Resolution Lock or FPS Limit / Uncapped mode from the client session."""
         is_lan = self.is_local_or_lan()
@@ -1026,7 +1028,8 @@ class HostService:
         self.active_preset = preset
         self._preset_base_quality = self.capture.quality
         self._preset_base_max_width = self.capture.max_width
-        self._congestion_window = 2 if is_lan else max(4, min(10, self._compute_bdp_target_window()))
+        if not preserve_cwnd:
+            self._congestion_window = 2 if is_lan else max(3, min(8, self._compute_bdp_target_window()))
         self._consecutive_frame_congested = 0
         self._consecutive_frame_healthy = 0
         self.capture.keepalive_interval = 0.0
@@ -1051,6 +1054,7 @@ class HostService:
             target_kbps = int(min(24000, base_kbps * (1.0 + (px_scale - 1.0) * 0.65)))
             if is_lan:
                 target_kbps = min(28000, int(target_kbps * 1.5))
+            self._preset_base_bitrate_kbps = target_kbps
             self.capture.video_bitrate_kbps = target_kbps
             target_enc_fps = 120 if self.uncapped_fps else max(30, min(240, int(round(1.0 / max(0.001, self.frame_interval)))))
             if hasattr(self.capture, "video_encoder") and self.capture.video_encoder is not None:
@@ -1106,6 +1110,12 @@ class HostService:
         except Exception as e:
             logger.debug(f"[DisplaySync] Failed to broadcast display change: {e}")
 
+    def _reset_inflight_tracking(self):
+        """Atomically clears all in-flight frame & byte accounting so counters never desync."""
+        self.frames_in_flight = 0
+        self._inflight_frame_ts.clear()
+        self._bytes_in_flight = 0
+
     def _flush_stale_frame_pipeline(self):
         """Drains stale queued frames and invalidates cached/delta/H.264 encoder references so the next frame is 100% live."""
         if self.frame_queue is not None:
@@ -1116,9 +1126,8 @@ class HostService:
                     break
         self._force_full_frame = True
         self._last_sent_frame_obj_id = None
-        self.frames_in_flight = 0
-        self._inflight_frame_ts.clear()
-        self._bytes_in_flight = 0
+        self._last_sent_frame_ref = None
+        self._reset_inflight_tracking()
         if self.ack_event is not None and not self.ack_event.is_set():
             self.ack_event.set()
         if hasattr(self.capture, "invalidate_delta_reference"):
@@ -1155,13 +1164,15 @@ class HostService:
 
     def _compute_bdp_target_window(self) -> int:
         """Computes Bandwidth-Delay Product (BDP) frame window so high-RTT cloud relays (e.g. Render 200ms)
-        sustain 30-60 FPS cleanly while low-RTT LAN stays tight at 2-3 frames."""
+        sustain 30-60 FPS cleanly while low-RTT LAN stays tight at 2-3 frames.
+        Clamps base_rtt to <= 250ms so bufferbloat spikes (>500ms) NEVER inflate cwnd and worsen delay."""
         if self.is_local_or_lan():
             return 2
-        base_rtt = self._base_rtt_ms if self._base_rtt_ms > 0.0 else (self.last_rtt_ms if self.last_rtt_ms > 0.0 else 60.0)
+        raw_rtt = self._base_rtt_ms if self._base_rtt_ms > 0.0 else (self.last_rtt_ms if self.last_rtt_ms > 0.0 else 60.0)
+        base_rtt = max(25.0, min(250.0, float(raw_rtt)))
         target_fps = 60.0 if self.uncapped_fps else min(60.0, max(15.0, 1.0 / max(0.005, self.frame_interval)))
         bdp = int(round(target_fps * (base_rtt / 1000.0))) + 1
-        return max(2, min(10, bdp))
+        return max(2, min(8, bdp))
 
     def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
         """Applies smooth bitrate shedding on video streams (never cwnd=1 death spiral) and tightens JPEG window on congestion."""
@@ -1248,9 +1259,10 @@ class HostService:
                     hw, hh = self.capture.resolution
                     px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
                     cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
-                    target_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 9500) * (1.0 + (px_scale - 1.0) * 0.70)))
+                    default_cap = int(min(24000, (14000 if self.is_local_or_lan() else 9500) * (1.0 + (px_scale - 1.0) * 0.70)))
+                    target_kbps = int(getattr(self, "_preset_base_bitrate_kbps", 0) or default_cap)
                     if cur_kbps < target_kbps:
-                        next_kbps = min(target_kbps, cur_kbps + int(800 * px_scale))
+                        next_kbps = min(target_kbps, cur_kbps + int(600 * px_scale))
                         self.capture.video_bitrate_kbps = next_kbps
                         if getattr(self.capture, "video_encoder", None) is not None:
                             self.capture.video_encoder.set_bitrate_kbps(next_kbps)
@@ -1274,6 +1286,9 @@ class HostService:
             self._client_is_lan = False
             self._consecutive_high_rtt += 1
             self._consecutive_low_rtt = 0
+            # Immediate bufferbloat relief when RTT spikes >= 500ms (drains TCP queue so mouse/keyboard stay instant)
+            if rtt_ms >= 500.0:
+                self._on_pipeline_congestion(frame_rtt_ms=float(rtt_ms), relay_congested=(rtt_ms >= 800.0), queue_delay_ms=max(0.0, float(rtt_ms) - max(40.0, self._base_rtt_ms or 60.0)))
             if self._consecutive_high_rtt >= 3:
                 if self.capture.quality > 40:
                     self.capture.quality = max(38, self.capture.quality - 8)
@@ -1465,22 +1480,26 @@ class HostService:
         except Exception:
             pass
 
-    async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False):
+    async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False) -> bool:
         """Prefers direct WebRTC UDP P2P DataChannel when open; routes ALL MKV1 video frames on one ordered
-        UDP SCTP channel (rtc_media_rel) so keyframes and P-frames NEVER overtake each other or corrupt GOP."""
+        UDP SCTP channel (rtc_media_rel) so keyframes and P-frames NEVER overtake each other or corrupt GOP.
+        Returns True if actually sent (P2P or WS), False if dropped on P2P backpressure."""
         mgr = getattr(self, "webrtc_manager", None)
         if mgr is not None and mgr.has_ready_media_peer:
             is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
             # All MKV1 H.264/HEVC/VP8 frames require strict sequential GOP order -> always use rtc_media_rel
             reliable = True if is_video_pkt else (len(frame_bytes) > 44000 or True)
             if mgr.send_frame_to_peers(frame_bytes, reliable=reliable):
-                return
+                return True
             # On P2P backpressure for an inter-frame MKV1 P-frame, drop cleanly & request IDR instead of scrambling over TCP WS
             if is_video_pkt and not is_video_kf:
-                if getattr(self.capture, "video_encoder", None) is not None:
+                if hasattr(self.capture, "request_video_keyframe"):
+                    self.capture.request_video_keyframe()
+                elif getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.request_keyframe()
-                return
+                return False
         await ws.send(frame_bytes)
+        return True
 
     async def _stream_screen(self):
         """Streams encoded frames with hardware QPC (time.perf_counter) + pure asyncio.sleep(0) pacing.
@@ -1576,10 +1595,10 @@ class HostService:
                 and (now_idle_chk - getattr(self.capture, "_input_dirty_until", 0.0)) > 10.0
                 and (now_idle_chk - getattr(self.capture, "_last_change_ts", 0.0)) > 10.0
             ):
-                if self._fps_wake_event is not None:
-                    self._fps_wake_event.clear()
+                if self._new_frame_event is not None:
+                    self._new_frame_event.clear()
                     try:
-                        await asyncio.wait_for(self._fps_wake_event.wait(), timeout=0.14)
+                        await asyncio.wait_for(self._new_frame_event.wait(), timeout=0.14)
                     except asyncio.TimeoutError:
                         pass
                 else:
@@ -1708,18 +1727,25 @@ class HostService:
                     frame = None
 
                 if frame:
+                    orphaned_mkv = False
                     while not self.frame_queue.empty():
                         try:
                             nxt = self.frame_queue.get_nowait()
-                            # Keep sequential MKV1 P-frames intact unless superseded by an IDR keyframe or full JPEG
+                            # Never transmit an orphaned MKV1 P-frame whose predecessor P-frame was dropped during queue coalescing!
                             prev_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
                             nxt_is_mkv = isinstance(nxt, (bytes, bytearray)) and len(nxt) >= 6 and nxt[:4] == b"MKV1"
                             nxt_is_kf = nxt_is_mkv and bool(nxt[5] & 0x01)
-                            if prev_is_mkv and nxt_is_mkv and not nxt_is_kf and hasattr(self.capture, "request_video_keyframe"):
-                                self.capture.request_video_keyframe()
+                            if prev_is_mkv and nxt_is_mkv and not nxt_is_kf:
+                                if hasattr(self.capture, "request_video_keyframe"):
+                                    self.capture.request_video_keyframe()
+                                orphaned_mkv = True
+                            elif nxt_is_kf or not nxt_is_mkv:
+                                orphaned_mkv = False
                             frame = nxt
                         except asyncio.QueueEmpty:
                             break
+                    if orphaned_mkv:
+                        continue
 
                     s_mode = self._normalize_stream_mode(getattr(self, "stream_mode", "adaptive_vfr"))
                     is_video_pkt = (len(frame) >= 14 and frame[:4] == b"MKV1")
@@ -1737,7 +1763,7 @@ class HostService:
                         is_real_jpeg
                         and not cfr_need_keyframe
                         and not getattr(self, "_force_full_frame", False)
-                        and id(frame) == getattr(self, "_last_sent_frame_obj_id", None)
+                        and (frame is getattr(self, "_last_sent_frame_ref", None))
                     )
 
                     if is_same_cached_obj:
@@ -1818,33 +1844,45 @@ class HostService:
                                     if (now_probe - getattr(self, "_last_probe_send_ts", 0.0)) < probe_cooldown:
                                         continue
                                     self._last_probe_send_ts = now_probe
+                                    prev_if = self.frames_in_flight
                                     self.frames_in_flight = max(0, effective_max_in_flight - 1)
-                                    self._pop_inflight_frame()
+                                    for _ in range(max(1, prev_if - self.frames_in_flight)):
+                                        self._pop_inflight_frame()
 
+                                orphaned_after_ack = False
                                 while not self.frame_queue.empty():
                                     try:
                                         nxt_after_ack = self.frame_queue.get_nowait()
                                         prev_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
                                         nxt_mkv = isinstance(nxt_after_ack, (bytes, bytearray)) and len(nxt_after_ack) >= 6 and nxt_after_ack[:4] == b"MKV1"
                                         nxt_kf = nxt_mkv and bool(nxt_after_ack[5] & 0x01)
-                                        if prev_mkv and nxt_mkv and not nxt_kf and hasattr(self.capture, "request_video_keyframe"):
-                                            self.capture.request_video_keyframe()
+                                        if prev_mkv and nxt_mkv and not nxt_kf:
+                                            if hasattr(self.capture, "request_video_keyframe"):
+                                                self.capture.request_video_keyframe()
+                                            orphaned_after_ack = True
+                                        elif nxt_kf or not nxt_mkv:
+                                            orphaned_after_ack = False
                                         frame = nxt_after_ack
                                     except asyncio.QueueEmpty:
                                         break
+                                if orphaned_after_ack:
+                                    continue
                             else:
                                 await asyncio.sleep(0.02)
                                 continue
 
                         now_send = time.perf_counter()
-                        self._last_sent_frame_obj_id = id(frame)
-                        self._last_cfr_full_send_time = now_send
-                        self._force_full_frame = False
-                        self.frames_in_flight = min(16, self.frames_in_flight + 1)
-                        self._record_frame_sent(now_send, size_bytes=len(frame))
-                        if hasattr(self.capture, "commit_sent_frame"):
-                            self.capture.commit_sent_frame(frame)
-                        await self._deliver_binary_frame(ws, frame, is_video_pkt=is_video_pkt)
+                        is_video_pkt = (len(frame) >= 14 and frame[:4] == b"MKV1")
+                        delivered = await self._deliver_binary_frame(ws, frame, is_video_pkt=is_video_pkt)
+                        if delivered:
+                            self._last_sent_frame_obj_id = id(frame)
+                            self._last_sent_frame_ref = frame
+                            self._last_cfr_full_send_time = now_send
+                            self._force_full_frame = False
+                            self.frames_in_flight = min(16, self.frames_in_flight + 1)
+                            self._record_frame_sent(now_send, size_bytes=len(frame))
+                            if hasattr(self.capture, "commit_sent_frame"):
+                                self.capture.commit_sent_frame(frame)
 
                     # Maintain exact QPC frame budget across all modes (including Continuous CFR):
                     # if a heavy 1080p/2K/4K JPEG capture/write took >1 frame_interval,
@@ -1963,12 +2001,30 @@ class HostService:
                         self.capture.sync_monitors_if_changed(force=True)
                         self.capture.consume_display_topology_changed()
                     client_ip = str(event.get("clientIp") or event.get("client_ip") or "").strip()
+                    sess_id = str(event.get("sessionId") or event.get("session_id") or "").strip()
+                    is_reconn = bool(event.get("is_reconnect"))
+                    client_cnt = int(event.get("clientCount", 1) or 1)
                     if client_ip:
                         self._client_is_lan = self._detect_url_is_lan(client_ip) and self._detect_url_is_lan(self.relay_url)
+                    # Close any dead/stale WebRTC peers BEFORE streaming (including page reloads where is_reconn=False!)
+                    if getattr(self, "webrtc_manager", None) is not None:
+                        try:
+                            if client_cnt <= 1:
+                                await self.webrtc_manager.close_all()
+                            elif sess_id:
+                                await self.webrtc_manager.close_peer(sess_id)
+                        except Exception:
+                            pass
                     self._flush_stale_frame_pipeline()
+                    self.last_rtt_ms = 0.0
                     self._base_rtt_ms = 0.0
                     self._ewma_frame_rtt_ms = 0.0
-                    self._congestion_window = 2 if self.is_local_or_lan() else max(4, min(10, self._compute_bdp_target_window()))
+                    self._buf_high_since = 0.0
+                    self._consecutive_high_rtt = 0
+                    self._consecutive_low_rtt = 0
+                    # Conservative slow-start window on connect/reconnect prevents 2MB TCP burst & >1000ms RTT spikes;
+                    # BDP ACK samples smoothly ramp cwnd up once real link capacity is confirmed.
+                    self._congestion_window = 2 if self.is_local_or_lan() else 3
                     self._consecutive_frame_congested = 0
                     self._consecutive_frame_healthy = 0
                     self._last_ack_rx_time = 0.0
@@ -1979,10 +2035,10 @@ class HostService:
                     self._initial_os_resolution = tuple(self.capture.resolution)
                     if self.custom_resolution_lock and tuple(self.custom_resolution_lock) != self._initial_os_resolution:
                         self.custom_resolution_lock = None
-                    self.apply_quality_preset(getattr(self, "active_preset", "balanced"))
+                    self.apply_quality_preset(getattr(self, "active_preset", "balanced"), preserve_cwnd=True)
                     # Re-flush after preset application so initial_frame is guaranteed to be a fresh live keyframe
                     self._flush_stale_frame_pipeline()
-                    logger.info(f"[+] Client connected (ip={client_ip}, lan={self.is_local_or_lan()}, reconnect={bool(event.get('is_reconnect'))}, target_fps={'UNCAPPED' if self.uncapped_fps else int(round(1.0 / self.frame_interval))})! Streaming live.")
+                    logger.info(f"[+] Client connected (ip={client_ip}, lan={self.is_local_or_lan()}, reconnect={is_reconn}, target_fps={'UNCAPPED' if self.uncapped_fps else int(round(1.0 / self.frame_interval))})! Streaming live.")
                     self.has_active_client = True
                     try:
                         PowerManager.prevent_sleep(True)
@@ -2001,21 +2057,23 @@ class HostService:
                         "monitors": self.capture.monitors,
                         "active_id": self.capture.active_monitor_id,
                     }))
-                    initial_frame = self.capture.capture_frame(force=True)
+                    initial_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if initial_frame:
-                        self._last_sent_frame_obj_id = id(initial_frame)
-                        self.frames_in_flight = 1
-                        self._record_frame_sent(size_bytes=len(initial_frame))
                         is_init_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
-                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_init_vid)
+                        if await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_init_vid):
+                            self._last_sent_frame_obj_id = id(initial_frame)
+                            self._last_sent_frame_ref = initial_frame
+                            self._last_keyframe_req_ts = time.perf_counter()
+                            self.frames_in_flight = 1
+                            self._record_frame_sent(size_bytes=len(initial_frame))
                     await ws.send(json.dumps({
                         "type": "monitors_list",
                         "monitors": self.capture.monitors,
                         "active_id": self.capture.active_monitor_id,
                         "is_headless": getattr(self.capture, "is_headless", False)
                     }))
-                    # Broadcast Host Admin privileges & full configuration snapshot so Client Deck can enable/disable Admin-gated controls
-                    snap = self.get_host_config_snapshot()
+                    # Broadcast Host Admin privileges & full configuration snapshot off the event loop (avoids schtasks/sc freeze)
+                    snap = await asyncio.to_thread(self.get_host_config_snapshot)
                     await ws.send(json.dumps({
                         "type": "host_capabilities",
                         "is_admin": snap["is_admin"],
@@ -2051,15 +2109,20 @@ class HostService:
                         "type": "cursor_update",
                         "cursor": cur_shape
                     }))
-                    try:
-                        loop = asyncio.get_running_loop()
-                        self.protocol_matrix = await loop.run_in_executor(None, probe_all_protocols)
-                    except Exception as e:
-                        logger.warning(f"Protocol probing failed: {e}")
-                    await ws.send(json.dumps({
-                        "type": "protocol_matrix",
-                        "matrix": self.protocol_matrix
-                    }))
+                    # Probe RDP/SSH/VNC protocols asynchronously so _listen_events NEVER blocks frame_ack, sync_display_profile, ping, or mouse/keyboard input!
+                    async def _probe_and_send_protocols(target_ws=ws):
+                        try:
+                            ev_loop = asyncio.get_running_loop()
+                            self.protocol_matrix = await ev_loop.run_in_executor(None, probe_all_protocols)
+                            if target_ws is not None and not getattr(target_ws, "closed", False) and self.has_active_client:
+                                await target_ws.send(json.dumps({
+                                    "type": "protocol_matrix",
+                                    "matrix": self.protocol_matrix
+                                }))
+                        except Exception as e:
+                            logger.warning(f"Protocol probing failed: {e}")
+
+                    asyncio.create_task(_probe_and_send_protocols())
                     cwd = os.getcwd()
                     await ws.send(json.dumps({
                         "type": "terminal_output",
@@ -2121,8 +2184,9 @@ class HostService:
                                 PowerManager.prevent_sleep(False)
                             except Exception:
                                 pass
-                        self.frames_in_flight = 0
-                        self._inflight_frame_ts.clear()
+                        self._reset_inflight_tracking()
+                        self._last_sent_frame_obj_id = None
+                        self._last_sent_frame_ref = None
                         self._ewma_frame_rtt_ms = 0.0
                         self._congestion_window = 2
                         if self.ack_event is not None and not self.ack_event.is_set():
@@ -2205,7 +2269,8 @@ class HostService:
                         self._force_full_frame = True
                         if hasattr(self.capture, "request_video_keyframe"):
                             self.capture.request_video_keyframe()
-                    if not force_fresh and (now_kf - getattr(self, "_last_keyframe_req_ts", 0.0)) < 0.8:
+                    min_kf_gap = 0.35 if force_fresh else 0.8
+                    if (now_kf - getattr(self, "_last_keyframe_req_ts", 0.0)) < min_kf_gap:
                         continue
                     self._last_keyframe_req_ts = now_kf
                     tr = getattr(ws, "transport", None)
@@ -2319,11 +2384,12 @@ class HostService:
 
                 # Host Configuration & Admin Privilege Control via Remote Client
                 elif ev_type == "get_host_config":
+                    snap_cfg = await asyncio.to_thread(self.get_host_config_snapshot)
                     await ws.send(json.dumps({
                         "type": "host_config_response",
                         "is_admin": is_current_user_admin(),
-                        "host_config": self.get_host_config_snapshot(),
-                        "config": self.get_host_config_snapshot()
+                        "host_config": snap_cfg,
+                        "config": snap_cfg
                     }))
                     continue
 
@@ -2333,14 +2399,15 @@ class HostService:
                     admin_only_keys = {"block_input", "privacy_curtain", "auto_wakeup", "service_mode"}
                     rejected_admin = [k for k in admin_only_keys if k in updates and bool(updates[k]) and not is_adm]
                     if rejected_admin:
+                        snap_rej = await asyncio.to_thread(self.get_host_config_snapshot)
                         await ws.send(json.dumps({
                             "type": "host_config_response",
                             "success": False,
                             "requires_admin": True,
                             "is_admin": is_adm,
                             "rejected_keys": rejected_admin,
-                            "host_config": self.get_host_config_snapshot(),
-                            "config": self.get_host_config_snapshot(),
+                            "host_config": snap_rej,
+                            "config": snap_rej,
                             "message": "Nhóm chức năng nâng cao yêu cầu quyền Quản trị viên (Admin) trên máy trạm."
                         }))
                         continue
@@ -2601,11 +2668,13 @@ class HostService:
                         "active_id": self.capture.active_monitor_id,
                         "is_headless": self.capture.is_headless
                     }))
-                    initial_frame = self.capture.capture_frame(force=True)
+                    initial_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if initial_frame:
+                        self._reset_inflight_tracking()
                         self._last_sent_frame_obj_id = id(initial_frame)
+                        self._last_sent_frame_ref = initial_frame
                         self.frames_in_flight = 1
-                        self._record_frame_sent()
+                        self._record_frame_sent(size_bytes=len(initial_frame))
                         await ws.send(initial_frame)
                     continue
 
@@ -2733,13 +2802,15 @@ class HostService:
                         "monitors": self.capture.monitors,
                         "active_id": mon_id
                     }))
-                    initial_frame = self.capture.capture_frame(force=True)
+                    initial_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if initial_frame:
-                        self._last_sent_frame_obj_id = id(initial_frame)
-                        self.frames_in_flight = 1
-                        self._record_frame_sent(size_bytes=len(initial_frame))
+                        self._reset_inflight_tracking()
                         is_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
-                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid)
+                        if await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid):
+                            self._last_sent_frame_obj_id = id(initial_frame)
+                            self._last_sent_frame_ref = initial_frame
+                            self.frames_in_flight = 1
+                            self._record_frame_sent(size_bytes=len(initial_frame))
                     continue
 
                 # Session-Managed FPS Limit Control (Supports explicit FPS 1..1000 OR 0 = Unlimited / Uncapped)
@@ -2794,7 +2865,7 @@ class HostService:
                         self.capture.static_cache_enabled = bool(event["static_cache"])
                     applied = self.apply_quality_preset(preset)
                     logger.info(f"Applied Quality Preset: {applied} (Quality: {self.capture.quality}, Interval: {self.frame_interval})")
-                    self.frames_in_flight = 0
+                    self._reset_inflight_tracking()
                     self._force_full_frame = True
                     if self.ack_event is not None:
                         self.ack_event.set()
@@ -2813,12 +2884,14 @@ class HostService:
                     self.capture._last_frame_hash = None
                     fresh_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fresh_frame:
-                        self.frames_in_flight = 1
-                        self._last_sent_frame_obj_id = id(fresh_frame)
-                        if hasattr(self.capture, "commit_sent_frame"):
-                            self.capture.commit_sent_frame(fresh_frame)
                         is_vid = (len(fresh_frame) >= 14 and fresh_frame[:4] == b"MKV1")
-                        await self._deliver_binary_frame(ws, fresh_frame, is_video_pkt=is_vid)
+                        if await self._deliver_binary_frame(ws, fresh_frame, is_video_pkt=is_vid):
+                            self.frames_in_flight = 1
+                            self._record_frame_sent(size_bytes=len(fresh_frame))
+                            self._last_sent_frame_obj_id = id(fresh_frame)
+                            self._last_sent_frame_ref = fresh_frame
+                            if hasattr(self.capture, "commit_sent_frame"):
+                                self.capture.commit_sent_frame(fresh_frame)
                     await ws.send(json.dumps({
                         "type": "quality_preset_applied",
                         "preset": applied,
@@ -2879,15 +2952,17 @@ class HostService:
                         # Avoid duplicate CPU-heavy aiortc RTP software encoding alongside GPU MKV1 DataChannel
                         want_rtp = bool(caps.get("force_rtp_video", False))
                         self._schedule_webrtc_offer(ws, session_id=sess_id, ice_servers=ice_srv, enable_rtp_video=want_rtp)
-                    initial_frame = self.capture.capture_frame(force=True)
+                    initial_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if initial_frame:
-                        self._last_sent_frame_obj_id = id(initial_frame)
-                        self.frames_in_flight = 1
-                        self._record_frame_sent(size_bytes=len(initial_frame))
-                        if hasattr(self.capture, "commit_sent_frame"):
-                            self.capture.commit_sent_frame(initial_frame)
+                        self._reset_inflight_tracking()
                         is_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
-                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid)
+                        if await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_vid):
+                            self._last_sent_frame_obj_id = id(initial_frame)
+                            self._last_sent_frame_ref = initial_frame
+                            self.frames_in_flight = 1
+                            self._record_frame_sent(size_bytes=len(initial_frame))
+                            if hasattr(self.capture, "commit_sent_frame"):
+                                self.capture.commit_sent_frame(initial_frame)
                     logger.info(
                         "Negotiated Display Profile: %s (delta=%s, native_cursor=%s, video=%s, webrtc=%s)",
                         res_payload["message"],
@@ -2905,14 +2980,16 @@ class HostService:
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
                     self._force_full_frame = True
-                    self.frames_in_flight = 0
-                    self._bytes_in_flight = 0
+                    self._reset_inflight_tracking()
                     if self.ack_event:
                         self.ack_event.set()
-                    fb_frame = self.capture.capture_frame(force=True)
+                    fb_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fb_frame:
-                        self._last_sent_frame_obj_id = id(fb_frame)
-                        await self._deliver_binary_frame(ws, fb_frame, is_video_pkt=False)
+                        if await self._deliver_binary_frame(ws, fb_frame, is_video_pkt=False):
+                            self._last_sent_frame_obj_id = id(fb_frame)
+                            self._last_sent_frame_ref = fb_frame
+                            self.frames_in_flight = 1
+                            self._record_frame_sent(size_bytes=len(fb_frame))
                     continue
 
                 elif ev_type == "webrtc_request_offer":
@@ -3273,38 +3350,43 @@ class HostService:
                         }))
                         continue
                     if os.path.isfile(filepath):
-                        fname = os.path.basename(filepath)
-                        fsize = os.path.getsize(filepath)
-                        await ws.send(json.dumps({
-                            "type": "file_download_start",
-                            "transfer_id": transfer_id,
-                            "filename": fname,
-                            "filesize": fsize
-                        }))
-                        chunk_size = 64 * 1024
-                        try:
-                            with open(filepath, "rb") as f:
-                                while True:
-                                    chunk = await asyncio.to_thread(f.read, chunk_size)
-                                    if not chunk:
-                                        break
-                                    await ws.send(json.dumps({
-                                        "type": "file_download_chunk",
-                                        "transfer_id": transfer_id,
-                                        "data": base64.b64encode(chunk).decode("ascii")
+                        async def _stream_file_download(fp=filepath, tid=transfer_id, target_ws=ws):
+                            fname = os.path.basename(fp)
+                            fsize = os.path.getsize(fp)
+                            try:
+                                await target_ws.send(json.dumps({
+                                    "type": "file_download_start",
+                                    "transfer_id": tid,
+                                    "filename": fname,
+                                    "filesize": fsize
+                                }))
+                                chunk_size = 64 * 1024
+                                with open(fp, "rb") as f:
+                                    while self.running and not getattr(target_ws, "closed", False):
+                                        chunk = await asyncio.to_thread(f.read, chunk_size)
+                                        if not chunk:
+                                            break
+                                        await target_ws.send(json.dumps({
+                                            "type": "file_download_chunk",
+                                            "transfer_id": tid,
+                                            "data": base64.b64encode(chunk).decode("ascii")
+                                        }))
+                                        await asyncio.sleep(0.002)
+                                await target_ws.send(json.dumps({
+                                    "type": "file_download_finish",
+                                    "transfer_id": tid,
+                                    "filename": fname
+                                }))
+                            except Exception as e:
+                                try:
+                                    await target_ws.send(json.dumps({
+                                        "type": "file_download_error",
+                                        "transfer_id": tid,
+                                        "message": str(e)
                                     }))
-                                    await asyncio.sleep(0)
-                            await ws.send(json.dumps({
-                                "type": "file_download_finish",
-                                "transfer_id": transfer_id,
-                                "filename": fname
-                            }))
-                        except Exception as e:
-                            await ws.send(json.dumps({
-                                "type": "file_download_error",
-                                "transfer_id": transfer_id,
-                                "message": str(e)
-                            }))
+                                except Exception:
+                                    pass
+                        asyncio.create_task(_stream_file_download())
                     else:
                         await ws.send(json.dumps({
                             "type": "file_download_error",
@@ -3374,7 +3456,7 @@ class HostService:
                     continue
 
                 elif ev_type == "clipboard_pull":
-                    clip_text = (self.clipboard.get_clipboard_text() or "") if self.clipboard else ""
+                    clip_text = (await asyncio.to_thread(self.clipboard.get_clipboard_text) or "") if self.clipboard else ""
                     await ws.send(json.dumps({
                         "type": "clipboard_sync",
                         "text": clip_text
@@ -3382,11 +3464,13 @@ class HostService:
                     if self.clipboard and bool(self.host_config.get("image_clipboard", True)):
                         try:
                             if hasattr(self.clipboard, "get_clipboard_image"):
-                                img_b64 = self.clipboard.get_clipboard_image()
-                                if img_b64:
-                                    await ws.send(json.dumps({"type": "clipboard_image", "data": img_b64, "mime": "image/png"}))
+                                img_res = await asyncio.to_thread(self.clipboard.get_clipboard_image)
+                                if img_res:
+                                    img_b64, img_mime = img_res if isinstance(img_res, tuple) else (img_res, "image/png")
+                                    if img_b64:
+                                        await ws.send(json.dumps({"type": "clipboard_image", "data": img_b64, "mime": img_mime or "image/png"}))
                             if hasattr(self.clipboard, "get_clipboard_files"):
-                                files_list = self.clipboard.get_clipboard_files()
+                                files_list = await asyncio.to_thread(self.clipboard.get_clipboard_files)
                                 if files_list:
                                     await ws.send(json.dumps({"type": "clipboard_files", "files": files_list}))
                         except Exception:
@@ -3772,12 +3856,21 @@ class HostService:
                         privacy_curtain.disable()
                         InputInjector.set_block_input(False)
                         self.has_active_client = False
-                        self.frames_in_flight = 0
-                        self._inflight_frame_ts.clear()
+                        self._reset_inflight_tracking()
+                        self._last_sent_frame_obj_id = None
+                        self._last_sent_frame_ref = None
                         self._ewma_frame_rtt_ms = 0.0
                         self._congestion_window = 2
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
+                        for wt in list(self._webrtc_tasks):
+                            wt.cancel()
+                        self._webrtc_tasks.clear()
+                        if getattr(self, "webrtc_manager", None) is not None:
+                            try:
+                                await self.webrtc_manager.close_all()
+                            except Exception:
+                                pass
                     await self.tunnel_manager.close_all()
                     if getattr(self, "_superseded", False) or not self.running:
                         break

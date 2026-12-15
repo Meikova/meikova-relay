@@ -48,7 +48,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.11.1"
+APP_VERSION = "1.12.0"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -2158,8 +2158,19 @@ class HostApi:
             PowerManager.prevent_sleep(True)
 
         if self._config.get("auto_update", True):
+            def _release_on_service_update():
+                try:
+                    if self._host_service:
+                        self._host_service.stop()
+                except Exception:
+                    pass
+                try:
+                    if _single_instance_lock:
+                        _single_instance_lock.release()
+                except Exception:
+                    pass
             try:
-                start_auto_update_loop(relay_url, APP_VERSION)
+                start_auto_update_loop(relay_url, APP_VERSION, on_before_exit=_release_on_service_update)
             except Exception:
                 pass
 

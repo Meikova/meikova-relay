@@ -121,6 +121,10 @@ def verify_binary_integrity(
     return True
 
 
+_APPLY_LOCK = threading.Lock()
+_AUTO_UPDATE_THREAD: Optional[threading.Thread] = None
+
+
 def apply_update(
     download_url: str,
     target_exe: Optional[Path] = None,
@@ -131,6 +135,8 @@ def apply_update(
     """Downloads updated binary, performs atomic swap via NTFS rename, releases locks, relaunches, and exits process."""
     is_frozen = getattr(sys, "frozen", False)
     if sys.platform == "win32" and not is_frozen and target_exe is None:
+        return False
+    if not _APPLY_LOCK.acquire(blocking=False):
         return False
 
     target = (target_exe or Path(sys.executable)).resolve()
@@ -159,12 +165,12 @@ def apply_update(
         if sys.platform != "win32":
             temp_update.chmod(temp_update.stat().st_mode | 0o755)
 
-        # Remove previous .old backup if present
+        # Remove previous .old backup if present; fall back to PID-suffixed .old if locked on Windows
         if old_backup.exists():
             try:
                 old_backup.unlink(missing_ok=True)
             except Exception:
-                pass
+                old_backup = Path(f"{target}.{os.getpid()}.old")
 
         # Atomic Swap:
         # On Windows: NTFS Rename allows renaming running exe -> .old, then .update -> .exe
@@ -219,6 +225,11 @@ def apply_update(
             except Exception:
                 pass
         return False
+    finally:
+        try:
+            _APPLY_LOCK.release()
+        except Exception:
+            pass
 
 
 def cleanup_post_update(target_dir: Optional[Path] = None, retries: int = 5, delay: float = 0.4) -> int:
@@ -275,7 +286,11 @@ def start_auto_update_loop(
     on_update_found: Optional[Callable[[Dict[str, Any]], None]] = None,
     on_before_exit: Optional[Callable[[], None]] = None,
 ) -> threading.Thread:
-    """Spawns background daemon thread to periodically poll for updates and apply atomic swap."""
+    """Spawns a singleton background daemon thread to periodically poll for updates and apply atomic swap."""
+    global _AUTO_UPDATE_THREAD
+    if _AUTO_UPDATE_THREAD is not None and _AUTO_UPDATE_THREAD.is_alive():
+        return _AUTO_UPDATE_THREAD
+
     def _loop():
         # Delay initial check by 10 seconds so application boots smoothly
         time.sleep(10.0)
@@ -288,17 +303,18 @@ def start_auto_update_loop(
                             on_update_found(info)
                         except Exception:
                             pass
-                    apply_update(
+                    if apply_update(
                         info["download_url"],
                         target_exe=target_exe,
                         on_before_exit=on_before_exit,
                         latest_version=info.get("latest_version", ""),
-                    )
-                    break
+                    ):
+                        break
             except Exception:
                 pass
             time.sleep(interval_seconds)
 
     thread = threading.Thread(target=_loop, daemon=True, name="AutoUpdateWorker")
+    _AUTO_UPDATE_THREAD = thread
     thread.start()
     return thread

@@ -166,6 +166,7 @@ class WebRTCP2PManager:
         self._frame_provider = frame_provider
         self._ice_servers = ice_servers or DEFAULT_ICE_SERVERS
         self._peers: Dict[str, _PeerSession] = {}
+        self._ice_restart_used: set = set()
         self._lock = asyncio.Lock()
 
     def set_ice_servers(self, ice_servers: List[Dict[str, Any]]):
@@ -178,7 +179,7 @@ class WebRTCP2PManager:
 
     @property
     def has_ready_media_peer(self) -> bool:
-        return any(p.media_ready or p.rel_media_ready or p.ctrl_ready for p in self._peers.values())
+        return any(p.media_ready or p.rel_media_ready for p in self._peers.values())
 
     def get_active_transport_mode(self) -> str:
         if any(p.rtp_track is not None and getattr(p.pc, "connectionState", "") == "connected" for p in self._peers.values()):
@@ -219,6 +220,7 @@ class WebRTCP2PManager:
         async with self._lock:
             await self._close_peer_locked(sid)
 
+            peer = None
             try:
                 pc = RTCPeerConnection(self._build_rtc_config())
                 media_dc = pc.createDataChannel("rtc_media", ordered=False, maxRetransmits=0)
@@ -229,11 +231,13 @@ class WebRTCP2PManager:
                     track = RelayVideoStreamTrack(self._frame_provider, target_fps=target_fps)
                     peer.rtp_track = track
                     pc.addTrack(track)
-                self._peers[sid] = peer
                 self._wire_peer_callbacks(peer)
 
                 offer = await pc.createOffer()
                 await pc.setLocalDescription(offer)
+
+                # Publish peer ONLY after localDescription is ready so handle_answer/handle_remote_ice never race
+                self._peers[sid] = peer
 
                 if self._send_signal_cb is not None and pc.localDescription is not None:
                     await self._send_signal_cb({
@@ -247,7 +251,13 @@ class WebRTCP2PManager:
                 return True
             except Exception as err:
                 logger.warning("Failed initializing WebRTC P2P offer for session %s: %s", sid, err)
-                await self._close_peer_locked(sid)
+                if peer is not None:
+                    peer.closed = True
+                    try:
+                        await peer.pc.close()
+                    except Exception:
+                        pass
+                await self._close_peer_locked(sid, expected_peer=peer)
                 return False
 
     def _wire_peer_callbacks(self, peer: _PeerSession):
@@ -279,10 +289,15 @@ class WebRTCP2PManager:
 
         @pc.on("connectionstatechange")
         async def on_connectionstatechange():
+            if peer.closed or self._peers.get(peer.session_id) is not peer:
+                return
             st = str(getattr(pc, "connectionState", "unknown"))
             logger.info("WebRTC P2P peer %s connectionState -> %s", peer.session_id, st)
+            if st == "connected":
+                self._ice_restart_used.discard(peer.session_id)
             await _notify_state(st)
-            if st == "failed" and not peer.ice_restart_attempted and not peer.closed:
+            if st == "failed" and peer.session_id not in self._ice_restart_used and not peer.closed:
+                self._ice_restart_used.add(peer.session_id)
                 peer.ice_restart_attempted = True
                 logger.info("Attempting ICE restart for peer %s", peer.session_id)
                 try:
@@ -294,7 +309,7 @@ class WebRTCP2PManager:
                 except Exception:
                     pass
             if st in ("failed", "closed"):
-                await self.close_peer(peer.session_id)
+                await self.close_peer(peer.session_id, expected_peer=peer)
 
         @peer.media_dc.on("open")
         async def on_media_open():
@@ -392,10 +407,11 @@ class WebRTCP2PManager:
 
         for peer in peers:
             # Never send video/keyframe/JPEG payloads onto rtc_ctrl (which carries mouse/keyboard/ACK)!
+            # Never fall back reliable/chunked/MKV1 payloads to unordered rtc_media (prevents GOP & MKC1 corruption!)
             use_reliable = bool(reliable or total_len > MAX_SCTP_CHUNK_SIZE)
             if use_reliable:
-                dc = peer.rel_media_dc if peer.rel_media_ready else peer.media_dc
-                ready = peer.rel_media_ready or peer.media_ready
+                dc = peer.rel_media_dc
+                ready = peer.rel_media_ready
             else:
                 dc = peer.media_dc
                 ready = peer.media_ready
@@ -403,7 +419,8 @@ class WebRTCP2PManager:
                 all_sent = False
                 continue
 
-            if getattr(dc, "bufferedAmount", 0) > MAX_DC_BUFFERED_BYTES:
+            cur_buf = int(getattr(dc, "bufferedAmount", 0) or 0)
+            if cur_buf > 0 and (cur_buf + total_len) > MAX_DC_BUFFERED_BYTES:
                 all_sent = False
                 continue
 
@@ -447,16 +464,23 @@ class WebRTCP2PManager:
                 sent_all = False
         return sent_all
 
-    async def close_peer(self, session_id: str):
+    async def close_peer(self, session_id: str, expected_peer: Optional[_PeerSession] = None):
         sid = str(session_id or "default")
         async with self._lock:
-            await self._close_peer_locked(sid)
+            await self._close_peer_locked(sid, expected_peer=expected_peer)
 
-    async def _close_peer_locked(self, sid: str):
+    async def _close_peer_locked(self, sid: str, expected_peer: Optional[_PeerSession] = None):
+        current = self._peers.get(sid)
+        if current is None:
+            return
+        if expected_peer is not None and current is not expected_peer:
+            return
         peer = self._peers.pop(sid, None)
         if peer is None:
             return
         peer.closed = True
+        if expected_peer is None:
+            self._ice_restart_used.discard(sid)
         try:
             await peer.pc.close()
         except Exception:
@@ -464,5 +488,6 @@ class WebRTCP2PManager:
 
     async def close_all(self):
         async with self._lock:
+            self._ice_restart_used.clear()
             for sid in list(self._peers.keys()):
                 await self._close_peer_locked(sid)

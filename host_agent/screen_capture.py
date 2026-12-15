@@ -408,11 +408,21 @@ class NativeWin32Capture:
         if not user32:
             return False, "", False
         try:
-            hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
-            if hwinsta:
-                user32.SetProcessWindowStation(hwinsta)
-                user32.CloseWindowStation(hwinsta)
+            if not getattr(self, "_winsta_attached", False):
+                hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
+                if hwinsta:
+                    user32.SetProcessWindowStation(hwinsta)
+                    user32.CloseWindowStation(hwinsta)
+                    self._winsta_attached = True
             hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
+            if not hdesk:
+                # Re-attach winsta0 once if desktop handle failed (e.g., session switch)
+                hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
+                if hwinsta:
+                    user32.SetProcessWindowStation(hwinsta)
+                    user32.CloseWindowStation(hwinsta)
+                    self._winsta_attached = True
+                hdesk = user32.OpenInputDesktop(0, False, 0x01FF)
             if not hdesk:
                 # 0x0001 = DESKTOP_READOBJECTS fallback probe if full access denied
                 for desk_name in ('Winlogon', 'default', 'Screen-saver'):
@@ -980,6 +990,19 @@ class ScreenCapture:
                 self.video_encoder.set_bitrate_kbps(self.video_bitrate_kbps)
                 self.video_encoder.request_keyframe()
 
+    def request_video_keyframe(self):
+        """Requests an immediate IDR keyframe from the active video encoder and wakes the background producer."""
+        self._force_video_keyframe = True
+        self._last_frame_hash = None
+        v_enc = getattr(self, "video_encoder", None)
+        if v_enc is not None:
+            try:
+                v_enc.request_keyframe()
+            except Exception:
+                pass
+        if getattr(self, "_bg_wake_event", None) is not None:
+            self._bg_wake_event.set()
+
     def invalidate_delta_reference(self):
         """Forces the next encoded frame to be a full keyframe (e.g. on client connect/preset change/drop)."""
         with self._ref_lock:
@@ -1029,13 +1052,7 @@ class ScreenCapture:
                     snap, w_out, h_out, w_out * 4, TJPF_BGRX, q_val, 0, False, flags=TJFLAG_ACCURATEDCT
                 )
             if not out_b:
-                orig_q, orig_sub = self.quality, self.subsampling
-                try:
-                    self.quality = q_val
-                    self.subsampling = 0
-                    out_b = self._encode_bgra_fast(snap, w_out, h_out, None)
-                finally:
-                    self.quality, self.subsampling = orig_q, orig_sub
+                out_b = self._encode_bgra_fast(snap, w_out, h_out, None, quality_override=q_val, subsampling_override=0)
             return out_b
 
         encoded = _encode_444(crisp_q)
@@ -1073,7 +1090,12 @@ class ScreenCapture:
         """Advances _prev_bgra_ref ONLY when the encoded frame is actually transmitted over WebSocket,
         so skipped intermediate capture frames automatically coalesce their dirty regions into the next delta."""
         if sent_frame_bytes is not None:
-            self._last_consumed_seq = self._last_encoded_seq
+            # Only mark the current sequence consumed if sent_frame_bytes is still the latest encoded frame
+            # (prevents overwriting an un-sent MKV1 P-frame N+1 when committing frame N!)
+            if sent_frame_bytes is self._last_encoded_frame:
+                self._last_consumed_seq = self._last_encoded_seq
+            elif self._last_consumed_seq < self._last_encoded_seq:
+                self._last_consumed_seq = max(self._last_consumed_seq, self._last_encoded_seq - 1)
             self._bg_wake_event.set()
         if not self.delta_enabled or sent_frame_bytes is None:
             return
@@ -1633,7 +1655,8 @@ class ScreenCapture:
             with self._ref_lock:
                 prev_ref = self._prev_bgra_ref
                 prev_shape = self._prev_bgra_shape
-                self._last_raw_frame_arr = curr_arr
+                # Copy mutable GDI DIBSection views so DeleteObject/BitBlt can never cause Use-After-Free in idle refinement or WebRTC RTP track
+                self._last_raw_frame_arr = curr_arr.copy() if (not needs_resize) else curr_arr
                 self._last_raw_frame_dims = (out_w, out_h)
 
             # Continuous Video Fast-Path: when already streaming smooth MKV1 H.264/VP8/HEVC motion,
@@ -1752,7 +1775,15 @@ class ScreenCapture:
                 self._pending_ref_commit = None
             return self._encode_bgra_fast(raw_bgra, width, height, effective_max_w)
 
-    def _encode_bgra_fast(self, raw_bgra, width: int, height: int, effective_max_w: Optional[int]) -> Optional[bytes]:
+    def _encode_bgra_fast(
+        self,
+        raw_bgra,
+        width: int,
+        height: int,
+        effective_max_w: Optional[int],
+        quality_override: Optional[int] = None,
+        subsampling_override: Optional[int] = None,
+    ) -> Optional[bytes]:
         """
         Compresses raw BGRA/BGRX buffer to JPEG using fastest available backend:
         1. libturbojpeg (zero-copy SIMD BGRX->JPEG when no resize needed)
@@ -1761,13 +1792,13 @@ class ScreenCapture:
         """
         needs_resize = bool(effective_max_w and width > effective_max_w)
         grayscale = bool(getattr(self, "grayscale", False))
-        subsampling = getattr(self, "subsampling", 2)
-        quality = max(10, min(100, int(self.quality)))
+        subsampling = getattr(self, "subsampling", 2) if subsampling_override is None else int(subsampling_override)
+        quality = max(10, min(100, int(self.quality if quality_override is None else quality_override)))
         mode = str(getattr(self, "encoder_mode", "auto") or "auto").lower()
 
         if mode == "pillow":
             img = Image.frombuffer("RGB", (width, height), raw_bgra, "raw", "BGRX", 0, 1)
-            return self._encode_pil_image(img, effective_max_w)
+            return self._encode_pil_image(img, effective_max_w, quality=quality, subsampling=subsampling)
 
         # Fast Path 1: Native 1:1 (no resize, color mode) -> Direct zero-copy libturbojpeg from BGRX buffer
         if mode in ("auto", "turbojpeg") and not needs_resize and not grayscale:
@@ -2192,8 +2223,11 @@ class ScreenCapture:
         _, _, _, _, _, current_params = self._compute_current_params()
         params_changed = (current_params != self._last_encode_params)
 
-        if not force and not params_changed and self._last_encoded_frame is not None:
+        if not force and self._last_encoded_frame is not None:
             self._ensure_bg_producer()
+            if params_changed:
+                # Wake background producer to re-encode with new params instead of blocking the asyncio event loop!
+                self._bg_wake_event.set()
             eff_interval = 0.0 if getattr(self, "static_cache_enabled", True) else max(0.0, self.keepalive_interval)
             if eff_interval <= 0.0 or (now - self._last_frame_sent_time) >= eff_interval:
                 self._last_frame_sent_time = now
