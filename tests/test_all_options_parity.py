@@ -136,6 +136,8 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("_advapi32.RegisterServiceCtrlHandlerExW.restype = wintypes.HANDLE", ws_py)
         self.assertIn("_advapi32.SetServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]", ws_py)
         self.assertIn("_kernel32.CreateEventW.restype = wintypes.HANDLE", ws_py)
+        self.assertIn("def build_native_scm_service_exe(", ws_py)
+        self.assertIn("ServiceBase.Run(new MeikovaService())", ws_py)
         gui_py = (REPO_ROOT / "host_agent/gui_agent.py").read_text(encoding="utf-8")
         self.assertLess(gui_py.index("_fast_run_scm"), gui_py.index("import tkinter"), "SCM fast-path must run before importing tkinter")
 

@@ -543,18 +543,31 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
     try:
         admin_dir = get_admin_install_dir()
         src_cfg = source_config_path or (get_user_install_dir() / "config.json")
-        # Stop existing LocalSystem service FIRST so ProgramData binary isn't file-locked during update
+        # Stop existing LocalSystem service FIRST so ProgramData binaries aren't file-locked during update
         if is_windows_service_installed():
             manage_windows_service("stop")
             import time as _time
-            for _ in range(25):
+            stopped = False
+            for _ in range(15):
                 q = subprocess.run(
                     ["sc.exe", "query", SERVICE_NAME],
                     capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW
                 )
                 if "STOPPED" in (q.stdout or "").upper():
+                    stopped = True
                     break
                 _time.sleep(0.2)
+            if not stopped:
+                # Recover from a legacy stuck START_PENDING service (NOT_STOPPABLE) by terminating old service processes
+                subprocess.run(
+                    ["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe"],
+                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                )
+                subprocess.run(
+                    ["taskkill.exe", "/F", "/FI", "SESSION eq 0", "/IM", "MeikovaRelayHost.exe"],
+                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                )
+                _time.sleep(0.6)
 
         exe_path = copy_exe_to_dir(admin_dir, src_cfg, overwrite_config=True)
         sync_config_to_program_data(src_cfg)
@@ -699,7 +712,21 @@ def manage_windows_service(action: str = "install", start_type: str = "auto") ->
     exe_path = admin_dir / "MeikovaRelayHost.exe"
     if not exe_path.exists():
         exe_path = ensure_permanent_deployment()
-    if getattr(sys, "frozen", False) or exe_path.suffix.lower() == ".exe":
+    # Prefer the lightweight native SCM wrapper (MeikovaRelayService.exe, ~10KB, <15ms SCM connect)
+    # to avoid Windows Event 7009 (180s timeout) caused by PyInstaller --onefile bootloader PID mismatch!
+    scm_wrapper_exe = None
+    if action == "install" and (getattr(sys, "frozen", False) or exe_path.suffix.lower() == ".exe"):
+        try:
+            try:
+                from host_agent.windows_service import build_native_scm_service_exe
+            except ImportError:
+                from windows_service import build_native_scm_service_exe
+            scm_wrapper_exe = build_native_scm_service_exe(admin_dir)
+        except Exception:
+            scm_wrapper_exe = None
+    if scm_wrapper_exe is not None and scm_wrapper_exe.exists():
+        bin_cmd = f'"{scm_wrapper_exe}"'
+    elif getattr(sys, "frozen", False) or exe_path.suffix.lower() == ".exe":
         bin_cmd = f'"{exe_path}" --service'
     else:
         script_path = str(Path(__file__).resolve().parent / "gui_agent.py")

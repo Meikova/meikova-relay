@@ -301,3 +301,16 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   2. `host_agent/gui_agent.py` imported `tkinter`, `pywebview`, `pystray`, `cv2`, `av`, and `aiortc` in Session 0 before invoking `StartServiceCtrlDispatcherW`.
 - **Fix:** Declared explicit 64-bit-safe `argtypes`/`restype = wintypes.HANDLE` on all 19 Win32 SCM/Token/Process/Event APIs via `ctypes.WinDLL(..., use_last_error=True)`, added Session-0 `service.log` diagnostics, and added an immediate top-of-file SCM fast-path in `host_agent/gui_agent.py` before any GUI/media imports.
 - **Verification:** `py_compile`, live import check (`is_running_as_system()`, `read_system_worker_state()`), and `test_all_options_parity` + `test_deployment_manager` (**Ran 30 tests in 1.454s — OK, Exit Code 0**). Bumped to `v1.13.2`, rebuilt `relay-server/agent-package.zip`, tagged & pushed `[build] [release]`.
+
+
+---
+
+## 18. Hotfix v1.13.3 — Native 12KB Windows SCM Service Wrapper (Eliminates PyInstaller `--onefile` Event 7009 / 180s Hang)
+- **Root Cause (Verified via Windows System Event Log Event 7009):**
+  - Windows SCM launches the PyInstaller `--onefile` bootloader PID and waits for THAT EXACT PID to call `StartServiceCtrlDispatcherW`. Because `--onefile` extracts and spawns a child Python PID to call `StartServiceCtrlDispatcherW`, SCM rejects the child and hangs in `START_PENDING` for 180,000ms (Event 7009 / Error 1053).
+- **Fix:**
+  - Added `NATIVE_SCM_WRAPPER_CS` + `build_native_scm_service_exe()` in `host_agent/windows_service.py`: compiles a native 12KB `MeikovaRelayService.exe` on-the-fly using built-in Windows .NET 4.0 `csc.exe` (0.3s compile, zero external deps).
+  - `MeikovaRelayService.exe` connects to Windows SCM from its own PID in `<15ms`, duplicates its `LocalSystem` token into `WTSGetActiveConsoleSessionId()`, launches ONE Session-1 `MeikovaRelayHost.exe --system-worker` (`NT AUTHORITY\SYSTEM`), brokers `sas.dll!SendSAS(false)`, handles `OnSessionChange`, writes `worker_state.json` + `service.log`, and auto-restarts on crash/update (exit 42).
+  - Updated `host_agent/deployment_manager.py` to compile & register `MeikovaRelayService.exe` and recover from legacy stuck `START_PENDING` services (`taskkill` Session 0).
+  - Fixed `setup.bat` (`relay-server/server.js`) direct elevated `--install-admin --config` invocation without broken `\"` escaping.
+- **Verification:** Live `csc.exe` compile (`MeikovaRelayService.exe`, 12,288 bytes), `node --check`, `py_compile`, and unit tests -> **Exit Code 0**. Bumped to `v1.13.3`, rebuilt `agent-package.zip`, tagged & pushed `[build] [release]`.

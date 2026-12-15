@@ -3,7 +3,7 @@
 
 #define MyAppName "Meikova Relay Client"
 #ifndef MyAppVersion
-#define MyAppVersion "1.13.2"
+#define MyAppVersion "1.13.3"
 #endif
 #define MyAppPublisher "Meikova Platform"
 #define MyAppURL "https://meikova.org"

@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.13.2';
+let APP_VERSION = '1.13.3';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2086,9 +2086,17 @@ if "%USE_STANDALONE%"=="1" (
         reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
     )
     if /i "%FINAL_SERVICE%"=="True" (
-        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin --config \"%TARGET_DIR%\\config.json\"' -Verb RunAs -Wait"
+        net session >nul 2>&1 && (
+            "%TARGET_DIR%\\MeikovaRelayHost.exe" --install-admin --config "%TARGET_DIR%\\config.json"
+        ) || (
+            powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
+        )
     ) else if /i "%FINAL_ADMIN%"=="True" (
-        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin --config \"%TARGET_DIR%\\config.json\"' -Verb RunAs -Wait"
+        net session >nul 2>&1 && (
+            "%TARGET_DIR%\\MeikovaRelayHost.exe" --install-admin --config "%TARGET_DIR%\\config.json"
+        ) || (
+            powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList @('--install-admin','--config','%TARGET_DIR%\\config.json') -Verb RunAs -Wait"
+        )
     ) else (
         powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
     )

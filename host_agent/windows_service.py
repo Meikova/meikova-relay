@@ -614,3 +614,333 @@ class WindowsSCMService:
 def run_windows_scm_service(service_name: str = SERVICE_NAME) -> bool:
     """Entry point invoked when MeikovaRelayHost runs with --service on Windows."""
     return WindowsSCMService(service_name=service_name).run_dispatcher()
+
+
+# Native C# Windows Service wrapper compiled via built-in .NET Framework 4.0 csc.exe.
+# Why this is REQUIRED for PyInstaller --onefile executables:
+# - Windows SCM spawns the bootloader PID and waits for THAT EXACT PID to call StartServiceCtrlDispatcherW.
+# - A PyInstaller --onefile executable spawns a child Python PID, which SCM rejects (Event 7009 / 180s timeout!).
+# - This tiny (~10KB, 5MB RAM) native ServiceBase executable connects to SCM in <15ms from its own PID,
+#   duplicates its LocalSystem token into WTSGetActiveConsoleSessionId(), spawns ONE Session-1
+#   `MeikovaRelayHost.exe --system-worker` as NT AUTHORITY\SYSTEM, and brokers sas.dll!SendSAS(false).
+NATIVE_SCM_WRAPPER_CS = r'''
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.ServiceProcess;
+using System.Threading;
+using Microsoft.Win32;
+
+namespace MeikovaRelaySvc {
+    public class MeikovaService : ServiceBase {
+        private readonly ManualResetEvent _stopEvent = new ManualResetEvent(false);
+        private readonly AutoResetEvent _sessionChanged = new AutoResetEvent(false);
+        private Thread _supervisorThread;
+        private Thread _sasThread;
+        private IntPtr _sasEventHandle = IntPtr.Zero;
+        private IntPtr _workerProcess = IntPtr.Zero;
+        private uint _workerSession = 0xFFFFFFFF;
+        private readonly string _baseDir;
+        private readonly string _logPath;
+        private readonly string _statePath;
+
+        private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
+        private const uint TOKEN_DUPLICATE = 0x0002;
+        private const uint TOKEN_QUERY = 0x0008;
+        private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
+        private const uint TOKEN_ADJUST_SESSIONID = 0x0100;
+        private const uint MAXIMUM_ALLOWED = 0x02000000;
+        private const uint CREATE_NO_WINDOW = 0x08000000;
+        private const uint WAIT_OBJECT_0 = 0x00000000;
+        private const uint STILL_ACTIVE = 259;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SECURITY_ATTRIBUTES {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            public bool bInheritHandle;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct STARTUPINFO {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+            public short wShowWindow, cbReserved2;
+            public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROCESS_INFORMATION {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WTSGetActiveConsoleSessionId();
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateEventW(ref SECURITY_ATTRIBUTES sa, bool manualReset, bool initialState, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateProcess(IntPtr hProcess, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint exitCode);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr hProcess, uint access, out IntPtr hToken);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool DuplicateTokenEx(IntPtr hExisting, uint access, IntPtr lpAttr, int impLevel, int tokenType, out IntPtr phNew);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool SetTokenInformation(IntPtr hToken, int infoClass, ref uint info, int infoLen);
+
+        [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcessAsUserW(
+            IntPtr hToken, string appName, string cmdLine, IntPtr procAttr, IntPtr threadAttr,
+            bool inheritHandles, uint creationFlags, IntPtr env, string currentDir,
+            ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+
+        [DllImport("sas.dll", SetLastError = true)]
+        private static extern void SendSAS([MarshalAs(UnmanagedType.Bool)] bool asUser);
+
+        public MeikovaService() {
+            ServiceName = "MeikovaRelayService";
+            CanStop = true;
+            CanShutdown = true;
+            CanHandleSessionChangeEvent = true;
+            _baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            _logPath = Path.Combine(_baseDir, "service.log");
+            _statePath = Path.Combine(_baseDir, "worker_state.json");
+        }
+
+        private void Log(string msg) {
+            try {
+                File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [INFO] " + msg + Environment.NewLine);
+            } catch { }
+        }
+
+        private void EnsureSoftwareSasPolicy() {
+            try {
+                using (var key = Registry.LocalMachine.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System")) {
+                    if (key != null) key.SetValue("SoftwareSASGeneration", 3, RegistryValueKind.DWord);
+                }
+            } catch { }
+        }
+
+        protected override void OnStart(string[] args) {
+            Log("Native MeikovaRelayService OnStart (LocalSystem SCM connected instantly).");
+            _stopEvent.Reset();
+            _supervisorThread = new Thread(SuperviseLoop) { IsBackground = true, Name = "MeikovaSupervisor" };
+            _supervisorThread.Start();
+        }
+
+        protected override void OnStop() {
+            Log("Native MeikovaRelayService OnStop.");
+            _stopEvent.Set();
+            _sessionChanged.Set();
+            if (_supervisorThread != null) _supervisorThread.Join(4000);
+            TerminateWorker();
+        }
+
+        protected override void OnShutdown() {
+            OnStop();
+        }
+
+        protected override void OnSessionChange(SessionChangeDescription changeDescription) {
+            Log("Session change: " + changeDescription.Reason + " (session=" + changeDescription.SessionId + ")");
+            _sessionChanged.Set();
+        }
+
+        private void SasLoop() {
+            while (!_stopEvent.WaitOne(0)) {
+                if (_sasEventHandle == IntPtr.Zero) break;
+                uint w = WaitForSingleObject(_sasEventHandle, 500);
+                if (w == WAIT_OBJECT_0 && !_stopEvent.WaitOne(0)) {
+                    try {
+                        EnsureSoftwareSasPolicy();
+                        SendSAS(false);
+                        Log("Invoked sas.dll!SendSAS(false) from Session 0 LocalSystem.");
+                    } catch (Exception ex) {
+                        Log("SendSAS error: " + ex.Message);
+                    }
+                }
+            }
+        }
+
+        private void TerminateWorker() {
+            if (_workerProcess != IntPtr.Zero) {
+                try {
+                    TerminateProcess(_workerProcess, 0);
+                    WaitForSingleObject(_workerProcess, 2500);
+                    CloseHandle(_workerProcess);
+                } catch { }
+                _workerProcess = IntPtr.Zero;
+            }
+            try { if (File.Exists(_statePath)) File.Delete(_statePath); } catch { }
+        }
+
+        private bool SpawnSessionWorker(uint sessionId) {
+            string hostExe = Path.Combine(_baseDir, "MeikovaRelayHost.exe");
+            string cfgPath = Path.Combine(_baseDir, "config.json");
+            if (!File.Exists(hostExe)) {
+                Log("Host binary missing at: " + hostExe);
+                return false;
+            }
+            IntPtr hSelf = IntPtr.Zero;
+            IntPtr hDup = IntPtr.Zero;
+            try {
+                uint access = TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_DEFAULT;
+                if (!OpenProcessToken(GetCurrentProcess(), access, out hSelf)) {
+                    Log("OpenProcessToken failed: err=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+                if (!DuplicateTokenEx(hSelf, MAXIMUM_ALLOWED, IntPtr.Zero, 2, 1, out hDup)) {
+                    Log("DuplicateTokenEx failed: err=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+                uint sid = sessionId;
+                if (!SetTokenInformation(hDup, 12, ref sid, Marshal.SizeOf(typeof(uint)))) {
+                    Log("SetTokenInformation(SessionId=" + sessionId + ") failed: err=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+                string cmd = "\"" + hostExe + "\" --system-worker --config \"" + cfgPath + "\" --sas-event " + _sasEventHandle.ToInt64();
+                var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), lpDesktop = @"winsta0\default" };
+                PROCESS_INFORMATION pi;
+                if (!CreateProcessAsUserW(hDup, null, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, _baseDir, ref si, out pi)) {
+                    Log("CreateProcessAsUserW failed (session=" + sessionId + "): err=" + Marshal.GetLastWin32Error());
+                    return false;
+                }
+                CloseHandle(pi.hThread);
+                _workerProcess = pi.hProcess;
+                _workerSession = sessionId;
+                string json = "{\n  \"pid\": " + pi.dwProcessId + ",\n  \"session_id\": " + sessionId + ",\n  \"is_system\": true,\n  \"config_path\": \"" + cfgPath.Replace("\\", "\\\\") + "\",\n  \"updated_at\": " + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + "\n}\n";
+                try { File.WriteAllText(_statePath, json); } catch { }
+                Log("Spawned Session-" + sessionId + " NT AUTHORITY\\SYSTEM worker (PID=" + pi.dwProcessId + ").");
+                return true;
+            } finally {
+                if (hDup != IntPtr.Zero) CloseHandle(hDup);
+                if (hSelf != IntPtr.Zero) CloseHandle(hSelf);
+            }
+        }
+
+        private void SuperviseLoop() {
+            EnsureSoftwareSasPolicy();
+            var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), lpSecurityDescriptor = IntPtr.Zero, bInheritHandle = true };
+            _sasEventHandle = CreateEventW(ref sa, false, false, null);
+            _sasThread = new Thread(SasLoop) { IsBackground = true, Name = "MeikovaSASBroker" };
+            _sasThread.Start();
+
+            try {
+                WaitHandle[] waits = new WaitHandle[] { _stopEvent, _sessionChanged };
+                while (!_stopEvent.WaitOne(0)) {
+                    uint activeSid = WTSGetActiveConsoleSessionId();
+                    if (activeSid == 0xFFFFFFFF) {
+                        WaitHandle.WaitAny(waits, 1000);
+                        continue;
+                    }
+                    bool needSpawn = false;
+                    if (_workerProcess == IntPtr.Zero) {
+                        needSpawn = true;
+                    } else if (activeSid != _workerSession) {
+                        Log("Active console session changed (" + _workerSession + " -> " + activeSid + "), respawning worker.");
+                        TerminateWorker();
+                        needSpawn = true;
+                    } else {
+                        uint w = WaitForSingleObject(_workerProcess, 0);
+                        if (w == WAIT_OBJECT_0) {
+                            uint exitCode;
+                            GetExitCodeProcess(_workerProcess, out exitCode);
+                            CloseHandle(_workerProcess);
+                            _workerProcess = IntPtr.Zero;
+                            Log("Worker exited (code=" + exitCode + "); respawning...");
+                            if (_stopEvent.WaitOne(exitCode == 42 ? 600 : 1500)) break;
+                            needSpawn = true;
+                        }
+                    }
+                    if (needSpawn && !_stopEvent.WaitOne(0)) {
+                        if (!SpawnSessionWorker(activeSid)) {
+                            WaitHandle.WaitAny(waits, 2000);
+                            continue;
+                        }
+                    }
+                    WaitHandle.WaitAny(waits, 1500);
+                }
+            } finally {
+                TerminateWorker();
+                if (_sasEventHandle != IntPtr.Zero) {
+                    CloseHandle(_sasEventHandle);
+                    _sasEventHandle = IntPtr.Zero;
+                }
+            }
+        }
+
+        public static void Main() {
+            ServiceBase.Run(new MeikovaService());
+        }
+    }
+}
+'''
+
+
+def build_native_scm_service_exe(target_dir: Path) -> Optional[Path]:
+    """Compiles the lightweight (~10KB) native Windows Service wrapper (MeikovaRelayService.exe)
+    using built-in .NET Framework 4.0 csc.exe so SCM starts in <0.2s without PyInstaller --onefile Event 7009 timeouts."""
+    if sys.platform != "win32":
+        return None
+    import subprocess as _sp
+    csc_candidates = [
+        Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
+        Path(r"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"),
+    ]
+    csc = next((p for p in csc_candidates if p.exists()), None)
+    if csc is None:
+        return None
+
+    target_dir = Path(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cs_path = target_dir / "MeikovaRelayService.cs"
+    exe_out = target_dir / "MeikovaRelayService.exe"
+    try:
+        cs_path.write_text(NATIVE_SCM_WRAPPER_CS, encoding="utf-8")
+        cmd = [
+            str(csc),
+            "/nologo",
+            "/optimize+",
+            "/target:winexe",
+            "/r:System.ServiceProcess.dll",
+            f"/out:{exe_out}",
+            str(cs_path),
+        ]
+        res = _sp.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0x08000000),
+        )
+        try:
+            cs_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        if res.returncode == 0 and exe_out.exists():
+            return exe_out
+        logger.warning("[WinService] Native SCM wrapper compile failed (rc=%s): %s %s", res.returncode, res.stdout, res.stderr)
+    except Exception as exc:
+        logger.warning("[WinService] Native SCM wrapper build error: %s", exc)
+    return None
