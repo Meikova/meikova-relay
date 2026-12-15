@@ -351,12 +351,12 @@ def spawn_session_system_worker(
 
         if extra_script_path is not None and not getattr(sys, "frozen", False):
             cmd_str = (
-                f'"{exe_path}" "{extra_script_path}" --system-worker '
+                f'"{exe_path}" "{extra_script_path}" --system-worker --no-deploy '
                 f'--config "{config_path}" --sas-event {int(sas_event_handle)}'
             )
         else:
             cmd_str = (
-                f'"{exe_path}" --system-worker '
+                f'"{exe_path}" --system-worker --no-deploy '
                 f'--config "{config_path}" --sas-event {int(sas_event_handle)}'
             )
 
@@ -819,7 +819,7 @@ namespace MeikovaRelaySvc {
                     Log("SetTokenInformation(SessionId=" + sessionId + ") failed: err=" + Marshal.GetLastWin32Error());
                     return false;
                 }
-                string cmd = "\"" + hostExe + "\" --system-worker --config \"" + cfgPath + "\" --sas-event " + _sasEventHandle.ToInt64();
+                string cmd = "\"" + hostExe + "\" --system-worker --no-deploy --config \"" + cfgPath + "\" --sas-event " + _sasEventHandle.ToInt64();
                 var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), lpDesktop = @"winsta0\default" };
                 PROCESS_INFORMATION pi;
                 if (!CreateProcessAsUserW(hDup, null, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, _baseDir, ref si, out pi)) {

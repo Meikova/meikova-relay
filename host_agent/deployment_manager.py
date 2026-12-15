@@ -388,8 +388,11 @@ def self_deploy_if_needed(relaunch: bool = True) -> bool:
     if not is_frozen:
         return False
 
+    if any(f in sys.argv for f in ("--system-worker", "--service", "--install-admin", "--install-service", "--uninstall-admin", "--uninstall-service")):
+        return False
+
     current_exe = Path(sys.executable).resolve()
-    if current_exe == target_exe:
+    if current_exe == target_exe or is_running_from_permanent_dir():
         return False
 
     try:

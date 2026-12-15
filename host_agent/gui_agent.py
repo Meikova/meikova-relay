@@ -1,6 +1,9 @@
 import os
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import sys
+import logging
+
+logger = logging.getLogger("MeikovaGUI")
 
 # Fast-path Windows SCM Session-0 Bootstrap: connect to StartServiceCtrlDispatcherW in <100ms
 # BEFORE importing tkinter, pywebview, pystray, OpenCV, PyAV, or aiortc (avoids 30s SCM Error 1053 timeout!).
@@ -72,7 +75,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.13.3"
+APP_VERSION = "1.13.4"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -3203,21 +3206,25 @@ def main():
         except Exception:
             pass
 
-    # Ensure %LOCALAPPDATA% deployment when run outside target directory
-    if "--no-deploy" not in sys.argv and "--in-place" not in sys.argv:
+    # Ensure %LOCALAPPDATA% deployment ONLY for interactive user-tier launches outside permanent/ProgramData dirs
+    is_service_or_admin_cli = any(
+        flag in sys.argv for flag in ("--system-worker", "--service", "--install-admin", "--install-service", "--uninstall-admin", "--uninstall-service")
+    )
+    if not is_service_or_admin_cli and "--no-deploy" not in sys.argv and "--in-place" not in sys.argv:
         try:
             self_deploy_if_needed()
         except Exception:
             pass
 
-    # Clean legacy junk files and registry keys unconditionally
-    try:
-        cleanup_legacy_source_files()
-        clean_legacy_registry_keys()
-        register_protocol_handler()
-        register_firewall_rule()
-    except Exception:
-        pass
+    # Clean legacy junk files and registry keys for interactive user launches (skip in Session-1 SYSTEM worker)
+    if not is_service_or_admin_cli:
+        try:
+            cleanup_legacy_source_files()
+            clean_legacy_registry_keys()
+            register_protocol_handler()
+            register_firewall_rule()
+        except Exception:
+            pass
 
     # If running with Admin rights, configure SoftwareSASGeneration = 3 for remote unlock
     if sys.platform == "win32" and is_current_user_admin():

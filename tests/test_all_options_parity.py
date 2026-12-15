@@ -140,6 +140,9 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("ServiceBase.Run(new MeikovaService())", ws_py)
         gui_py = (REPO_ROOT / "host_agent/gui_agent.py").read_text(encoding="utf-8")
         self.assertLess(gui_py.index("_fast_run_scm"), gui_py.index("import tkinter"), "SCM fast-path must run before importing tkinter")
+        self.assertIn('logger = logging.getLogger("MeikovaGUI")', gui_py)
+        dep_py = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
+        self.assertIn("current_exe == target_exe or is_running_from_permanent_dir()", dep_py)
 
     def test_auto_updater_deployment_and_auto_wakeup_xml(self):
         updater_py = (REPO_ROOT / "host_agent/auto_updater.py").read_text(encoding="utf-8")

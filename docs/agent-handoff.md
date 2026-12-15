@@ -314,3 +314,16 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Updated `host_agent/deployment_manager.py` to compile & register `MeikovaRelayService.exe` and recover from legacy stuck `START_PENDING` services (`taskkill` Session 0).
   - Fixed `setup.bat` (`relay-server/server.js`) direct elevated `--install-admin --config` invocation without broken `\"` escaping.
 - **Verification:** Live `csc.exe` compile (`MeikovaRelayService.exe`, 12,288 bytes), `node --check`, `py_compile`, and unit tests -> **Exit Code 0**. Bumped to `v1.13.3`, rebuilt `agent-package.zip`, tagged & pushed `[build] [release]`.
+
+
+---
+
+## 19. Hotfix v1.13.4 — Fix `--system-worker` `self_deploy_if_needed()` Respawn Loop & Missing `logger` in `gui_agent.py`
+- **Root Causes (Verified via `C:\ProgramData\MeikovaRelayHost\service.log` & Session-1 Crash Popup):**
+  1. `MeikovaRelayService.exe` (12KB native C#) connected to SCM in `<15ms` and launched Session-1 `NT AUTHORITY\SYSTEM` worker cleanly!
+  2. However, inside `--system-worker`, `self_deploy_if_needed()` compared `C:\ProgramData\MeikovaRelayHost\MeikovaRelayHost.exe` against `%LOCALAPPDATA%` (`systemprofile\AppData\Local\...`), copied itself to `systemprofile`, relaunched detached, and called `sys.exit(0)`, causing `MeikovaRelayService` to respawn a duplicate worker every 10s.
+  3. The respawned duplicate hit `SingleInstanceLock` and logged `logger.warning(...)`, throwing `NameError: name 'logger' is not defined` because `gui_agent.py` had no module-level `logger = logging.getLogger("MeikovaGUI")`.
+- **Fix:**
+  - Defined `import logging; logger = logging.getLogger("MeikovaGUI")` at module top of `host_agent/gui_agent.py` (AST-verified zero other undefined names in the file).
+  - Skipped `self_deploy_if_needed()` and user-tier cleanup for `--system-worker` / `--service` / `--install-admin` / `--uninstall-admin`, guarded `self_deploy_if_needed()` with `is_running_from_permanent_dir()`, and passed `--no-deploy` from `MeikovaRelayService.exe`.
+- **Verification:** `py_compile`, live `csc.exe` compile, AST scan, and `test_all_options_parity` + `test_deployment_manager` (**Exit Code 0**). Bumped to `v1.13.4`, rebuilt `agent-package.zip`, tagged & pushed `[build] [release]`.
