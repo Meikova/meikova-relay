@@ -610,6 +610,12 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("elseif ($k -eq '--no-service')", server_src)
         self.assertIn("elseif ($k -eq '--no-admin')", server_src)
         self.assertIn("elseif ($k -eq '--account'", server_src)
+        self.assertIn('set "SCRIPT_DIR=%~dp0"', server_src)
+        self.assertIn('if /i "%%~A"=="--offline" set "SKIP_DOWNLOAD=1"', server_src)
+        self.assertIn(":TRY_LOCAL_SCRIPT_EXE", server_src)
+        self.assertIn(":TRY_PROGRAMDATA_EXE", server_src)
+        self.assertIn("goto :PS_DL", server_src)
+        self.assertIn("$tail=[Math]::Min(65536,$len)", server_src)
 
         self.assertIn('manage_windows_service("install", start_type="auto", source_config_path=src_cfg)', dep_src)
         self.assertIn("sync_config_to_program_data(source_config_path)", dep_src)

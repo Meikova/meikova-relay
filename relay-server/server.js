@@ -1874,8 +1874,10 @@ setlocal DisableDelayedExpansion
 title Meikova Relay Host - Cai dat may tram tu dong
 chcp 65001 >nul 2>&1
 
+set "SCRIPT_DIR=%~dp0"
 set "HEADLESS_MODE=${cfg.headless ? '1' : '0'}"
 set "DO_UNINSTALL=0"
+set "SKIP_DOWNLOAD=0"
 for %%A in (%*) do (
     if /i "%%~A"=="/gui" set "HEADLESS_MODE=0"
     if /i "%%~A"=="--gui" set "HEADLESS_MODE=0"
@@ -1892,6 +1894,9 @@ for %%A in (%*) do (
     if /i "%%~A"=="/no-tray" set "HEADLESS_MODE=1"
     if /i "%%~A"=="--uninstall" set "DO_UNINSTALL=1"
     if /i "%%~A"=="/uninstall" set "DO_UNINSTALL=1"
+    if /i "%%~A"=="--offline" set "SKIP_DOWNLOAD=1"
+    if /i "%%~A"=="--no-download" set "SKIP_DOWNLOAD=1"
+    if /i "%%~A"=="--skip-download" set "SKIP_DOWNLOAD=1"
 )
 
 if "%DO_UNINSTALL%"=="1" goto :DO_UNINSTALL_FLOW
@@ -1951,6 +1956,11 @@ goto :CHECK_EXISTING_DONE
 if "%CUR_VER%"=="${setupTargetVer}" set "NEED_DL=0"
 :CHECK_EXISTING_DONE
 
+if "%SKIP_DOWNLOAD%"=="1" (
+    echo [i] Che do offline (--skip-download) - Bo qua tai mang, su dung file .exe dang co.
+    goto :AFTER_EXE_DL
+)
+
 if "%NEED_DL%"=="0" (
     echo [OK] Da co san phien ban moi nhat v${setupTargetVer} - Bo qua tai lai!
     goto :AFTER_EXE_DL
@@ -1960,16 +1970,16 @@ if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\Meiko
 echo [*] Dang tai MeikovaRelayHost.exe v${setupTargetVer} (~115MB)... Vui long cho tai xong 100%%, KHONG nhan Ctrl+C!
 where curl.exe >nul 2>&1
 if errorlevel 1 goto :PS_DL
-curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 2 -A "MeikovaRelaySetup/${setupTargetVer}" "${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
+curl.exe -L --progress-bar --fail --connect-timeout 15 --speed-time 25 --speed-limit 10240 --retry 1 -A "MeikovaRelaySetup/${setupTargetVer}" "${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}" -o "%TARGET_DIR%\\MeikovaRelayHost.exe.new"
 if errorlevel 1 (
-    echo [!] Qua trinh tai bi gian doan hoac that bai. Dang don dep file tam...
+    echo [!] curl.exe khong tai duoc - thu lai bang PowerShell (ho tro Proxy/CA cong ty)...
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
-    goto :AFTER_EXE_DL
+    goto :PS_DL
 )
 goto :VERIFY_EXE_DL
 
 :PS_DL
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $wc = New-Object Net.WebClient; $wc.Headers.Add('User-Agent','MeikovaRelaySetup/${setupTargetVer}'); $wc.DownloadFile('${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}', (Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')) } catch { Write-Host ('[!] Loi tai: ' + $_.Exception.Message); exit 1 }"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $req = [Net.HttpWebRequest]::Create('${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}'); $req.UserAgent = 'MeikovaRelaySetup/${setupTargetVer}'; $req.Timeout = 15000; $req.ReadWriteTimeout = 25000; $resp = $req.GetResponse(); $in = $resp.GetResponseStream(); $out = [IO.File]::Create((Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')); try { $in.CopyTo($out) } finally { $out.Close(); $in.Close(); $resp.Close() } } catch { Write-Host ('[!] Khong the tai ban moi (' + $_.Exception.Message + ') -> se dung file .exe dang co.'); exit 1 }"
 if errorlevel 1 (
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
     goto :AFTER_EXE_DL
@@ -1981,7 +1991,7 @@ set "CHK_TARGET=%TARGET_DIR%\\MeikovaRelayHost.exe.new"
 call :CHECK_PYINSTALLER_EXE
 if errorlevel 1 (
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
-    echo [!] File tai ve chua day du hoac bi hong, giu lai ban hien tai.
+    echo [!] File tai ve chua day du hoac bi hong, giu lai va chay file .exe hien co.
     goto :AFTER_EXE_DL
 )
 move /y "%TARGET_DIR%\\MeikovaRelayHost.exe.new" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
@@ -1999,10 +2009,35 @@ echo [OK] Da cap nhat thanh cong len phien ban v${setupTargetVer}!
 :AFTER_EXE_DL
 
 set "USE_STANDALONE=0"
-if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
+if not exist "%TARGET_DIR%\\MeikovaRelayHost.exe" goto :TRY_LOCAL_SCRIPT_EXE
 set "CHK_TARGET=%TARGET_DIR%\\MeikovaRelayHost.exe"
 call :CHECK_PYINSTALLER_EXE
-if not errorlevel 1 set "USE_STANDALONE=1"
+if not errorlevel 1 (
+    set "USE_STANDALONE=1"
+    goto :CHECK_STANDALONE_DONE
+)
+
+:TRY_LOCAL_SCRIPT_EXE
+if not exist "%SCRIPT_DIR%MeikovaRelayHost.exe" goto :TRY_PROGRAMDATA_EXE
+set "CHK_TARGET=%SCRIPT_DIR%MeikovaRelayHost.exe"
+call :CHECK_PYINSTALLER_EXE
+if errorlevel 1 goto :TRY_PROGRAMDATA_EXE
+echo [i] Tim thay MeikovaRelayHost.exe cung thu muc voi setup.bat - Dang su dung ban nay...
+copy /y "%SCRIPT_DIR%MeikovaRelayHost.exe" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
+    set "USE_STANDALONE=1"
+    goto :CHECK_STANDALONE_DONE
+)
+
+:TRY_PROGRAMDATA_EXE
+if not exist "C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
+set "CHK_TARGET=C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe"
+call :CHECK_PYINSTALLER_EXE
+if errorlevel 1 goto :CHECK_STANDALONE_DONE
+echo [i] Tim thay MeikovaRelayHost.exe dang co trong C:\\ProgramData\\MeikovaRelayHost - Dang su dung ban nay...
+copy /y "C:\\ProgramData\\MeikovaRelayHost\\MeikovaRelayHost.exe" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" set "USE_STANDALONE=1"
+
 :CHECK_STANDALONE_DONE
 
 if "%USE_STANDALONE%"=="1" (
@@ -2156,7 +2191,7 @@ timeout /t 2 /nobreak >nul 2>&1
 exit /b 0
 
 :CHECK_PYINSTALLER_EXE
-powershell -ExecutionPolicy Bypass -Command "$p=$env:CHK_TARGET; if(-not $p -or -not (Test-Path $p)){ exit 1 }; try { $fs=[IO.File]::OpenRead($p); $len=$fs.Length; if($len -lt 20000000){ $fs.Close(); exit 1 }; $hdr=New-Object byte[] 2; $fs.Read($hdr,0,2)|Out-Null; if($hdr[0]-ne 0x4D -or $hdr[1]-ne 0x5A){ $fs.Close(); exit 1 }; $tail=[Math]::Min(4096,$len); $fs.Seek($len-$tail,'Begin')|Out-Null; $b=New-Object byte[] $tail; $n=$fs.Read($b,0,$tail); $fs.Close(); $sig=[byte[]](0x4D,0x45,0x49,0x0C,0x0B,0x0A,0x0B,0x0E); for($i=0;$i -le $n-8;$i++){ $m=$true; for($j=0;$j -lt 8;$j++){ if($b[$i+$j] -ne $sig[$j]){ $m=$false; break } }; if($m){ exit 0 } }; exit 1 } catch { exit 1 }"
+powershell -ExecutionPolicy Bypass -Command "$p=$env:CHK_TARGET; if(-not $p -or -not (Test-Path $p)){ exit 1 }; try { $fs=[IO.File]::OpenRead($p); $len=$fs.Length; if($len -lt 20000000){ $fs.Close(); exit 1 }; $hdr=New-Object byte[] 2; $fs.Read($hdr,0,2)|Out-Null; if($hdr[0]-ne 0x4D -or $hdr[1]-ne 0x5A){ $fs.Close(); exit 1 }; $tail=[Math]::Min(65536,$len); $fs.Seek($len-$tail,'Begin')|Out-Null; $b=New-Object byte[] $tail; $n=$fs.Read($b,0,$tail); $fs.Close(); $sig=[byte[]](0x4D,0x45,0x49,0x0C,0x0B,0x0A,0x0B,0x0E); for($i=0;$i -le $n-8;$i++){ $m=$true; for($j=0;$j -lt 8;$j++){ if($b[$i+$j] -ne $sig[$j]){ $m=$false; break } }; if($m){ exit 0 } }; exit 1 } catch { exit 1 }"
 exit /b %ERRORLEVEL%
 
 :CLEANUP_ADMIN_SERVICE
