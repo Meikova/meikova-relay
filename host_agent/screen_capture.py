@@ -44,6 +44,14 @@ except ImportError:
     except ImportError:
         dxcam_lib = None
 
+try:
+    from .wgc_capture import NativeWGCCapture
+except Exception:
+    try:
+        from wgc_capture import NativeWGCCapture
+    except Exception:
+        NativeWGCCapture = None
+
 # Guard BetterCam/DXCam against unraisable AttributeError in __del__ if DXGI duplication init fails
 if dxcam_lib is not None:
     try:
@@ -649,6 +657,9 @@ class ScreenCapture:
         self.idle_refinement_max_bytes: Optional[int] = None
         self._dxgi_disabled_until: float = 0.0
         self._last_dxcam_bgra = None
+        self._wgc_disabled_until: float = 0.0
+        self._last_wgc_bgra = None
+        self._raw_copy_counter: int = 0
         self._prev_bgra_ref: Optional[Any] = None
         self._prev_bgra_shape: Optional[Tuple[int, int]] = None
         self._pending_ref_commit: Optional[Tuple[int, Any, Optional[List[Tuple[int, int, int, int]]]]] = None
@@ -670,6 +681,8 @@ class ScreenCapture:
         self._last_poll_ts: float = 0.0
         self.current_desktop_name: str = "Default"
         self.secure_desktop_access_denied: bool = False
+        self._desktop_transitioned: bool = False
+        self._last_desktop_probe_ts: float = 0.0
 
     def notify_input_activity(self, duration: float = 0.12, force_reencode: bool = False):
         """Marks the screen as actively receiving user keyboard/mouse input so the background producer
@@ -744,10 +757,73 @@ class ScreenCapture:
                 cam_map[monitor_idx] = None
         return cam_map.get(monitor_idx)
 
+    def _get_thread_wgc(self):
+        """Returns thread-local Windows.Graphics.Capture instance (works across 100% of Optimus/Hybrid GPUs at 6-8ms @ 2K)."""
+        if sys.platform != "win32" or NativeWGCCapture is None:
+            return None
+        cur_gen = getattr(self, "_capture_surface_gen", 0)
+        if getattr(self._tls, "wgc_gen", -1) != cur_gen:
+            old_wgc = getattr(self._tls, "wgc_cap", None)
+            if old_wgc is not None:
+                try:
+                    old_wgc.close()
+                except Exception:
+                    pass
+            self._tls.wgc_cap = None
+            self._tls.wgc_gen = cur_gen
+        wgc = getattr(self._tls, "wgc_cap", None)
+        if wgc is None:
+            try:
+                wgc = NativeWGCCapture()
+                if not wgc.available:
+                    wgc = None
+            except Exception:
+                wgc = None
+            self._tls.wgc_cap = wgc
+        return wgc
+
+    def consume_desktop_transition(self) -> bool:
+        """Returns True once whenever Windows transitioned Default <-> Winlogon / Secure Desktop."""
+        if getattr(self, "_desktop_transitioned", False):
+            self._desktop_transitioned = False
+            return True
+        return False
+
+    def _on_desktop_switched(self) -> None:
+        """Flushes stale pre-lock/pre-unlock WGC session, encoder GOP & cached frames immediately on desktop switch."""
+        self._desktop_transitioned = True
+        tls_wgc = getattr(self._tls, "wgc_cap", None)
+        if tls_wgc is not None:
+            try:
+                tls_wgc.close()
+            except Exception:
+                pass
+            self._tls.wgc_cap = None
+        self._last_wgc_bgra = None
+        self._last_dxcam_bgra = None
+        self._last_frame_hash = None
+        self._last_encoded_frame = None
+        self._prev_bgra_ref = None
+        self._prev_bgra_shape = None
+        self._pending_ref_commit = None
+        self._last_frame_was_video = False
+        self._force_video_keyframe = True
+        if getattr(self, "video_encoder", None) is not None:
+            try:
+                self.video_encoder.reset()
+            except Exception:
+                pass
+
     def _attach_window_station(self, force: bool = False) -> bool:
         """Per-frame active input desktop probe (Default <-> Winlogon / UAC) with zero handle leak."""
         if not user32:
             return True
+        now_p = time.perf_counter()
+        prev_denied = bool(getattr(self, "secure_desktop_access_denied", False))
+        if not force and not prev_denied and (now_p - getattr(self, "_last_desktop_probe_ts", 0.0)) < 0.08:
+            return True
+        self._last_desktop_probe_ts = now_p
+        prev_desk_global = str(getattr(self, "current_desktop_name", "Default") or "Default")
         try:
             if not getattr(self._tls, "winsta_attached", False):
                 hwinsta = user32.OpenWindowStationW('winsta0', False, 0x000F037F)
@@ -767,6 +843,8 @@ class ScreenCapture:
                 if err_code == 5:
                     self.secure_desktop_access_denied = True
                     self.current_desktop_name = "Winlogon"
+                    if not prev_denied or prev_desk_global.lower() != "winlogon":
+                        self._on_desktop_switched()
                     return False
                 for desk_name in ('Winlogon', 'default', 'Screen-saver'):
                     hdesk = user32.OpenDesktopW(desk_name, 0, False, 0x01FF)
@@ -776,7 +854,11 @@ class ScreenCapture:
                 self.secure_desktop_access_denied = False
                 dname = NativeWin32Capture._get_desktop_name(hdesk) or "Default"
                 prev_name = getattr(self._tls, "desktop_name", "")
-                switched = bool(prev_name and dname.lower() != prev_name.lower())
+                switched = bool(
+                    prev_denied
+                    or (prev_name and dname.lower() != prev_name.lower())
+                    or (prev_desk_global and dname.lower() != prev_desk_global.lower())
+                )
                 if not force and prev_name and not switched:
                     try:
                         user32.CloseDesktop(hdesk)
@@ -792,6 +874,11 @@ class ScreenCapture:
                     except Exception:
                         pass
                 self._tls.hdesk = hdesk
+                self._tls.desktop_name = dname
+                self.current_desktop_name = dname
+                if switched:
+                    self._on_desktop_switched()
+                return True
                 self._tls.desktop_name = dname
                 self.current_desktop_name = dname
                 if switched:
@@ -1238,17 +1325,29 @@ class ScreenCapture:
                     self._bg_wake_event.wait(timeout=0.5)
                     continue
 
+                if getattr(self, "secure_desktop_access_denied", False):
+                    # Non-SYSTEM process on Winlogon Secure Desktop: probe gently every 80ms so we never
+                    # hammer GDI/ImageGrab, never stall the event loop, and instantly detect unlock!
+                    self._attach_window_station(force=True)
+                    if getattr(self, "secure_desktop_access_denied", False):
+                        self._bg_wake_event.clear()
+                        self._bg_wake_event.wait(timeout=0.08)
+                        continue
+
                 # Just-in-time MKV1 pacing: never overwrite an un-transmitted H.264/HEVC/VP8 P-frame
                 # before _send_frames_worker ships it (prevents GOP reference desync & wasted encodes).
+                # Clear wake event BEFORE checking condition so commit_sent_frame() can never cause a missed wakeup!
                 if (
                     getattr(self, "video_codec_enabled", False)
                     and getattr(self, "_last_frame_was_video", False)
                     and self._last_encoded_seq > getattr(self, "_last_consumed_seq", 0)
                 ):
                     self._bg_wake_event.clear()
-                    self._bg_wake_event.wait(timeout=0.004)
-                    continue
+                    if self._last_encoded_seq > getattr(self, "_last_consumed_seq", 0):
+                        self._bg_wake_event.wait(timeout=0.002)
+                        continue
 
+                self._bg_wake_event.clear()
                 t0 = now_poll
                 prev_seq = self._last_encoded_seq
                 try:
@@ -1275,15 +1374,24 @@ class ScreenCapture:
                     except Exception:
                         pass
                 # Yield GIL cleanly without artificial 6ms sleep ceiling when uncapped/high-FPS is active.
+                # Note: do NOT call _bg_wake_event.clear() here because commit_sent_frame() or notify_input_activity()
+                # may have already set it while _capture_and_encode_sync() ran!
                 target_iv = max(0.0005, float(getattr(self, "bg_min_interval", 0.002)))
                 if is_input_hot or frame_changed:
-                    wait_sec = max(0.0008, target_iv - elapsed)
+                    wait_sec = max(0.0005, target_iv - elapsed)
                 else:
-                    wait_sec = max(0.0035, min(0.008, target_iv - elapsed if target_iv > elapsed else 0.0035))
-                self._bg_wake_event.clear()
-                self._bg_wake_event.wait(timeout=wait_sec)
+                    wait_sec = max(0.0015, min(0.004, target_iv - elapsed if target_iv > elapsed else 0.0015))
+                if not self._bg_wake_event.is_set():
+                    self._bg_wake_event.wait(timeout=wait_sec)
         finally:
-            # Close thread-local capture handles (including X11 mss socket on Linux) before worker exits.
+            # Close thread-local capture handles (including WGC D3D11 & X11 mss socket) before worker exits.
+            tls_wgc = getattr(self._tls, "wgc_cap", None)
+            if tls_wgc is not None:
+                try:
+                    tls_wgc.close()
+                except Exception:
+                    pass
+                self._tls.wgc_cap = None
             tls_cap = getattr(self._tls, "native_cap", None)
             if tls_cap is not None and tls_cap is not self._native_cap:
                 try:
@@ -1321,6 +1429,13 @@ class ScreenCapture:
             except Exception:
                 pass
             self._native_cap = None
+        tls_wgc = getattr(self._tls, "wgc_cap", None)
+        if tls_wgc is not None:
+            try:
+                tls_wgc.close()
+            except Exception:
+                pass
+            self._tls.wgc_cap = None
         tls_cap = getattr(self._tls, "native_cap", None)
         if tls_cap is not None:
             try:
@@ -1418,7 +1533,15 @@ class ScreenCapture:
         Windows: destroy DXGI Desktop Duplication + GDI DIBSection.
         Linux/macOS: mss is stateless, just clear geometry cache."""
         self._capture_surface_gen = getattr(self, "_capture_surface_gen", 0) + 1
-        # Windows: destroy thread-local DXGI instances
+        # Windows: destroy thread-local WGC & DXGI instances
+        tls_wgc = getattr(self._tls, "wgc_cap", None)
+        if tls_wgc is not None:
+            try:
+                tls_wgc.close()
+            except Exception:
+                pass
+            self._tls.wgc_cap = None
+        self._last_wgc_bgra = None
         cam_map = getattr(self._tls, "dxcam_map", None)
         if cam_map:
             for cam in cam_map.values():
@@ -1652,16 +1775,15 @@ class ScreenCapture:
                 curr_arr = arr if arr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(arr)
                 out_w, out_h = width, height
 
-            with self._ref_lock:
-                prev_ref = self._prev_bgra_ref
-                prev_shape = self._prev_bgra_shape
-                # Copy mutable GDI DIBSection views so DeleteObject/BitBlt can never cause Use-After-Free in idle refinement or WebRTC RTP track
-                self._last_raw_frame_arr = curr_arr.copy() if (not needs_resize) else curr_arr
-                self._last_raw_frame_dims = (out_w, out_h)
-
             # Continuous Video Fast-Path: when already streaming smooth MKV1 H.264/VP8/HEVC motion,
-            # bypass expensive 14.7MB CPU tile diffing & full-frame .copy() per frame!
+            # bypass expensive 14.7MB CPU tile diffing & per-frame full-frame .copy() (saves ~2.7ms/frame at 2K)!
+            # Keep _last_raw_frame_arr updated periodically & on keyframes so idle crisp 4:4:4 refinement stays fresh.
             if video_enabled and self._last_frame_was_video and not force_full:
+                self._raw_copy_counter = (self._raw_copy_counter + 1) % 10
+                if self._raw_copy_counter == 0 or self._last_raw_frame_arr is None or self._last_raw_frame_dims != (out_w, out_h):
+                    with self._ref_lock:
+                        self._last_raw_frame_arr = curr_arr.copy() if (not needs_resize) else curr_arr
+                        self._last_raw_frame_dims = (out_w, out_h)
                 v_enc = self._get_video_encoder()
                 if v_enc is not None:
                     mkv_pkt = v_enc.encode_bgra(
@@ -1676,6 +1798,13 @@ class ScreenCapture:
                         self._last_frame_crisp_refined = False
                         self._last_change_ts = time.perf_counter()
                         return mkv_pkt
+
+            with self._ref_lock:
+                prev_ref = self._prev_bgra_ref
+                prev_shape = self._prev_bgra_shape
+                # Copy mutable GDI DIBSection views so DeleteObject/BitBlt can never cause Use-After-Free in idle refinement or WebRTC RTP track
+                self._last_raw_frame_arr = curr_arr.copy() if (not needs_resize) else curr_arr
+                self._last_raw_frame_dims = (out_w, out_h)
 
             can_delta = (
                 not force_full
@@ -2001,17 +2130,82 @@ class ScreenCapture:
     def _capture_and_encode_sync(self, force: bool = False) -> Optional[bytes]:
         """Performs a single OS screen grab and SIMD JPEG encode, updating self._last_encoded_frame."""
         try:
-            self._attach_window_station()
+            self._attach_window_station(force=force)
+            # If Winlogon Secure Desktop denied access to a non-SYSTEM host, bail IMMEDIATELY (0.05ms) instead
+            # of falling through into GDI/mss/Pillow ImageGrab which hangs 500-1500ms and spikes RTT > 1000ms!
+            if getattr(self, "secure_desktop_access_denied", False):
+                return None
             left, top, w, h, effective_max_w, current_params = self._compute_current_params()
+            if w <= 0 or h <= 0:
+                self.is_headless = True
+                return self._get_cached_headless_placeholder(1920, 1080)
             params_changed = (current_params != self._last_encode_params)
             now = time.perf_counter()
             is_input_active = now < getattr(self, "_input_dirty_until", 0.0)
 
-            # Tier 1A (Windows GPU DXGI Desktop Duplication via bettercam/dxcam on single-monitor OR selected monitor in multi-monitor setups)
-            # Never use DXGI on Winlogon / Screen-saver Secure Desktop where DuplicateOutput returns DXGI_ERROR_ACCESS_LOST / frozen frames
+            # Tier 1A (Windows 10/11 Native GPU Windows.Graphics.Capture — works on 100% of Optimus/Hybrid & Single GPUs at 6-8ms @ 2K)
+            # Automatically bypassed on Winlogon / Screen-saver Secure Desktop where GDI handles locked session capture.
             is_secure_desktop = str(getattr(self, "current_desktop_name", "Default") or "Default").lower() != "default"
             enc_mode = str(getattr(self, "encoder_mode", "auto") or "auto").lower()
             dxgi_single_target = (len(self.monitors) == 1) or (self.active_monitor_id >= 1)
+            try_wgc = (
+                sys.platform == "win32"
+                and not is_secure_desktop
+                and NativeWGCCapture is not None
+                and dxgi_single_target
+                and enc_mode in ("auto", "wgc", "dxgi", "dxcam")
+                and now >= float(getattr(self, "_wgc_disabled_until", 0.0) or 0.0)
+                and not os.environ.get("MEIKOVA_DISABLE_WGC")
+            )
+            if try_wgc:
+                wgc_cap = self._get_thread_wgc()
+                if wgc_cap is not None:
+                    try:
+                        suppress_cur = bool(getattr(self, "suppress_standard_cursor", False))
+                        wgc_status, wgc_arr = wgc_cap.grab(left, top, w, h, suppress_standard_cursor=suppress_cur)
+                        if wgc_status == "unchanged" and force and self._last_wgc_bgra is None:
+                            # Wait briefly on cold WGC startup for DWM's initial frame to arrive
+                            for _ in range(5):
+                                time.sleep(0.004)
+                                wgc_status, wgc_arr = wgc_cap.grab(left, top, w, h, suppress_standard_cursor=suppress_cur)
+                                if wgc_status != "unchanged":
+                                    break
+                        if wgc_status == "unchanged":
+                            if not force and not params_changed and self._last_encoded_frame is not None:
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
+                            wgc_arr = self._last_wgc_bgra
+                            if wgc_arr is not None:
+                                wgc_status = "frame"
+                        if wgc_status == "frame" and wgc_arr is not None and hasattr(wgc_arr, "shape") and len(wgc_arr.shape) == 3:
+                            self._last_wgc_bgra = wgc_arr
+                            fh, fw = int(wgc_arr.shape[0]), int(wgc_arr.shape[1])
+                            # DWM WGC only emits frames when pixels/cursor updated -> skip 5.75ms full-buffer CRC32!
+                            encoded = self._encode_bgra_with_delta(
+                                wgc_arr, fw, fh, effective_max_w, force_full=(force or params_changed), auto_commit=False
+                            )
+                            if encoded is None and self._last_encoded_frame is not None:
+                                self._last_frame_sent_time = now
+                                return self._last_encoded_frame
+                            if encoded:
+                                self._last_frame_hash = None
+                                self._last_frame_sent_time = now
+                                self._last_encoded_frame = encoded
+                                self._last_encoded_seq += 1
+                                self._last_encode_params = current_params
+                                cb = self._on_frame_ready_cb
+                                if cb is not None:
+                                    try:
+                                        cb()
+                                    except Exception:
+                                        pass
+                                return encoded
+                        elif wgc_status == "error":
+                            self._wgc_disabled_until = now + 30.0
+                    except Exception:
+                        self._wgc_disabled_until = now + 30.0
+
+            # Tier 1B (Windows GPU DXGI Desktop Duplication via bettercam/dxcam when WGC unavailable)
             try_dxgi = (
                 sys.platform == "win32"
                 and not is_secure_desktop

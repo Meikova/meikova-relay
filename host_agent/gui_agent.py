@@ -1,3 +1,5 @@
+import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import secrets
 
 def generate_secure_room_id() -> str:
@@ -48,7 +50,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.13.0"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -2132,6 +2134,12 @@ class HostApi:
                 json.dump(self._config, f, indent=2)
         except Exception:
             pass
+        if sys.platform == "win32" and is_current_user_admin():
+            try:
+                from host_agent.deployment_manager import sync_config_to_program_data
+                sync_config_to_program_data(self._config_path)
+            except Exception:
+                pass
 
     def start_service(self):
         with self._service_lock:
@@ -2153,6 +2161,40 @@ class HostApi:
         self._config["device_name"] = device_name
         self._config["perm_pin"] = perm_pin
         self._save_config()
+
+        # On Windows, if running elevated as Admin (not yet SYSTEM), automatically delegate the live relay
+        # session to LocalSystem Windows Service (Session-1 NT AUTHORITY\SYSTEM worker) so Lock Screen,
+        # UAC Secure Desktop, and SendSAS work 100% without ever being superseded by a user-level GUI process!
+        if (
+            sys.platform == "win32"
+            and "unittest" not in sys.modules
+            and os.environ.get("MEIKOVA_TEST_MODE") != "1"
+        ):
+            try:
+                try:
+                    from host_agent.windows_service import is_running_as_system, read_system_worker_state
+                except ImportError:
+                    from windows_service import is_running_as_system, read_system_worker_state
+                if not is_running_as_system():
+                    worker_st = read_system_worker_state()
+                    if worker_st is None and is_current_user_admin():
+                        # Running as Administrator -> install/start LocalSystem Service automatically!
+                        ok_adm, msg_adm = install_admin_tier(self._config_path)
+                        if ok_adm:
+                            for _ in range(15):
+                                worker_st = read_system_worker_state()
+                                if worker_st is not None:
+                                    break
+                                time.sleep(0.25)
+                    if worker_st is not None:
+                        self._log(
+                            f"[SYSTEM] Dich vu Windows Service (LocalSystem, PID={worker_st.get('pid')}) "
+                            f"dang phuc vu Room {room_id} voi full quyen Man hinh khoa & UAC."
+                        )
+                        self._on_service_status("ready")
+                        return
+            except Exception as _sys_err:
+                logger.debug("[GUI] SYSTEM worker handoff check skipped: %s", _sys_err)
 
         if self._config.get("keep_awake"):
             PowerManager.prevent_sleep(True)
@@ -2401,24 +2443,46 @@ class HostApi:
             self._on_client_disconnected()
 
     def toggle_admin_elevation(self, is_on: bool) -> dict:
-        """Toggles Administrator privilege mode on the Host GUI (triggers UAC elevation on Windows if needed)."""
-        from host_agent.deployment_manager import elevate_and_execute, is_current_user_admin
+        """Toggles Administrator / LocalSystem Service privilege mode on the Host GUI."""
+        from host_agent.deployment_manager import elevate_and_execute, is_current_user_admin, install_admin_tier
         is_adm = is_current_user_admin()
         if is_on:
             if is_adm:
                 self._config["admin_elevated"] = True
+                self._config["service_mode"] = True
                 self._save_config()
-                msg = "Đã bật Cần gạt Quản trị viên (Quyền Administrator đang hoạt động)."
+                if sys.platform == "win32" and "unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1":
+                    # Stop local user-level host_service before handing room off to LocalSystem Windows Service
+                    if self._host_service is not None:
+                        try:
+                            self._host_service.stop()
+                        except Exception:
+                            pass
+                        self._host_service = None
+                    ok_svc, msg_svc = install_admin_tier(self._config_path)
+                    msg = msg_svc if ok_svc else f"Đã bật quyền Administrator (Service: {msg_svc})"
+                else:
+                    msg = "Đã bật Cần gạt Quản trị viên (Quyền Administrator đang hoạt động)."
                 self._log(msg)
                 return {"success": True, "is_admin": True, "message": msg}
             if sys.platform == "win32" and "unittest" not in sys.modules:
-                elevated = elevate_and_execute("--admin --restart")
+                # Elevate directly to --install-admin so LocalSystem Windows Service is installed for Lock Screen & UAC!
+                self._config["admin_elevated"] = True
+                self._config["service_mode"] = True
+                self._save_config()
+                elevated = elevate_and_execute("--install-admin")
                 if elevated:
-                    self._config["admin_elevated"] = True
-                    self._save_config()
-                    msg = "Đang khởi chạy lại với quyền Quản trị viên (UAC Admin)..."
+                    if self._host_service is not None:
+                        try:
+                            self._host_service.stop()
+                        except Exception:
+                            pass
+                        self._host_service = None
+                    msg = "Đang cài đặt & kích hoạt Windows System Service (LocalSystem) cho Màn hình khóa & UAC..."
                     self._log(msg)
                     return {"success": True, "is_admin": True, "message": msg}
+                self._config["admin_elevated"] = False
+                self._save_config()
                 msg = "Người dùng đã từ chối cấp quyền UAC Administrator."
                 self._log(msg)
                 return {"success": False, "is_admin": False, "message": msg}
@@ -3385,6 +3449,28 @@ def main():
             print("[INFO] Máy trạm đang dừng (offline).")
             sys.exit(0)
 
+    # One-shot deployment/service CLI commands MUST execute BEFORE SingleInstanceLock so an open GUI
+    # never blocks elevated --install-admin / --install-service / --uninstall-admin subprocesses!
+    if "--install-user" in sys.argv:
+        ok, msg = install_user_tier()
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--uninstall-user" in sys.argv:
+        ok, msg = uninstall_user_tier()
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--install-admin" in sys.argv or "--install-service" in sys.argv:
+        ok, msg = install_admin_tier(explicit_cfg_path)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--uninstall-admin" in sys.argv or "--uninstall-service" in sys.argv:
+        ok, msg = uninstall_admin_tier()
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
     # System-wide single instance check (Named Mutex / lockfile)
     # When relaunched via --updated, retry mutex acquisition briefly while old process exits cleanly
     global _single_instance_lock
@@ -3405,26 +3491,6 @@ def main():
             time.sleep(0.2)
         print("[INFO] Meikova Relay Host đã đang chạy. Đã kích hoạt mở cửa sổ quản lý.")
         sys.exit(0)
-
-    if "--install-user" in sys.argv:
-        ok, msg = install_user_tier()
-        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
-        sys.exit(0 if ok else 1)
-
-    if "--uninstall-user" in sys.argv:
-        ok, msg = uninstall_user_tier()
-        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
-        sys.exit(0 if ok else 1)
-
-    if "--install-admin" in sys.argv or "--install-service" in sys.argv:
-        ok, msg = install_admin_tier()
-        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
-        sys.exit(0 if ok else 1)
-
-    if "--uninstall-admin" in sys.argv or "--uninstall-service" in sys.argv:
-        ok, msg = uninstall_admin_tier()
-        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
-        sys.exit(0 if ok else 1)
 
     autostart = "--autostart" in sys.argv
     if "--legacy-tk" in sys.argv or not HAS_WEBVIEW:

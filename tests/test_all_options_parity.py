@@ -390,6 +390,84 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("window.location.origin", server_js)
         self.assertIn("/api/download/meikova-relay-host", server_js)
 
+    def test_wgc_capture_and_60fps_wan_pipeline_optimizations(self):
+        """Verifies pure-ctypes Windows.Graphics.Capture, reusable YUV frame, VBV options,
+        MKV1 ordered queue preservation, and 35ms-WAN BDP >= 4 for sustained 60+ FPS."""
+        from host_agent.wgc_capture import NativeWGCCapture
+        from host_agent.host_service import HostService
+        from host_agent.video_encoder import AdaptiveVideoEncoder
+
+        # 1. NativeWGCCapture instantiates and closes cleanly on all OSes
+        wgc = NativeWGCCapture()
+        wgc.close()
+
+        # 2. 35ms WAN RTT BDP target window >= 4 so 60 FPS is never choked by cwnd=3
+        svc = HostService("wss://meikova-relay.onrender.com", "RD-WGC60", "123456")
+        try:
+            svc._client_is_lan = False
+            svc._base_rtt_ms = 35.0
+            svc.last_rtt_ms = 35.0
+            svc.frame_interval = 1.0 / 60.0
+            bdp = svc._compute_bdp_target_window()
+            self.assertGreaterEqual(bdp, 4)
+            self.assertLessEqual(bdp, 8)
+        finally:
+            svc.stop()
+
+        # 3. VideoEncoder uses ctx.options maxrate/bufsize (no broken ctx.rc_max_rate attr) & reusable frame cache
+        enc_src = (REPO_ROOT / "host_agent/video_encoder.py").read_text(encoding="utf-8")
+        self.assertNotIn("ctx.rc_max_rate", enc_src)
+        self.assertIn("_fill_yuv_frame_locked", enc_src)
+        self.assertIn('"maxrate": maxrate_k', enc_src)
+        self.assertIn("host_agent.wgc_capture", (REPO_ROOT / "scripts/build.py").read_text(encoding="utf-8"))
+
+    def test_winlogon_system_handoff_virtual_display_unlock_and_lock_transition(self):
+        """Regression guard for:
+        1. --install-admin runs BEFORE SingleInstanceLock & GUI delegates Admin -> LocalSystem Service
+        2. Virtual Display uses VirtualDrivers x64 Driver.Only.zip + SetupAPI device node + ES_AWAYMODE_REQUIRED
+        3. Unlock PIN runs probe on _WIN32_INPUT_WORKER, releases BlockInput, sets VkKeyScanW c_short, gates SendSAS on DisableCAD
+        4. Lock/Unlock desktop_switched flushes Host, Relay, and Web Client pipelines with zero stale replay or RTT > 1000ms."""
+        from host_agent.virtual_display import IDDCX_DRIVER_URL, _parse_inf_hardware_id
+        from host_agent.screen_capture import ScreenCapture
+
+        # 1. --install-admin must appear BEFORE SingleInstanceLock in gui_agent.py
+        gui_src = (REPO_ROOT / "host_agent/gui_agent.py").read_text(encoding="utf-8")
+        idx_install = gui_src.index('if "--install-admin" in sys.argv')
+        idx_mutex = gui_src.index('SingleInstanceLock("MeikovaRelayHost_AppMutex")')
+        self.assertLess(idx_install, idx_mutex, "--install-admin must execute before SingleInstanceLock")
+        self.assertIn("read_system_worker_state", gui_src)
+
+        # 2. Virtual Display URL points to VirtualDrivers Driver.Only.zip & Away Mode keeps PC online when monitor turns off
+        self.assertIn("VirtualDrivers/Virtual-Display-Driver", IDDCX_DRIVER_URL)
+        self.assertTrue(IDDCX_DRIVER_URL.endswith(".zip"))
+        vdd_src = (REPO_ROOT / "host_agent/virtual_display.py").read_text(encoding="utf-8")
+        self.assertIn("UpdateDriverForPlugAndPlayDevicesW", vdd_src)
+        win_eng_src = (REPO_ROOT / "host_agent/engines/windows_engine.py").read_text(encoding="utf-8")
+        self.assertIn("ES_AWAYMODE_REQUIRED", win_eng_src)
+
+        # 3. Unlock PIN thread safety, c_short VkKeyScanW, BlockInput fail-safe & DisableCAD gate
+        inj_src = (REPO_ROOT / "host_agent/input_injector.py").read_text(encoding="utf-8")
+        self.assertIn("_WIN32_INPUT_WORKER.submit(_WIN32_INPUT_WORKER._sync_input_desktop", inj_src)
+        self.assertIn("user32.VkKeyScanW.restype = ctypes.c_short", inj_src)
+        self.assertIn("_is_cad_required_policy", inj_src)
+        self.assertIn("ALREADY_UNLOCKED", inj_src)
+
+        # 4. Desktop transition flush on Host, Relay Server, and Web Client
+        cap = ScreenCapture(quality=70)
+        try:
+            cap._on_desktop_switched()
+            self.assertTrue(cap.consume_desktop_transition())
+            self.assertFalse(cap.consume_desktop_transition())
+        finally:
+            cap.close()
+        host_src = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        app_src = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        self.assertIn("consume_desktop_transition", host_src)
+        self.assertIn('"type": "desktop_switched"', host_src)
+        self.assertIn("type === 'desktop_switched'", server_src)
+        self.assertIn("msg.type === 'desktop_switched'", app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

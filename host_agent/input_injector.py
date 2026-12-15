@@ -97,6 +97,9 @@ if user32:
     if SendInput:
         SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         SendInput.restype = wintypes.UINT
+    if hasattr(user32, 'VkKeyScanW'):
+        user32.VkKeyScanW.argtypes = [wintypes.WCHAR]
+        user32.VkKeyScanW.restype = ctypes.c_short
 else:
     SendInput = None
     INPUT = None
@@ -794,49 +797,95 @@ class InputInjector:
     def _type_credential_char(cls, ch: str) -> None:
         """Types an ASCII character via hardware VkKeyScanW + scancode (reliable on Windows Hello PIN / LogonUI),
         falling back to KEYEVENTF_UNICODE for non-ASCII / unmapped symbols."""
-        if user32 is not None and ord(ch) < 128:
+        if user32 is not None and len(ch) == 1 and ord(ch) < 128:
             try:
-                vk_res = int(user32.VkKeyScanW(ctypes.c_wchar(ch)))
-                if vk_res != -1:
+                vk_res = int(user32.VkKeyScanW(ch))
+                if vk_res != -1 and (vk_res & 0xFFFF) != 0xFFFF:
                     vk = vk_res & 0xFF
                     shift_state = (vk_res >> 8) & 0xFF
                     need_shift = bool(shift_state & 1)
-                    if not (shift_state & 6):  # No Ctrl/AltGR required
+                    if vk != 0 and vk != 0xFF and not (shift_state & 6):  # No Ctrl/AltGR required
                         if need_shift:
                             cls.key_down(0x10)
-                        cls.key_down(vk)
-                        time.sleep(0.012)
-                        cls.key_up(vk)
-                        if need_shift:
-                            cls.key_up(0x10)
+                        try:
+                            cls.key_down(vk)
+                            time.sleep(0.015)
+                            cls.key_up(vk)
+                        finally:
+                            if need_shift:
+                                cls.key_up(0x10)
                         return
             except Exception:
                 pass
         cls.type_unicode(ch)
 
     @classmethod
+    def _is_cad_required_policy(cls) -> bool:
+        """Returns True ONLY when Windows explicitly requires Ctrl+Alt+Del before sign-in (DisableCAD == 0)."""
+        if sys.platform != "win32":
+            return False
+        try:
+            import winreg
+            for key_path in (
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            ):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ) as k:
+                        val, _ = winreg.QueryValueEx(k, "DisableCAD")
+                        return int(val) == 0
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
+
+    @classmethod
     def probe_winlogon_access(cls) -> Tuple[bool, str]:
-        """Checks whether the active Win32 input desktop is accessible to this process."""
+        """Checks whether the active Win32 input desktop is accessible to the dedicated input worker thread."""
         if sys.platform != "win32" or not user32:
             return True, "OK"
-        ok, dname, err = _WIN32_INPUT_WORKER._sync_input_desktop()
+        # MUST execute on _WIN32_INPUT_WORKER's own thread (never mutate SetThreadDesktop from caller thread!)
+        res = _WIN32_INPUT_WORKER.submit(_WIN32_INPUT_WORKER._sync_input_desktop, wait=True, timeout=0.5)
+        if not isinstance(res, tuple) or len(res) != 3:
+            return False, "WINLOGON_PROBE_TIMEOUT"
+        ok, dname, err = res
         if not ok and err == 5:
             return False, "WINLOGON_SYSTEM_REQUIRED"
-        return True, dname or "Default"
+        return bool(ok), dname or "Default"
 
     @classmethod
     def unlock_workstation_with_status(cls, password: str) -> Tuple[bool, str]:
-        """Wakes display, signals Session-0 SAS, dismisses LockApp curtain on Winlogon,
-        and types Windows Hello PIN / password via hardware scancodes + Enter."""
+        """Safely wakes display, dismisses LockApp curtain on Winlogon (without triggering Security Options popups
+        or freezing host inputs), and types Windows Hello PIN / password via hardware scancodes."""
         if os.environ.get("MEIKOVA_TEST_MODE") == "1" or "unittest" in sys.modules:
             return True, "OK"
         if not user32:
             return False, "UNSUPPORTED_PLATFORM"
         try:
-            accessible, reason = cls.probe_winlogon_access()
+            # 0. Fail-safe: guarantee OS BlockInput & stuck modifiers are cleared so Host can NEVER freeze!
+            try:
+                if hasattr(user32, "BlockInput"):
+                    user32.BlockInput(ctypes.c_bool(False))
+            except Exception:
+                pass
+            try:
+                from host_agent.privacy_curtain import privacy_curtain
+                if privacy_curtain.is_input_blocked:
+                    privacy_curtain.set_input_blocked(False)
+            except Exception:
+                pass
+
+            accessible, desktop_name = cls.probe_winlogon_access()
             if not accessible:
-                logger.warning("[InputInjector] Cannot unlock Winlogon desktop: %s", reason)
-                return False, reason
+                logger.warning("[InputInjector] Cannot unlock Winlogon desktop: %s", desktop_name)
+                return False, desktop_name
+
+            # Never fire SAS or type the user's PIN if workstation is already unlocked on Default desktop!
+            if str(desktop_name or "").strip().lower() == "default":
+                return True, "ALREADY_UNLOCKED"
+
+            cls.unstick_all_inputs()
 
             # 1. Wake sleeping monitor & keep display active
             try:
@@ -846,43 +895,57 @@ class InputInjector:
             cls.mouse_move_relative(2, 0)
             cls.mouse_move_relative(-2, 0)
 
-            # 2. Ensure SoftwareSASGeneration policy & fire SAS via Session-0 inherited event or sas.dll
-            if cls.is_admin():
-                cls.configure_software_sas()
-            try:
+            # 2. Fire SendSAS ONCE and ONLY if machine policy actually requires Ctrl+Alt+Del (DisableCAD=0).
+            # Firing SendSAS unconditionally on Windows 10/11 consumer/Pro PCs triggers Security Options / popups!
+            if cls._is_cad_required_policy():
+                if cls.is_admin():
+                    cls.configure_software_sas()
+                sent_sas = False
                 try:
-                    from .windows_service import signal_sas_event
-                except (ImportError, ValueError):
-                    from windows_service import signal_sas_event
-                signal_sas_event()
-            except Exception:
-                pass
-            try:
-                sas_dll = ctypes.windll.LoadLibrary("sas.dll")
-                if hasattr(sas_dll, "SendSAS"):
-                    sas_dll.SendSAS.argtypes = [ctypes.c_bool]
-                    sas_dll.SendSAS(False)
-            except Exception:
-                pass
+                    try:
+                        from .windows_service import signal_sas_event
+                    except (ImportError, ValueError):
+                        from windows_service import signal_sas_event
+                    sent_sas = bool(signal_sas_event())
+                except Exception:
+                    sent_sas = False
+                if not sent_sas:
+                    try:
+                        sas_dll = ctypes.windll.LoadLibrary("sas.dll")
+                        if hasattr(sas_dll, "SendSAS"):
+                            sas_dll.SendSAS.argtypes = [ctypes.c_bool]
+                            sas_dll.SendSAS(False)
+                    except Exception:
+                        pass
+                time.sleep(0.35)
 
-            # 3. Always dismiss Windows 10/11 LockApp clock screen on Winlogon (SendSAS returns void and may not dismiss LockApp)
+            # 3. Dismiss Windows 10/11 LockApp clock curtain cleanly with Space
             time.sleep(0.15)
             cls.key_down(0x20)  # Space
             time.sleep(0.04)
             cls.key_up(0x20)
-            time.sleep(0.35)
+            time.sleep(0.45)
+
+            # Re-verify we are still on Winlogon before injecting credentials (prevents typing PIN into desktop apps!)
+            still_ok, cur_desk = cls.probe_winlogon_access()
+            if not still_ok:
+                return False, cur_desk
+            if str(cur_desk or "").strip().lower() == "default":
+                return True, "OK"
 
             # 4. Inject password / Windows Hello PIN using hardware scancodes on Winlogon desktop
-            if password:
-                for ch in str(password):
-                    if ch in ("\r", "\n"):
-                        continue
+            clean_pwd = "".join(c for c in str(password or "") if c not in ("\r", "\n"))
+            if clean_pwd:
+                for ch in clean_pwd:
                     cls._type_credential_char(ch)
-                    time.sleep(0.015)
-                time.sleep(0.12)
-            cls.key_down(0x0D)  # Enter
-            time.sleep(0.05)
-            cls.key_up(0x0D)
+                    time.sleep(0.025)
+                time.sleep(0.15)
+                # Confirm still on Winlogon before pressing Enter (Windows Hello PIN often auto-submits on last digit!)
+                still_ok2, cur_desk2 = cls.probe_winlogon_access()
+                if still_ok2 and str(cur_desk2 or "").strip().lower() != "default":
+                    cls.key_down(0x0D)  # Enter
+                    time.sleep(0.05)
+                    cls.key_up(0x0D)
             return True, "OK"
         except Exception as e:
             logger.error(f"Error during unlock_workstation: {e}")

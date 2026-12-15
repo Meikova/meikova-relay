@@ -543,14 +543,30 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
     try:
         admin_dir = get_admin_install_dir()
         src_cfg = source_config_path or (get_user_install_dir() / "config.json")
+        # Stop existing LocalSystem service FIRST so ProgramData binary isn't file-locked during update
+        if is_windows_service_installed():
+            manage_windows_service("stop")
+            import time as _time
+            for _ in range(25):
+                q = subprocess.run(
+                    ["sc.exe", "query", SERVICE_NAME],
+                    capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW
+                )
+                if "STOPPED" in (q.stdout or "").upper():
+                    break
+                _time.sleep(0.2)
+
         exe_path = copy_exe_to_dir(admin_dir, src_cfg, overwrite_config=True)
         sync_config_to_program_data(src_cfg)
 
         # Install/upgrade and start Windows Service (LocalSystem -> Session 1 SYSTEM worker)
         ok, msg = manage_windows_service("install", start_type="auto")
         if ok:
-            manage_windows_service("stop")
-            manage_windows_service("start")
+            started, start_msg = manage_windows_service("start")
+            if not started and "1056" not in (start_msg or ""):
+                import time as _time
+                _time.sleep(0.8)
+                manage_windows_service("start")
             # Also register machine-wide highest task
             setup_task_scheduler_autostart(enable=True)
             return True, "Cài đặt Quản trị viên thành công! Windows Service 24/7 (LocalSystem) đang hoạt động."

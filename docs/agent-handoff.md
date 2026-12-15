@@ -243,3 +243,44 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `py_compile` on all 6 modified Python files -> **Exit Code 0**
   - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 340 tests — OK (skipped=1)**, **Exit Code 0**
 - **Release:** Bumped to `v1.12.0`, rebuilt `relay-server/agent-package.zip`, tagged `v1.12.0`, pushed `origin main` and `origin v1.12.0` with `[build] [release]`.
+
+
+---
+
+## 14. Breaking the 30 FPS Hybrid-GPU Ceiling (60+ FPS Native 2K @ 35ms WAN RTT)
+- **Root Causes Measured on Real 2560x1440 @ 144Hz Optimus Laptop (AMD Radeon iGPU + NVIDIA GTX 1650 Ti dGPU):**
+  1. **Hybrid-GPU DXGI Rejection -> 39ms GDI Fallback:** On Optimus/Hybrid laptops, `IDXGIOutput1::DuplicateOutput` fails with `DXGI_ERROR_UNSUPPORTED (0x887A0004)`, forcing fallback to Win32 GDI `BitBlt` which measured **38.96ms/frame** (min 23.4ms, max 58.2ms) + **5.75ms** full-buffer CRC32 + **2.67ms** redundant 14.7MB `.copy()` + **10.95ms** NVENC = **58.3ms/frame (17–30 FPS hard cap)**.
+  2. **Pure-`ctypes` Windows.Graphics.Capture (`host_agent/wgc_capture.py`):** Added zero-dependency WinRT `NativeWGCCapture` (`CreateForMonitor` + `CreateFreeThreaded` + `IsBorderRequired=False` + dynamic `IsCursorCaptureEnabled` + live `ContentSize` `Recreate` + pool drain to newest frame + double-buffered BGRA output). Measured **6.58ms avg (min 4.64ms)** at **2560x1440** (**~6x faster** than GDI) and **0.02ms** on static frames (event-driven by DWM, eliminating 5.75ms CRC32 on changed frames).
+  3. **Zero-Copy Active Video & Encoder VBV Fix (`host_agent/screen_capture.py`, `host_agent/video_encoder.py`):** Removed per-frame 14.7MB `.copy()` during continuous `MKV1` motion; fixed silent `AttributeError: ctx.rc_max_rate` by passing `maxrate`/`bufsize` via `ctx.options`; tuned `h264_nvenc` to `preset="p2"` ULL (without `spatial-aq=1` overhead) and `libx264` to `ultrafast` at `>=1080p`; cached reusable `av.VideoFrame` + numpy plane views. Total measured **2560x1440 WGC + NVENC = 16.74ms avg (min 13.95ms -> 59.7+ FPS native 2K 1:1)**.
+  4. **Pacing, Queue Coalescing & 35ms-WAN BDP (`host_agent/host_service.py`, `web-client/js/app.js`):** Fixed `_bg_capture_loop` missed-wakeup race; increased `frame_queue` from `maxsize=1` to `4` and stopped coalescing/dropping ordered `MKV1` P-frames (eliminating spurious IDR keyframe stutter storms); widened `_stream_screen` hybrid-sleep margin to `2.5ms` with instant `_new_frame_event` wakeup on static-to-active transitions; tuned `_compute_bdp_target_window()` to `>= 4` on fast 35ms WAN; reduced Web Client `VideoFrame` direct-paint guard from `5.0ms` to `1.5ms`; registered `host_agent.wgc_capture` in `scripts/build.py` and defaulted `OPENBLAS_NUM_THREADS=1`.
+- **Verification:**
+  - `node --check relay-server/public/js/app.js` -> **Exit Code 0**
+  - `py_compile` on all modified Python modules -> **Exit Code 0**
+  - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 330 tests — OK (skipped=4)**, **Exit Code 0** (`relay-server/server.js` untouched; `test_all_options_parity` 16/16 PASS including `test_wgc_capture_and_60fps_wan_pipeline_optimizations`)
+- **Pending:** Ready for version bump & `[build] [release]` upon user confirmation.
+
+
+---
+
+## 15. Winlogon LocalSystem Handoff, Virtual Display Provisioning, Safe PIN Unlock & Lock-Screen Zero-Stale Flush
+- **Root Causes & Fixes:**
+  1. **Admin Running Still Asked for SYSTEM on Lock Screen (`host_agent/gui_agent.py`, `host_agent/deployment_manager.py`, `relay-server/server.js`):**
+     - `--install-admin` / `--install-service` previously ran AFTER `SingleInstanceLock`, causing elevated installers to exit silently whenever the GUI was already open. Moved all one-shot install/uninstall flags BEFORE `SingleInstanceLock`.
+     - `install_admin_tier()` now stops existing `MeikovaRelayService` and waits for `STOPPED` before copying `MeikovaRelayHost.exe` + `config.json` into `%ProgramData%\MeikovaRelayHost`, avoiding file-lock copy failures and `sc start` `ERROR_SERVICE_ALREADY_RUNNING`.
+     - `WebViewHostAPI.start_service()` and `toggle_admin_elevation(True)` now automatically install/start `MeikovaRelayService` (`LocalSystem` -> Session-1 `NT AUTHORITY\SYSTEM` worker) and hand off room ownership to the `SYSTEM` worker instead of superseding it with a user-level GUI session; `setup.bat` passes `--config "%TARGET_DIR%\config.json"` to `--install-admin`.
+  2. **Virtual Display Installer & Monitor-Off Immediate Offline (`host_agent/virtual_display.py`, `host_agent/engines/windows_engine.py`, `host_agent/host_service.py`, `host_agent/screen_capture.py`):**
+     - Replaced dead `Virtual-Display-Driver.zip` URL with live GitHub API resolver (`VirtualDrivers/Virtual-Display-Driver` -> `VirtualDisplayDriver-x64.Driver.Only.zip` / `ARM64`), silent `.cer` certificate import, `vdd_settings.xml` + `options.txt` generation, direct elevated `pnputil` (zero UAC popup), and real Root PnP Display device node creation (`nefconw.exe` or native Win32 `SetupDiCreateDeviceInfoW` + `UpdateDriverForPlugAndPlayDevicesW`).
+     - Added `ES_AWAYMODE_REQUIRED` in `WindowsEngine.prevent_sleep(True)` and a 20s periodic `prevent_sleep(True)` refresh on the persistent `HostService._send_telemetry_loop` thread (preventing per-thread `SetThreadExecutionState` expiry when physical monitors turn off); gracefully handled 0x0 monitor disconnects without crashing the relay loop.
+  3. **Unlock PIN Host Popup & Freeze (`host_agent/input_injector.py`):**
+     - Fixed cross-thread `SetThreadDesktop` corruption by executing `probe_winlogon_access()` inside `_WIN32_INPUT_WORKER.submit(...)`.
+     - Fixed 64-bit `VkKeyScanW` `c_short` `restype`/`argtypes` and wrapped `Shift` down/up in `try...finally`.
+     - Added upfront `BlockInput(False)` + `privacy_curtain.set_input_blocked(False)` + `unstick_all_inputs()` fail-safe; blocked `SendSAS` / PIN typing when already on `Default` desktop (`ALREADY_UNLOCKED`); gated single `SendSAS` strictly on Windows `DisableCAD == 0` policy (preventing Ctrl+Alt+Del security popup screens on Windows 10/11 consumer/Pro PCs) and re-verified desktop before pressing `Enter`.
+  4. **Lock-Screen RTT > 1000ms Spike, Stutter & Old-Frame Replay (`host_agent/screen_capture.py`, `host_agent/host_service.py`, `relay-server/server.js`, `web-client/js/app.js`):**
+     - Fast-returned `None` in `_capture_and_encode_sync()` when `secure_desktop_access_denied` is True (eliminating 500–1500ms Windows 11 `ImageGrab` hangs on Winlogon) with gentle 80ms polling in `_bg_capture_loop()`.
+     - Added `_on_desktop_switched()` + `consume_desktop_transition()` to close stale WGC sessions, reset `VideoEncoder` GOP & cached frames, drain `frame_queue`, reset RTT/inflight/cwnd, and emit `desktop_switched` across Host -> Relay Server (clearing `pendingFrame` & `drain`) -> Web Client (`flushClientMediaPipeline()` + fresh IDR request).
+- **Verification:**
+  - `node --check relay-server/server.js`, `relay-server/public/js/app.js` -> **Exit Code 0**
+  - `py_compile` on all 7 modified Python files -> **Exit Code 0**
+  - Targeted suites (`test_all_options_parity`, `test_virtual_display`, `test_deployment_manager`) -> **Ran 39 tests — OK**, **Exit Code 0**
+  - Full suite (`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`) -> **Ran 331 tests — OK (skipped=4)**, **Exit Code 0**
+- **Release:** Bumped to `v1.13.0`, rebuilt `relay-server/agent-package.zip` (`1,007,668 bytes`), tagged `v1.13.0`, pushed `origin main` and `origin v1.13.0` with `[build] [release]`.

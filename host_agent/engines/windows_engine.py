@@ -326,8 +326,13 @@ class WindowsEngine(BaseOSEngine):
             ES_CONTINUOUS = 0x80000000
             ES_SYSTEM_REQUIRED = 0x00000001
             ES_DISPLAY_REQUIRED = 0x00000002
-            flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enable else ES_CONTINUOUS
-            return bool(kernel32.SetThreadExecutionState(flags) != 0)
+            ES_AWAYMODE_REQUIRED = 0x00000040
+            # Keep system & network 100% awake even when physical monitor is turned off (Away Mode / Modern Standby safe)
+            flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED) if enable else ES_CONTINUOUS
+            ok = kernel32.SetThreadExecutionState(flags) != 0
+            if not ok and enable:
+                ok = kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0
+            return bool(ok)
         except Exception:
             return False
 

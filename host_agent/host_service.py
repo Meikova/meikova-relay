@@ -1,4 +1,5 @@
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 import sys
 import time
 import json
@@ -73,7 +74,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.13.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -765,8 +766,18 @@ class HostService:
             except ImportError:
                 return
 
+        last_keepalive_refresh = 0.0
         while self.running and not getattr(ws, "closed", False) and getattr(ws, "close_code", None) is None:
             try:
+                now_t = time.perf_counter()
+                # Refresh SetThreadExecutionState on this persistent HostService thread every 20s so turning off
+                # a physical monitor NEVER allows Windows Modern Standby / Away Mode to drop network/WebSocket!
+                if self.host_config.get("keep_awake", True) and (now_t - last_keepalive_refresh) >= 20.0:
+                    last_keepalive_refresh = now_t
+                    try:
+                        PowerManager.prevent_sleep(True)
+                    except Exception:
+                        pass
                 if self.has_active_client:
                     telemetry_data = get_system_telemetry()
                     await ws.send(json.dumps(telemetry_data))
@@ -1163,16 +1174,17 @@ class HostService:
         return reaped
 
     def _compute_bdp_target_window(self) -> int:
-        """Computes Bandwidth-Delay Product (BDP) frame window so high-RTT cloud relays (e.g. Render 200ms)
-        sustain 30-60 FPS cleanly while low-RTT LAN stays tight at 2-3 frames.
+        """Computes Bandwidth-Delay Product (BDP) frame window so fast WAN (35ms) and high-RTT cloud relays
+        (e.g. Render 200ms) sustain 60-120 FPS cleanly while low-RTT LAN stays tight at 2-3 frames.
         Clamps base_rtt to <= 250ms so bufferbloat spikes (>500ms) NEVER inflate cwnd and worsen delay."""
         if self.is_local_or_lan():
             return 2
         raw_rtt = self._base_rtt_ms if self._base_rtt_ms > 0.0 else (self.last_rtt_ms if self.last_rtt_ms > 0.0 else 60.0)
         base_rtt = max(25.0, min(250.0, float(raw_rtt)))
         target_fps = 60.0 if self.uncapped_fps else min(60.0, max(15.0, 1.0 / max(0.005, self.frame_interval)))
-        bdp = int(round(target_fps * (base_rtt / 1000.0))) + 1
-        return max(2, min(8, bdp))
+        # Include ~25ms end-to-end encode+decode turnaround headroom so 35ms WAN hits full 60+ FPS instead of capping at 30 FPS
+        bdp = int(round(target_fps * ((base_rtt + 25.0) / 1000.0))) + 1
+        return max(4, min(8, bdp))
 
     def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
         """Applies smooth bitrate shedding on video streams (never cwnd=1 death spiral) and tightens JPEG window on congestion."""
@@ -1567,6 +1579,34 @@ class HostService:
                 next_deadline = time.perf_counter()
                 continue
 
+            if hasattr(self.capture, "consume_desktop_transition") and self.capture.consume_desktop_transition():
+                # Host transitioned Default <-> Winlogon (Lock / Unlock / UAC): purge ALL stale pre-lock frames,
+                # reset RTT/congestion counters so RTT never spikes >1000ms, and tell client to flush its pipeline!
+                if self.frame_queue is not None:
+                    while not self.frame_queue.empty():
+                        try:
+                            self.frame_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                self._reset_inflight_tracking()
+                self.last_rtt_ms = 0.0
+                self._ewma_frame_rtt_ms = 0.0
+                self._consecutive_frame_congested = 0
+                self._congestion_window = 2 if self.is_local_or_lan() else 4
+                self._last_sent_frame_ref = None
+                self._last_sent_frame_obj_id = None
+                self._force_full_frame = True
+                if self.ws is not None:
+                    try:
+                        await self.ws.send(json.dumps({
+                            "type": "desktop_switched",
+                            "desktop": str(getattr(self.capture, "current_desktop_name", "Default") or "Default"),
+                            "secure_denied": bool(getattr(self.capture, "secure_desktop_access_denied", False)),
+                            "flush": True,
+                        }))
+                    except Exception:
+                        pass
+
             if getattr(self.capture, "secure_desktop_access_denied", False):
                 if not getattr(self, "_secure_desktop_notified", False) and self.ws is not None:
                     self._secure_desktop_notified = True
@@ -1578,8 +1618,12 @@ class HostService:
                         }))
                     except Exception:
                         pass
+                await asyncio.sleep(0.08)
+                next_deadline = time.perf_counter()
+                continue
             elif getattr(self, "_secure_desktop_notified", False) and self.ws is not None:
                 self._secure_desktop_notified = False
+                self._force_full_frame = True
                 try:
                     await self.ws.send(json.dumps({"type": "secure_desktop_locked", "locked": False}))
                 except Exception:
@@ -1618,6 +1662,7 @@ class HostService:
                     last_pushed_seq = cur_seq
                     await asyncio.sleep(0)
                 continue
+            was_same_seq = (cur_seq == last_pushed_seq and cur_seq > 0)
             last_pushed_seq = cur_seq
 
             next_deadline += self.frame_interval
@@ -1629,14 +1674,29 @@ class HostService:
                 await asyncio.sleep(0)
                 continue
 
-            # Hybrid Sleep: Sleep OS thread for bulk duration, then spin asyncio.sleep(0) for <1ms precision
+            # Hybrid Sleep with 2.5ms safety margin: prevents Windows timer jitter from overshooting 16.6ms (60Hz) into 31.25ms (30Hz)!
+            # Also wakes immediately via _new_frame_event if we were idle on a static screen and a real visual update just arrived.
             rem = next_deadline - time.perf_counter()
-            if rem > 0.002:
-                await asyncio.sleep(rem - 0.001)
+            if rem > 0.004:
+                sleep_dur = rem - 0.0025
+                if was_same_seq and self._new_frame_event is not None:
+                    self._new_frame_event.clear()
+                    try:
+                        await asyncio.wait_for(self._new_frame_event.wait(), timeout=sleep_dur)
+                        next_deadline = time.perf_counter()
+                        continue
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(sleep_dur)
 
             while self.running and self.has_active_client and not getattr(self, "uncapped_fps", False):
                 if self._fps_wake_event is not None and self._fps_wake_event.is_set():
                     self._fps_wake_event.clear()
+                    next_deadline = time.perf_counter()
+                    break
+                if was_same_seq and self._new_frame_event is not None and self._new_frame_event.is_set():
+                    self._new_frame_event.clear()
                     next_deadline = time.perf_counter()
                     break
                 if time.perf_counter() >= next_deadline:
@@ -1727,25 +1787,29 @@ class HostService:
                     frame = None
 
                 if frame:
-                    orphaned_mkv = False
-                    while not self.frame_queue.empty():
-                        try:
-                            nxt = self.frame_queue.get_nowait()
-                            # Never transmit an orphaned MKV1 P-frame whose predecessor P-frame was dropped during queue coalescing!
-                            prev_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
-                            nxt_is_mkv = isinstance(nxt, (bytes, bytearray)) and len(nxt) >= 6 and nxt[:4] == b"MKV1"
-                            nxt_is_kf = nxt_is_mkv and bool(nxt[5] & 0x01)
-                            if prev_is_mkv and nxt_is_mkv and not nxt_is_kf:
-                                if hasattr(self.capture, "request_video_keyframe"):
-                                    self.capture.request_video_keyframe()
-                                orphaned_mkv = True
-                            elif nxt_is_kf or not nxt_is_mkv:
-                                orphaned_mkv = False
-                            frame = nxt
-                        except asyncio.QueueEmpty:
-                            break
-                    if orphaned_mkv:
-                        continue
+                    # Coalesce queued frames safely: NEVER drop an ordered MKV1 video P-frame when queue depth is small
+                    # (dropping a 10KB P-frame forces a 230KB IDR keyframe = 23x worse!). Only coalesce JPEG/MKD1/MKR0
+                    # or shed extreme MKV1 overflow (>= 3 backed-up frames).
+                    frame_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                    if not frame_is_mkv or self.frame_queue.qsize() >= 3:
+                        orphaned_mkv = False
+                        while not self.frame_queue.empty():
+                            try:
+                                nxt = self.frame_queue.get_nowait()
+                                prev_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                                nxt_is_mkv = isinstance(nxt, (bytes, bytearray)) and len(nxt) >= 6 and nxt[:4] == b"MKV1"
+                                nxt_is_kf = nxt_is_mkv and bool(nxt[5] & 0x01)
+                                if prev_is_mkv and nxt_is_mkv and not nxt_is_kf:
+                                    if hasattr(self.capture, "request_video_keyframe"):
+                                        self.capture.request_video_keyframe()
+                                    orphaned_mkv = True
+                                elif nxt_is_kf or not nxt_is_mkv:
+                                    orphaned_mkv = False
+                                frame = nxt
+                            except asyncio.QueueEmpty:
+                                break
+                        if orphaned_mkv:
+                            continue
 
                     s_mode = self._normalize_stream_mode(getattr(self, "stream_mode", "adaptive_vfr"))
                     is_video_pkt = (len(frame) >= 14 and frame[:4] == b"MKV1")
@@ -1849,24 +1913,26 @@ class HostService:
                                     for _ in range(max(1, prev_if - self.frames_in_flight)):
                                         self._pop_inflight_frame()
 
-                                orphaned_after_ack = False
-                                while not self.frame_queue.empty():
-                                    try:
-                                        nxt_after_ack = self.frame_queue.get_nowait()
-                                        prev_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
-                                        nxt_mkv = isinstance(nxt_after_ack, (bytes, bytearray)) and len(nxt_after_ack) >= 6 and nxt_after_ack[:4] == b"MKV1"
-                                        nxt_kf = nxt_mkv and bool(nxt_after_ack[5] & 0x01)
-                                        if prev_mkv and nxt_mkv and not nxt_kf:
-                                            if hasattr(self.capture, "request_video_keyframe"):
-                                                self.capture.request_video_keyframe()
-                                            orphaned_after_ack = True
-                                        elif nxt_kf or not nxt_mkv:
-                                            orphaned_after_ack = False
-                                        frame = nxt_after_ack
-                                    except asyncio.QueueEmpty:
-                                        break
-                                if orphaned_after_ack:
-                                    continue
+                                frame_is_mkv_ack = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                                if not frame_is_mkv_ack or self.frame_queue.qsize() >= 3:
+                                    orphaned_after_ack = False
+                                    while not self.frame_queue.empty():
+                                        try:
+                                            nxt_after_ack = self.frame_queue.get_nowait()
+                                            prev_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                                            nxt_mkv = isinstance(nxt_after_ack, (bytes, bytearray)) and len(nxt_after_ack) >= 6 and nxt_after_ack[:4] == b"MKV1"
+                                            nxt_kf = nxt_mkv and bool(nxt_after_ack[5] & 0x01)
+                                            if prev_mkv and nxt_mkv and not nxt_kf:
+                                                if hasattr(self.capture, "request_video_keyframe"):
+                                                    self.capture.request_video_keyframe()
+                                                orphaned_after_ack = True
+                                            elif nxt_kf or not nxt_mkv:
+                                                orphaned_after_ack = False
+                                            frame = nxt_after_ack
+                                        except asyncio.QueueEmpty:
+                                            break
+                                    if orphaned_after_ack:
+                                        continue
                             else:
                                 await asyncio.sleep(0.02)
                                 continue
@@ -3836,7 +3902,7 @@ class HostService:
                             except Exception:
                                 pass
 
-                        self.frame_queue = asyncio.Queue(maxsize=1)
+                        self.frame_queue = asyncio.Queue(maxsize=4)
                         self.audio_queue = asyncio.Queue(maxsize=6)
                         capture_task = asyncio.create_task(self._stream_screen())
                         send_task = asyncio.create_task(self._send_frames_worker(ws))

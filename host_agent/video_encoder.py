@@ -195,6 +195,9 @@ class AdaptiveVideoEncoder:
         self._last_bitrate_reopen_ts: float = 0.0
         self._active_bitrate_kbps: int = self.bitrate_kbps
         self._closed: bool = False
+        self._reusable_frame = None
+        self._reusable_frame_key = None
+        self._reusable_planes = None
 
     @property
     def available(self) -> bool:
@@ -264,35 +267,42 @@ class AdaptiveVideoEncoder:
         self._width = 0
         self._height = 0
         self._annexb_header = b""
+        self._reusable_frame = None
+        self._reusable_frame_key = None
+        self._reusable_planes = None
 
     def _candidate_specs(self) -> List[Tuple[int, str, str, Dict[str, str]]]:
         avail = getattr(av, "codecs_available", set()) if av is not None else set()
         specs: List[Tuple[int, str, str, Dict[str, str]]] = []
+        maxrate_k = f"{int(self.bitrate_kbps * 1.25)}k"
+        bufsize_k = f"{max(1500, int(self.bitrate_kbps // 2))}k"
         # Always prioritize H.264 first: universal 0.5ms GPU WebCodecs decoding across Chrome/Edge/Safari/WebView2.
         if self.prefer_h264:
             if sys.platform == "win32":
                 if "h264_nvenc" in avail:
                     specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
-                        "preset": "p3",
+                        "preset": "p2",
                         "tune": "ull",
                         "zerolatency": "1",
                         "delay": "0",
                         "forced-idr": "1",
                         "repeat-headers": "1",
                         "rc": "vbr",
-                        "cq": "22",
+                        "cq": "23",
                         "bf": "0",
                         "2pass": "0",
-                        "spatial-aq": "1",
-                        "aq-strength": "8",
                         "strict_gop": "1",
                         "profile": "high",
+                        "maxrate": maxrate_k,
+                        "bufsize": bufsize_k,
                     }))
                 if "h264_qsv" in avail:
                     specs.append((CODEC_H264, "h264_qsv", "nv12", {
                         "preset": "veryfast",
                         "look_ahead": "0",
                         "profile": "high",
+                        "maxrate": maxrate_k,
+                        "bufsize": bufsize_k,
                     }))
                 if "h264_amf" in avail:
                     specs.append((CODEC_H264, "h264_amf", "yuv420p", {
@@ -300,6 +310,8 @@ class AdaptiveVideoEncoder:
                         "rc": "vbr_latency",
                         "profile": "high",
                         "header_insertion_mode": "idr",
+                        "maxrate": maxrate_k,
+                        "bufsize": bufsize_k,
                     }))
                 if "h264_mf" in avail:
                     specs.append((CODEC_H264, "h264_mf", "nv12", {
@@ -316,28 +328,30 @@ class AdaptiveVideoEncoder:
             else:
                 if "h264_nvenc" in avail:
                     specs.append((CODEC_H264, "h264_nvenc", "yuv420p", {
-                        "preset": "p3", "tune": "ull", "zerolatency": "1", "delay": "0",
-                        "forced-idr": "1", "repeat-headers": "1", "rc": "vbr", "cq": "22",
-                        "bf": "0", "spatial-aq": "1", "aq-strength": "8", "profile": "high",
+                        "preset": "p2", "tune": "ull", "zerolatency": "1", "delay": "0",
+                        "forced-idr": "1", "repeat-headers": "1", "rc": "vbr", "cq": "23",
+                        "bf": "0", "profile": "high", "maxrate": maxrate_k, "bufsize": bufsize_k,
                     }))
                 if "h264_qsv" in avail:
                     specs.append((CODEC_H264, "h264_qsv", "nv12", {
                         "preset": "veryfast", "look_ahead": "0", "profile": "high",
+                        "maxrate": maxrate_k, "bufsize": bufsize_k,
                     }))
                 if "h264_vaapi" in avail:
                     specs.append((CODEC_H264, "h264_vaapi", "nv12", {
                         "rc_mode": "VBR",
                     }))
             if "libx264" in avail:
-                # High Profile CABAC zero-latency ABR with QP ceiling (prevents macroblock breakup on text)
+                # Ultrafast zero-latency CABAC on >=1080p for 60+ FPS CPU fallback, superfast on smaller screens
+                x264_preset = "ultrafast" if (self._width * self._height >= 1920 * 1080) else "superfast"
                 specs.append((CODEC_H264, "libx264", "yuv420p", {
-                    "preset": "veryfast",
+                    "preset": x264_preset,
                     "tune": "zerolatency",
                     "profile": "high",
                     "rc-lookahead": "0",
                     "qpmax": str(self.qmax),
-                    "maxrate": f"{int(self.bitrate_kbps * 1.25)}k",
-                    "bufsize": f"{max(2000, self.bitrate_kbps)}k",
+                    "maxrate": maxrate_k,
+                    "bufsize": bufsize_k,
                 }))
         if self.prefer_hevc:
             if sys.platform == "win32":
@@ -372,6 +386,9 @@ class AdaptiveVideoEncoder:
         w_even = max(16, int(w) & ~1)
         h_even = max(16, int(h) & ~1)
         self._close_ctx_locked()
+        # Temporarily store target dims so _candidate_specs() chooses resolution-aware CPU preset
+        self._width = w_even
+        self._height = h_even
         now = time.perf_counter()
 
         for codec_id, cname, pix_fmt, opts in self._candidate_specs():
@@ -384,15 +401,12 @@ class AdaptiveVideoEncoder:
                 ctx.height = h_even
                 ctx.pix_fmt = pix_fmt
                 ctx.bit_rate = self.bitrate_kbps * 1000
-                # Healthy 0.5s VBV cap + qmax=32: keeps IDR keyframes razor-sharp (~80-140KB instead of QP48 mush!)
-                # while keeping steady motion P-frames compact (8-20KB) with zero bufferbloat.
-                try:
-                    ctx.rc_max_rate = int(self.bitrate_kbps * 1250)
-                    ctx.rc_buffer_size = max(450_000, int((self.bitrate_kbps * 1000) // 2))
-                    ctx.qmax = self.qmax
-                    ctx.qmin = self.qmin
-                except Exception:
-                    pass
+                # Set qmin/qmax cleanly (note: VBV maxrate/bufsize are set via ctx.options since PyAV has no rc_max_rate attr)
+                for _attr, _val in (("qmax", self.qmax), ("qmin", self.qmin)):
+                    try:
+                        setattr(ctx, _attr, _val)
+                    except Exception:
+                        pass
                 ctx.gop_size = max(60, self.target_fps * 2)
                 ctx.max_b_frames = 0
                 ctx.time_base = Fraction(1, max(30, min(240, self.target_fps)))
@@ -436,7 +450,33 @@ class AdaptiveVideoEncoder:
                 self._disabled_codecs[cname] = now + 30.0
                 logger.debug("Probe failed for encoder %s: %s", cname, err)
                 continue
+        self._width = 0
+        self._height = 0
         return False
+
+    def _fill_yuv_frame_locked(self, bgra_arr, w: int, h: int, pix_fmt: str = "yuv420p"):
+        """Reuses a pre-allocated av.VideoFrame + cached numpy plane views to avoid 5.5MB allocation churn per frame."""
+        if cv2 is not None and pix_fmt == "yuv420p":
+            key = (w, h, pix_fmt)
+            if self._reusable_frame is None or self._reusable_frame_key != key:
+                frame = av.VideoFrame(w, h, "yuv420p")
+                p0 = np.frombuffer(frame.planes[0], dtype=np.uint8).reshape(frame.planes[0].height, frame.planes[0].line_size)
+                p1 = np.frombuffer(frame.planes[1], dtype=np.uint8).reshape(frame.planes[1].height, frame.planes[1].line_size)
+                p2 = np.frombuffer(frame.planes[2], dtype=np.uint8).reshape(frame.planes[2].height, frame.planes[2].line_size)
+                self._reusable_frame = frame
+                self._reusable_frame_key = key
+                self._reusable_planes = (p0, p1, p2)
+            i420 = cv2.cvtColor(bgra_arr[:h, :w], cv2.COLOR_BGRA2YUV_I420)
+            uv_h = h // 2
+            uv_w = w // 2
+            u_size = uv_w * uv_h
+            uv_plane = i420[h:, :].reshape(-1)
+            p0, p1, p2 = self._reusable_planes
+            p0[:h, :w] = i420[:h, :w]
+            p1[:uv_h, :uv_w] = uv_plane[:u_size].reshape(uv_h, uv_w)
+            p2[:uv_h, :uv_w] = uv_plane[u_size : u_size * 2].reshape(uv_h, uv_w)
+            return self._reusable_frame
+        return self._bgra_to_yuv_frame(bgra_arr, w, h, pix_fmt=pix_fmt)
 
     @staticmethod
     def _bgra_to_yuv_frame(bgra_arr, w: int, h: int, pix_fmt: str = "yuv420p"):
@@ -498,7 +538,7 @@ class AdaptiveVideoEncoder:
                     return None
 
             try:
-                yuv_frame = self._bgra_to_yuv_frame(bgra_arr, w_even, h_even, pix_fmt=self._pix_fmt)
+                yuv_frame = self._fill_yuv_frame_locked(bgra_arr, w_even, h_even, pix_fmt=self._pix_fmt)
                 self._seq = (self._seq + 1) & 0xFFFFFFFF
                 yuv_frame.pts = self._seq
                 want_kf = bool(force_keyframe or self._force_keyframe)

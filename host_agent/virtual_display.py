@@ -22,7 +22,8 @@ from PIL import Image, ImageDraw
 
 logger = logging.getLogger("MeikovaVirtualDisplay")
 
-IDDCX_DRIVER_URL = "https://github.com/itsmikethetech/Virtual-Display-Driver/releases/latest/download/Virtual-Display-Driver.zip"
+IDDCX_DRIVER_URL = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/VirtualDisplayDriver-x64.Driver.Only.zip"
+IDDCX_RELEASES_API = "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest"
 
 AVAILABLE_RESOLUTIONS = [
     {"name": "1080p (FHD)", "width": 1920, "height": 1080, "aspect": "16:9", "badge": "FHD"},
@@ -127,12 +128,21 @@ def is_headless_display() -> bool:
     return False
 
 def get_virtual_display_driver_status() -> Dict[str, Any]:
-    """Checks if a Virtual Display Driver is installed on the host."""
+    """Checks if a Virtual Display Driver (MttVDD / IddSample / Virtual Display / Parsec / SudoMaker) is installed."""
     if sys.platform == "win32":
         try:
-            cmd = 'powershell -NoProfile -Command "Get-PnpDevice -FriendlyName \\"*Virtual Display*\\" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FriendlyName"'
-            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
-            name = res.stdout.strip()
+            ps_script = (
+                "Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.FriendlyName -match 'Virtual|MttVDD|IddSample|Indirect Display|SudoMaker|VDD' -or "
+                "$_.InstanceId -match 'MTTVDD|IDDSAMPLE|VDD' } | "
+                "Select-Object -First 1 -ExpandProperty FriendlyName"
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                capture_output=True, text=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            name = (res.stdout or "").strip()
             if name:
                 return {"installed": True, "driver_name": name}
         except Exception:
@@ -142,6 +152,153 @@ def get_virtual_display_driver_status() -> Dict[str, Any]:
             return {"installed": True, "driver_name": "Xvfb Virtual Framebuffer"}
 
     return {"installed": False, "driver_name": None}
+
+
+def _resolve_latest_vdd_download_url() -> str:
+    """Resolves the latest x64/ARM64 Virtual Display Driver .zip asset from GitHub Releases API."""
+    import json as _json
+    import platform as _plat
+    is_arm64 = "arm" in (_plat.machine() or "").lower()
+    want_arch = "arm64" if is_arm64 else "x64"
+    try:
+        req = urllib.request.Request(
+            IDDCX_RELEASES_API,
+            headers={"User-Agent": "MeikovaRelay/1.13", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        assets = data.get("assets") or []
+        for a in assets:
+            name = str(a.get("name") or "")
+            nl = name.lower()
+            if nl.endswith(".zip") and want_arch in nl and "driver" in nl:
+                dl = a.get("browser_download_url")
+                if dl:
+                    return str(dl)
+        for a in assets:
+            name = str(a.get("name") or "")
+            if name.lower().endswith(".zip") and want_arch in name.lower():
+                dl = a.get("browser_download_url")
+                if dl:
+                    return str(dl)
+    except Exception as exc:
+        logger.debug("[VirtualDisplay] GitHub API lookup fallback: %s", exc)
+    if is_arm64:
+        return "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest/download/VirtualDisplayDriver-ARM64.Driver.Only.zip"
+    return IDDCX_DRIVER_URL
+
+
+def _parse_inf_hardware_id(inf_path: Path) -> str:
+    """Extracts root hardware ID (e.g. Root\\MttVDD or Root\\IddSampleDriver) from an IddCx INF file."""
+    import re as _re
+    try:
+        raw = inf_path.read_text(encoding="utf-8", errors="ignore")
+        m = _re.search(r"=\s*[^,\r\n]+,\s*((?:Root\\)?[A-Za-z0-9_.\-]+)", raw, flags=_re.IGNORECASE)
+        if m:
+            hw = m.group(1).strip()
+            if not hw.lower().startswith("root\\"):
+                hw = f"Root\\{hw}"
+            return hw
+    except Exception:
+        pass
+    return r"Root\MttVDD"
+
+
+def _create_win32_virtual_display_device(inf_path: Path, hardware_id: str) -> Tuple[bool, str]:
+    """Creates a Root-enumerated Display device node and binds the IddCx INF via native setupapi.dll + newdev.dll."""
+    if sys.platform != "win32":
+        return False, "Windows only"
+    try:
+        import ctypes
+        import uuid as _uuid
+        from ctypes import wintypes
+
+        class _GUID(ctypes.Structure):
+            _fields_ = [
+                ("Data1", wintypes.DWORD),
+                ("Data2", wintypes.WORD),
+                ("Data3", wintypes.WORD),
+                ("Data4", ctypes.c_ubyte * 8),
+            ]
+
+        class _SP_DEVINFO_DATA(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("ClassGuid", _GUID),
+                ("DevInst", wintypes.DWORD),
+                ("Reserved", ctypes.c_size_t),
+            ]
+
+        # Display class GUID {4d36e968-e325-11ce-bfc1-08002be10318}
+        u = _uuid.UUID("4d36e968-e325-11ce-bfc1-08002be10318")
+        class_guid = _GUID()
+        class_guid.Data1, class_guid.Data2, class_guid.Data3 = u.fields[0], u.fields[1], u.fields[2]
+        for idx, b in enumerate(u.bytes[8:]):
+            class_guid.Data4[idx] = b
+
+        setupapi = ctypes.windll.setupapi
+        newdev = ctypes.windll.newdev
+
+        setupapi.SetupDiCreateDeviceInfoList.argtypes = [ctypes.POINTER(_GUID), wintypes.HWND]
+        setupapi.SetupDiCreateDeviceInfoList.restype = ctypes.c_void_p
+        setupapi.SetupDiCreateDeviceInfoW.argtypes = [
+            ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(_GUID),
+            wintypes.LPCWSTR, wintypes.HWND, wintypes.DWORD, ctypes.POINTER(_SP_DEVINFO_DATA),
+        ]
+        setupapi.SetupDiCreateDeviceInfoW.restype = wintypes.BOOL
+        setupapi.SetupDiSetDeviceRegistryPropertyW.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA), wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD,
+        ]
+        setupapi.SetupDiSetDeviceRegistryPropertyW.restype = wintypes.BOOL
+        setupapi.SetupDiCallClassInstaller.argtypes = [wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(_SP_DEVINFO_DATA)]
+        setupapi.SetupDiCallClassInstaller.restype = wintypes.BOOL
+        setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        setupapi.SetupDiDestroyDeviceInfoList.restype = wintypes.BOOL
+        newdev.UpdateDriverForPlugAndPlayDevicesW.argtypes = [
+            wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.BOOL)
+        ]
+        newdev.UpdateDriverForPlugAndPlayDevicesW.restype = wintypes.BOOL
+
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        dev_info_set = setupapi.SetupDiCreateDeviceInfoList(ctypes.byref(class_guid), None)
+        if not dev_info_set or dev_info_set == INVALID_HANDLE_VALUE:
+            return False, "SetupDiCreateDeviceInfoList failed"
+
+        try:
+            dev_data = _SP_DEVINFO_DATA()
+            dev_data.cbSize = ctypes.sizeof(_SP_DEVINFO_DATA)
+            DICD_GENERATE_ID = 0x00000001
+            if not setupapi.SetupDiCreateDeviceInfoW(
+                dev_info_set, "Display", ctypes.byref(class_guid), None, None, DICD_GENERATE_ID, ctypes.byref(dev_data)
+            ):
+                return False, f"SetupDiCreateDeviceInfoW failed (err={ctypes.windll.kernel32.GetLastError()})"
+
+            # Multi-SZ hardware ID buffer (double null-terminated UTF-16LE)
+            hwid_multi = (hardware_id + "\0\0").encode("utf-16-le")
+            hwid_buf = ctypes.create_string_buffer(hwid_multi, len(hwid_multi))
+            SPDRP_HARDWAREID = 1
+            if not setupapi.SetupDiSetDeviceRegistryPropertyW(
+                dev_info_set, ctypes.byref(dev_data), SPDRP_HARDWAREID, hwid_buf, len(hwid_multi)
+            ):
+                return False, f"SetupDiSetDeviceRegistryPropertyW failed (err={ctypes.windll.kernel32.GetLastError()})"
+
+            DIF_REGISTERDEVICE = 0x00000019
+            if not setupapi.SetupDiCallClassInstaller(DIF_REGISTERDEVICE, dev_info_set, ctypes.byref(dev_data)):
+                return False, f"SetupDiCallClassInstaller failed (err={ctypes.windll.kernel32.GetLastError()})"
+
+            reboot_req = wintypes.BOOL(0)
+            INSTALLFLAG_FORCE = 0x00000001
+            ok = newdev.UpdateDriverForPlugAndPlayDevicesW(
+                None, hardware_id, str(inf_path.resolve()), INSTALLFLAG_FORCE, ctypes.byref(reboot_req)
+            )
+            if not ok:
+                return False, f"UpdateDriverForPlugAndPlayDevicesW failed (err={ctypes.windll.kernel32.GetLastError()})"
+            return True, f"Created virtual display device ({hardware_id})"
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(dev_info_set)
+    except Exception as exc:
+        return False, str(exc)
 
 def generate_headless_placeholder(width: int = 1920, height: int = 1080) -> bytes:
     """Generates an Ambient Dark high-resolution placeholder frame when a host has no physical display."""
@@ -176,55 +333,148 @@ def generate_headless_placeholder(width: int = 1920, height: int = 1080) -> byte
     return bio.getvalue()
 
 def download_and_install_virtual_display() -> Dict[str, Any]:
-    """Installs or creates a virtual display driver across Windows, Linux, and macOS."""
+    """Installs and provisions a real Virtual Display Driver (MttVDD/IddCx) across Windows, Linux, and macOS."""
     if sys.platform == "win32":
+        import ctypes as _ctypes
+        win_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        is_admin = False
+        try:
+            is_admin = bool(_ctypes.windll.shell32.IsUserAnAdmin() != 0)
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return {
+                "success": False,
+                "requires_admin": True,
+                "message": "Cần chạy Meikova Relay Host dưới quyền Administrator / Windows Service để cài Driver Màn hình ảo.",
+            }
+
+        # Standard MttVDD paths: C:\VirtualDisplayDriver (where MttVDD reads vdd_settings.xml) + ProgramData fallback
+        vdd_root = Path(r"C:\VirtualDisplayDriver")
         target_dir = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "MeikovaVirtualDisplay"
         zip_path = target_dir / "driver.zip"
 
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            options_file = target_dir / "options.txt"
+            try:
+                vdd_root.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                vdd_root = target_dir
+
             options_content = (
                 "1\n"
                 "1920, 1080, 60\n"
                 "1920, 1080, 120\n"
                 "2560, 1440, 60\n"
+                "2560, 1440, 120\n"
                 "3840, 2160, 60\n"
                 "1280, 720, 60\n"
             )
-            options_file.write_text(options_content, encoding="utf-8")
-            logger.info(f"[VirtualDisplay] Wrote options.txt to {options_file}")
+            vdd_xml_content = (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                "<vdd_settings>\n"
+                "  <monitors><count>1</count></monitors>\n"
+                "  <gpu><friendlyname>default</friendlyname></gpu>\n"
+                "  <global>\n"
+                "    <g_refresh_rate>60</g_refresh_rate>\n"
+                "    <g_refresh_rate>120</g_refresh_rate>\n"
+                "    <resolutions>\n"
+                "      <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>\n"
+                "      <resolution><width>1920</width><height>1080</height><refresh_rate>120</refresh_rate></resolution>\n"
+                "      <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution>\n"
+                "      <resolution><width>2560</width><height>1440</height><refresh_rate>120</refresh_rate></resolution>\n"
+                "      <resolution><width>3840</width><height>2160</height><refresh_rate>60</refresh_rate></resolution>\n"
+                "    </resolutions>\n"
+                "  </global>\n"
+                "</vdd_settings>\n"
+            )
+            for d in (target_dir, vdd_root):
+                try:
+                    (d / "options.txt").write_text(options_content, encoding="utf-8")
+                    (d / "vdd_settings.xml").write_text(vdd_xml_content, encoding="utf-8")
+                except Exception:
+                    pass
 
-            logger.info(f"[VirtualDisplay] Downloading Virtual Display Driver from {IDDCX_DRIVER_URL}...")
-            req = urllib.request.Request(IDDCX_DRIVER_URL, headers={"User-Agent": "Mozilla/5.0 MeikovaRelay/1.0"})
-            with urllib.request.urlopen(req, timeout=35) as resp, open(zip_path, "wb") as out:
+            dl_url = _resolve_latest_vdd_download_url()
+            logger.info(f"[VirtualDisplay] Downloading Virtual Display Driver from {dl_url}...")
+            req = urllib.request.Request(dl_url, headers={"User-Agent": "Mozilla/5.0 MeikovaRelay/1.13"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(zip_path, "wb") as out:
                 shutil.copyfileobj(resp, out)
 
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(target_dir)
 
+            # 1. Install any bundled signing certificates (.cer) into Root & TrustedPublisher silently
+            for cer_file in target_dir.rglob("*.cer"):
+                for store in ("Root", "TrustedPublisher"):
+                    try:
+                        subprocess.run(
+                            ["certutil.exe", "-addstore", "-f", store, str(cer_file)],
+                            capture_output=True, text=True, timeout=20, creationflags=win_no_window,
+                        )
+                    except Exception:
+                        pass
+
+            # 2. Locate IddCx / MttVDD INF file
             inf_file = None
             for p in target_dir.rglob("*.inf"):
-                if "idd" in p.name.lower() or "display" in p.name.lower():
+                nl = p.name.lower()
+                if "vdd" in nl or "idd" in nl or "display" in nl:
                     inf_file = p
                     break
+            if inf_file is None:
+                infs = list(target_dir.rglob("*.inf"))
+                inf_file = infs[0] if infs else None
 
             if not inf_file:
                 return {"success": False, "message": "Không tìm thấy tệp cấu hình INF của driver màn hình ảo."}
 
-            cmd = f'Start-Process -FilePath "pnputil.exe" -ArgumentList "/add-driver `"{inf_file}`" /install" -Wait -Verb RunAs'
-            proc = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd],
-                                  capture_output=True, text=True, timeout=60)
+            # 3. Stage driver into Windows Driver Store directly (already Admin/SYSTEM, no UAC popup!)
+            pnp_res = subprocess.run(
+                ["pnputil.exe", "/add-driver", str(inf_file), "/install"],
+                capture_output=True, text=True, timeout=60, creationflags=win_no_window,
+            )
+            logger.info("[VirtualDisplay] pnputil rc=%s out=%s", pnp_res.returncode, (pnp_res.stdout or "").strip()[:200])
 
-            time.sleep(3)
+            # 4. Provision the actual Root-enumerated Virtual Display device node (pnputil alone never creates it!)
+            status_now = get_virtual_display_driver_status()
+            if not status_now.get("installed"):
+                hw_id = _parse_inf_hardware_id(inf_file)
+                nefcon = next(target_dir.rglob("nefconw.exe"), None)
+                if nefcon is not None:
+                    subprocess.run(
+                        [
+                            str(nefcon), "--create-device-node",
+                            "--hardware-id", hw_id,
+                            "--class-name", "Display",
+                            "--class-guid", "4d36e968-e325-11ce-bfc1-08002be10318",
+                        ],
+                        capture_output=True, text=True, timeout=30, creationflags=win_no_window,
+                    )
+                    subprocess.run(
+                        [str(nefcon), "--install-driver", "--inf-path", str(inf_file)],
+                        capture_output=True, text=True, timeout=45, creationflags=win_no_window,
+                    )
+                else:
+                    ok_dev, dev_msg = _create_win32_virtual_display_device(inf_file, hw_id)
+                    logger.info("[VirtualDisplay] SetupAPI device node (%s): ok=%s msg=%s", hw_id, ok_dev, dev_msg)
+
+            time.sleep(2.5)
             try:
-                subprocess.run(["DisplaySwitch.exe", "/extend"], timeout=5)
+                subprocess.run(["DisplaySwitch.exe", "/extend"], timeout=5, creationflags=win_no_window)
             except Exception:
                 pass
 
+            final_status = get_virtual_display_driver_status()
+            if final_status.get("installed"):
+                return {
+                    "success": True,
+                    "driver_name": final_status.get("driver_name"),
+                    "message": f"Đã cài đặt & kích hoạt Màn Hình Ảo ({final_status.get('driver_name')}) thành công! Hoạt động 1080p/2K/4K ngay cả khi tắt màn hình vật lý.",
+                }
             return {
-                "success": True,
-                "message": "Đã cài đặt Màn Hình Ảo thành công! Màn hình 1080p/2K/4K đã sẵn sàng."
+                "success": False,
+                "message": "Đã tải driver nhưng Windows chưa khởi tạo thiết bị Màn Hình Ảo (kiểm tra Secure Boot / quyền Administrator).",
             }
         except Exception as e:
             logger.error(f"[VirtualDisplay] Windows install error: {e}")

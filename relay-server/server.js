@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.12.0';
+let APP_VERSION = '1.13.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2086,9 +2086,9 @@ if "%USE_STANDALONE%"=="1" (
         reg delete "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" /v "MeikovaRelayHost" /f >nul 2>&1
     )
     if /i "%FINAL_SERVICE%"=="True" (
-        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin' -Verb RunAs -Wait"
+        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin --config \"%TARGET_DIR%\\config.json\"' -Verb RunAs -Wait"
     ) else if /i "%FINAL_ADMIN%"=="True" (
-        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin' -Verb RunAs -Wait"
+        powershell -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList '--install-admin --config \"%TARGET_DIR%\\config.json\"' -Verb RunAs -Wait"
     ) else (
         powershell -ExecutionPolicy Bypass -Command "$a = '%APP_FLAGS% %*'.Trim(); if ($a) { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -ArgumentList $a -WorkingDirectory '%TARGET_DIR%' } else { Start-Process -FilePath '%TARGET_DIR%\\MeikovaRelayHost.exe' -WorkingDirectory '%TARGET_DIR%' }"
     )
@@ -4231,6 +4231,13 @@ wss.on('connection', (ws, req) => {
               room.hostMeta.width = data.host_res[0];
               room.hostMeta.height = data.host_res[1];
             }
+          }
+        } else if (type === 'desktop_switched') {
+          // Flush any pre-lock/pre-unlock queued frames on Relay so clients never replay old frames after Lock/Unlock
+          for (const client of room.clients.values()) {
+            client.pendingFrame = null;
+            clearClientDrain(client);
+            client._awaitingFreshKeyframe = true;
           }
         } else if (type === 'monitors_list') {
           if (!room.streamConfig) room.streamConfig = {};

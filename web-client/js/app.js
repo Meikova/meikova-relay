@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.12.0';
+    const PWA_VER = '1.13.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -4457,6 +4457,20 @@
           if (banner) {
             banner.classList.toggle('hidden', !msg.locked);
           }
+          if (!msg.locked) {
+            flushClientMediaPipeline();
+            lastRealFrameRxTime = performance.now();
+            lastUserInputTime = 0;
+            sendFastControl({ type: 'request_keyframe', flush: true, force_fresh: true, ts: Date.now() });
+          }
+        } else if (msg.type === 'desktop_switched') {
+          // Host transitioned Default <-> Winlogon (Lock/Unlock/UAC): flush stale pre-lock buffers immediately!
+          flushClientMediaPipeline();
+          lastRealFrameRxTime = performance.now();
+          lastUserInputTime = 0;
+          if (!msg.secure_denied) {
+            sendFastControl({ type: 'request_keyframe', flush: true, force_fresh: true, ts: Date.now() });
+          }
         } else if (msg.type === 'auto_wakeup_response') {
           if (msg.requires_admin) {
             showToast(msg.message || t('toast.requires_admin'), 'warning');
@@ -5869,7 +5883,7 @@
     // and guarantees reconnect live-frame confirmation even when document.hidden pauses requestAnimationFrame!
     const nowPaint = performance.now();
     const forceDirectPaint = isAwaitingReconnectLiveFrame || document.hidden ||
-      (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 5.0);
+      (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 1.5);
     if (forceDirectPaint) {
       lastDirectPaintTs = nowPaint;
       if (vsyncRafId) {
