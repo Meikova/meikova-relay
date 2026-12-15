@@ -44,9 +44,12 @@ class TestNetworkQoS(unittest.TestCase):
         p_max = get_qos_profile("max")
         self.assertEqual(p_max["dscp"], 46)
         self.assertEqual(p_max["tos"], 0xB8)
-        self.assertEqual(p_max["max_buf_wan"], 96 * 1024)
-        self.assertEqual(p_max["write_limit"], 256 * 1024)
+        self.assertEqual(p_max["max_buf_wan"], 256 * 1024)
+        self.assertEqual(p_max["write_limit"], 512 * 1024)
         self.assertEqual(p_max["keepalive_interval_sec"], 5.0)
+        # Ensure QoS buffers never choke single 2K/FHD keyframes or disable TCP WAN throughput
+        self.assertGreaterEqual(p_max["max_buf_wan"], 256 * 1024)
+        self.assertGreaterEqual(p_max["sndbuf"], 512 * 1024)
 
         p_bal = get_qos_profile("balanced")
         self.assertEqual(p_bal["dscp"], 34)
@@ -69,7 +72,7 @@ class TestNetworkQoS(unittest.TestCase):
         self.assertEqual(res["tos"], 0xB8)
         self.assertIn((socket.IPPROTO_TCP, socket.TCP_NODELAY, 1), fake_sock.options)
         self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), fake_sock.options)
-        self.assertIn((socket.SOL_SOCKET, socket.SO_SNDBUF, 131072), fake_sock.options)
+        self.assertIn((socket.SOL_SOCKET, socket.SO_SNDBUF, 524288), fake_sock.options)
         self.assertIn((socket.IPPROTO_IP, socket.IP_TOS, 0xB8), fake_sock.options)
 
         st = mgr.apply_all(sock=fake_sock, enabled=True, level="balanced")

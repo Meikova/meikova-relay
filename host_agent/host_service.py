@@ -73,7 +73,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.11.0"
+APP_VERSION = "1.11.1"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -376,8 +376,10 @@ class HostService:
         )
         self.host_config["network_qos"] = (norm_qos != "off")
         self.host_config["qos_priority_level"] = norm_qos
+        self._active_qos_profile = get_qos_profile(norm_qos, enabled=self.host_config["network_qos"])
         self.qos_manager = NetworkQoSManager() if NetworkQoSManager else None
         self._last_buf_shed_ts: float = 0.0
+        self._buf_high_since: float = 0.0
         if self.qos_manager:
             try:
                 self.qos_manager.apply_all(sock=None, enabled=self.host_config["network_qos"], level=norm_qos)
@@ -525,6 +527,7 @@ class HostService:
         level = normalize_qos_level(self.host_config.get("qos_priority_level", "max"), enabled=enabled)
         self.host_config["network_qos"] = (level != "off")
         self.host_config["qos_priority_level"] = level
+        self._active_qos_profile = get_qos_profile(level, enabled=self.host_config["network_qos"])
         st = self.qos_manager.apply_all(sock=sock, enabled=self.host_config["network_qos"], level=level)
         if st.get("enabled"):
             logger.info(
@@ -1503,13 +1506,15 @@ class HostService:
         last_pushed_seq = -1
 
         while self.running:
-            if hasattr(self.capture, "sync_monitors_if_changed"):
-                if self.capture.sync_monitors_if_changed(force=False) or self.capture.consume_display_topology_changed():
-                    await self._broadcast_display_topology_change(self.ws)
             if not self.has_active_client:
+                if hasattr(self.capture, "sync_monitors_if_changed"):
+                    if self.capture.sync_monitors_if_changed(force=False) or self.capture.consume_display_topology_changed():
+                        await self._broadcast_display_topology_change(self.ws)
                 await asyncio.sleep(0.05)
                 next_deadline = time.perf_counter()
                 continue
+            if hasattr(self.capture, "consume_display_topology_changed") and self.capture.consume_display_topology_changed():
+                await self._broadcast_display_topology_change(self.ws)
 
             try:
                 if self.capture._last_encoded_frame is not None and callable(getattr(self.capture.capture_frame, "__self__", None)):
@@ -1637,7 +1642,7 @@ class HostService:
         last_known_uncapped = getattr(self, "uncapped_fps", False)
 
         while self.running:
-            qos_prof = get_qos_profile(
+            qos_prof = getattr(self, "_active_qos_profile", None) or get_qos_profile(
                 self.host_config.get("qos_priority_level", "max"),
                 enabled=bool(self.host_config.get("network_qos", True)),
             )
@@ -1668,23 +1673,34 @@ class HostService:
                 is_lan = self.is_local_or_lan()
                 transport = getattr(ws, "transport", None)
                 if transport and hasattr(transport, "get_write_buffer_size"):
-                    # Keep TCP write buffer strictly bounded (96KB in Max QoS WAN) so WebSocket PING/PONG & control frames
-                    # are never trapped behind video frames when host bandwidth is saturated (e.g., 4K YouTube playback)
-                    max_buf = (256 * 1024) if is_lan else int(qos_prof.get("max_buf_wan", 96 * 1024))
+                    # Keep TCP write buffer bounded so control-plane PING/PONG never starve under 4K YouTube load,
+                    # without false-triggering congestion or 10ms pauses on normal single 2K/FHD keyframes!
+                    max_buf = (384 * 1024) if is_lan else int(qos_prof.get("max_buf_wan", 256 * 1024))
                     buf_size = transport.get_write_buffer_size()
                     if buf_size > max_buf:
                         now_shed = time.perf_counter()
-                        if now_shed - getattr(self, "_last_buf_shed_ts", 0.0) >= 0.6:
-                            self._last_buf_shed_ts = now_shed
-                            self._on_pipeline_congestion(relay_congested=True)
-                        # Drain stale queued video frames so control-plane PONGs flush cleanly
-                        while self.frame_queue is not None and not self.frame_queue.empty():
-                            try:
-                                self.frame_queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                break
-                        await asyncio.sleep(0.01)
+                        if self._buf_high_since <= 0.0:
+                            self._buf_high_since = now_shed
+                        sustained_congestion = (now_shed - self._buf_high_since) >= 0.15 or buf_size > int(max_buf * 1.8)
+                        if sustained_congestion:
+                            if now_shed - getattr(self, "_last_buf_shed_ts", 0.0) >= 0.6:
+                                self._last_buf_shed_ts = now_shed
+                                self._on_pipeline_congestion(relay_congested=True)
+                            # Drain stale queued frames safely; if an MKV1 video frame is dropped, immediately request IDR
+                            dropped_mkv = False
+                            while self.frame_queue is not None and not self.frame_queue.empty():
+                                try:
+                                    q_item = self.frame_queue.get_nowait()
+                                    if isinstance(q_item, (bytes, bytearray)) and len(q_item) >= 6 and q_item[:4] == b"MKV1":
+                                        dropped_mkv = True
+                                except asyncio.QueueEmpty:
+                                    break
+                            if dropped_mkv and hasattr(self.capture, "request_video_keyframe"):
+                                self.capture.request_video_keyframe()
+                        await asyncio.sleep(0.002)
                         continue
+                    else:
+                        self._buf_high_since = 0.0
 
                 try:
                     frame = await asyncio.wait_for(self.frame_queue.get(), timeout=1.0)
@@ -1807,7 +1823,13 @@ class HostService:
 
                                 while not self.frame_queue.empty():
                                     try:
-                                        frame = self.frame_queue.get_nowait()
+                                        nxt_after_ack = self.frame_queue.get_nowait()
+                                        prev_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
+                                        nxt_mkv = isinstance(nxt_after_ack, (bytes, bytearray)) and len(nxt_after_ack) >= 6 and nxt_after_ack[:4] == b"MKV1"
+                                        nxt_kf = nxt_mkv and bool(nxt_after_ack[5] & 0x01)
+                                        if prev_mkv and nxt_mkv and not nxt_kf and hasattr(self.capture, "request_video_keyframe"):
+                                            self.capture.request_video_keyframe()
+                                        frame = nxt_after_ack
                                     except asyncio.QueueEmpty:
                                         break
                             else:
@@ -1971,13 +1993,6 @@ class HostService:
                             self.on_client_connect(event)
                         except Exception:
                             pass
-                    initial_frame = self.capture.capture_frame(force=True)
-                    if initial_frame:
-                        self._last_sent_frame_obj_id = id(initial_frame)
-                        self.frames_in_flight = 1
-                        self._record_frame_sent(size_bytes=len(initial_frame))
-                        is_init_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
-                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_init_vid)
                     await ws.send(json.dumps({
                         "type": "host_ready",
                         "width": self.capture.resolution[0],
@@ -1986,6 +2001,13 @@ class HostService:
                         "monitors": self.capture.monitors,
                         "active_id": self.capture.active_monitor_id,
                     }))
+                    initial_frame = self.capture.capture_frame(force=True)
+                    if initial_frame:
+                        self._last_sent_frame_obj_id = id(initial_frame)
+                        self.frames_in_flight = 1
+                        self._record_frame_sent(size_bytes=len(initial_frame))
+                        is_init_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_init_vid)
                     await ws.send(json.dumps({
                         "type": "monitors_list",
                         "monitors": self.capture.monitors,

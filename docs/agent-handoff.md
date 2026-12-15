@@ -186,3 +186,20 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 
 ### Các phần còn tồn đọng
 - Thay đổi nằm trên working tree (`main`), sẵn sàng nâng version (khuyến nghị `v1.10.1` hoặc `v1.11.0`) và push `[build] [release]` + tag khi người dùng yêu cầu.
+
+
+---
+
+## 11. Micro-Stutter / Jitter Elimination Hotfix (Post-v1.11.0)
+- **Root Causes Eliminated:**
+  1. **QoS WAN Buffer Starvation & False Congestion Shedding (`host_agent/network_qos.py`, `host_agent/host_service.py`):**
+     - `QOS_PROFILES["max"]` previously capped `SO_SNDBUF=128KB`, `write_limit=256KB`, and `max_buf_wan=96KB` (smaller than a single 2K/FHD keyframe), disabling Windows TCP auto-tuning and falsely invoking `_on_pipeline_congestion()`, silently discarding `MKV1` P-frames without requesting IDR, and sleeping `10ms` per burst.
+     - Tuned `QOS_PROFILES`: `max` (`sndbuf=512KB`, `write_limit=512KB`, `max_buf_wan=256KB`), `balanced` (`768KB`/`768KB`/`384KB`), `off` (`1024KB`/`1024KB`/`512KB`); cached `_active_qos_profile`; required sustained buffer pressure (`>= 150ms` or `> 1.8x max_buf`) before firing `_on_pipeline_congestion()`; guarded `MKV1` drops with immediate `request_video_keyframe()`; restored `2ms` sleep.
+  2. **Periodic Win32 `GetDC(0)` DWM Lock Hitch (`host_agent/screen_capture.py`, `host_agent/host_service.py`):**
+     - Removed synchronous `sync_monitors_if_changed()` from the active asyncio `_stream_screen` loop (now reads O(1) `consume_display_topology_changed()` while active), replaced `GetDC(0)` polling with lock-free `GetSystemMetrics` every `2.5s`, increased `_cached_geom` TTL from `0.25s` to `2.0s`, and harmonized `ScreenCapture.resolution` with synced single-monitor physical geometry.
+  3. **Initial VideoDecoder Reset & Mouse-Hotpath Overhead (`host_agent/host_service.py`, `web-client/js/app.js`):**
+     - Sent `host_ready` before `initial_frame` on `client_connected` and restricted `VideoDecoder` reset on `host_ready` to genuine mid-session changes (`msg.os_resolution_changed || remoteOverlaysHiddenAfterFrame`).
+     - Added `250ms` throttle to `recordUserActivity()`, removed duplicate `pointermove`/`touchmove` capture listeners, and moved synchronous `sessionStorage` touch to `checkSessionTimeouts()`.
+- **Verification:**
+  - `node --check relay-server/public/js/app.js` -> **Exit Code 0**
+  - `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 338 tests — OK (skipped=1)**, **Exit Code 0**

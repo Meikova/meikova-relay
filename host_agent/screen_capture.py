@@ -1167,13 +1167,14 @@ class ScreenCapture:
         if getattr(self, "is_headless", False) and not self.monitors:
             return (1920, 1080)
         if self.active_monitor_id == 0:
+            if len(self.monitors) == 1:
+                m0 = self.monitors[0]
+                mw, mh = int(m0.get("width", 0)), int(m0.get("height", 0))
+                if mw > 0 and mh > 0:
+                    return (mw, mh)
             if user32:
                 w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
                 h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
-                if len(self.monitors) == 1:
-                    m0 = self.monitors[0]
-                    w = max(w, int(m0.get("width", w)))
-                    h = max(h, int(m0.get("height", h)))
                 if w > 0 and h > 0:
                     return (w, h)
             total_w = sum(m["width"] for m in self.monitors)
@@ -1320,16 +1321,17 @@ class ScreenCapture:
             self._tls.sct = None
 
     def _probe_live_display_signature(self) -> Optional[Tuple[Any, ...]]:
-        """Lightweight OS display signature probe to detect local OS resolution / monitor topology changes (e.g. 2K -> FHD)."""
+        """Ultra-lightweight lock-free OS display signature probe (no GetDC(0) DWM stall!) to detect 2K -> FHD changes."""
         if user32:
             try:
-                phys = self._get_win32_physical_primary_res() or (0, 0)
+                sx = int(user32.GetSystemMetrics(SM_CXSCREEN))
+                sy = int(user32.GetSystemMetrics(SM_CYSCREEN))
                 vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
                 vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
                 vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
                 vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
                 cm = int(user32.GetSystemMetrics(80))  # SM_CMONITORS
-                return ("win32", phys[0], phys[1], vx, vy, vw, vh, cm)
+                return ("win32", sx, sy, vx, vy, vw, vh, cm)
             except Exception:
                 return None
         # Non-Windows fallback: compare current monitor geometry tuple
@@ -1343,7 +1345,7 @@ class ScreenCapture:
         """Detects live OS resolution/monitor changes (e.g. 2K -> FHD locally on Host), updates self.monitors,
         and resets GDI/DXGI/H.264 capture surfaces so frames & mouse coordinates immediately match the new display."""
         now = time.perf_counter()
-        if not force and (now - getattr(self, "_last_display_poll_ts", 0.0)) < 1.0:
+        if not force and (now - getattr(self, "_last_display_poll_ts", 0.0)) < 2.5:
             return False
         self._last_display_poll_ts = now
 
@@ -1898,7 +1900,7 @@ class ScreenCapture:
         now = time.perf_counter()
         geom_key = (self.active_monitor_id, len(self.monitors) if self.monitors else 0)
         cached = getattr(self, "_cached_geom", None)
-        if cached is not None and getattr(self, "_cached_geom_key", None) == geom_key and (now - getattr(self, "_cached_geom_ts", 0.0)) < 0.25:
+        if cached is not None and getattr(self, "_cached_geom_key", None) == geom_key and (now - getattr(self, "_cached_geom_ts", 0.0)) < 2.0:
             left, top, w, h = cached
         else:
             self.sync_monitors_if_changed(force=False)
@@ -1910,16 +1912,15 @@ class ScreenCapture:
                     w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
                     h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
                     if len(self.monitors) == 1:
-                        # Use live physical resolution from EnumDisplaySettingsW (handles both DPI scaling
-                        # AND shrinking from 2K -> FHD cleanly, never clamping upward to a stale 2K monitor cache!)
-                        phys_live = self._get_win32_physical_primary_res()
-                        if phys_live and phys_live[0] > 0 and phys_live[1] > 0:
-                            w, h = phys_live
+                        # Use synced monitor physical resolution (updated live by sync_monitors_if_changed without calling GetDC(0) in hot loop!)
+                        m0 = self.monitors[0]
+                        mw, mh = int(m0.get("width", 0)), int(m0.get("height", 0))
+                        if mw > 0 and mh > 0:
+                            w, h = mw, mh
                         else:
-                            m0 = self.monitors[0]
-                            mw, mh = int(m0.get("width", 0)), int(m0.get("height", 0))
-                            if mw > 0 and mh > 0:
-                                w, h = mw, mh
+                            phys_live = self._get_win32_physical_primary_res()
+                            if phys_live and phys_live[0] > 0 and phys_live[1] > 0:
+                                w, h = phys_live
                 elif self.monitors:
                     min_x = min(m.get("x", m.get("rect", (0, 0, 1920, 1080))[0]) for m in self.monitors)
                     min_y = min(m.get("y", m.get("rect", (0, 0, 1920, 1080))[1]) for m in self.monitors)

@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.11.0';
+    const PWA_VER = '1.11.1';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -3025,13 +3025,33 @@
     }
   }
 
-  // 2. Global Activity Tracker (Capture phase so stopPropagation() on remoteCanvas/terminal NEVER drops activity!)
+  // 2. Global Activity Tracker (Capture phase with 250ms throttle & zero synchronous storage I/O on input hot path)
   let _lastActivityPersistTs = 0;
   function recordUserActivity() {
     const now = Date.now();
+    if (now - lastGlobalActivity < 250) return;
     lastGlobalActivity = now;
     if (isConnected || isAutoReconnecting || isAwaitingRemoteRestart) {
       lastRemoteActivity = now;
+    }
+    // Proactive sliding refresh: if user is active and it has been > 4 minutes since last refresh
+    if (authToken && now - lastTokenRefreshTime > 4 * 60 * 1000) {
+      refreshAuthToken();
+    }
+  }
+
+  ['mousemove', 'mousedown', 'mouseup', 'click', 'contextmenu', 'keydown', 'keyup', 'wheel', 'touchstart', 'pointerdown', 'input'].forEach(evt => {
+    window.addEventListener(evt, recordUserActivity, { passive: true, capture: true });
+  });
+
+  // 3. Automated Inactivity Watcher (Every 5 seconds)
+  function checkSessionTimeouts() {
+    const now = Date.now();
+    const hasActiveOrRecoveringRemote = Boolean(isConnected || isAutoReconnecting || isAwaitingRemoteRestart);
+
+    // While actively connected or recovering a remote session, continuously extend global session & auth token TTL
+    if (hasActiveOrRecoveringRemote) {
+      lastGlobalActivity = now;
       if (now - _lastActivityPersistTs > 60000) {
         _lastActivityPersistTs = now;
         try {
@@ -3045,25 +3065,6 @@
           }
         } catch (_) {}
       }
-    }
-    // Proactive sliding refresh: if user is active and it has been > 4 minutes since last refresh
-    if (authToken && now - lastTokenRefreshTime > 4 * 60 * 1000) {
-      refreshAuthToken();
-    }
-  }
-
-  ['mousemove', 'mousedown', 'mouseup', 'click', 'contextmenu', 'keydown', 'keyup', 'wheel', 'touchstart', 'touchmove', 'pointerdown', 'pointermove', 'input'].forEach(evt => {
-    window.addEventListener(evt, recordUserActivity, { passive: true, capture: true });
-  });
-
-  // 3. Automated Inactivity Watcher (Every 5 seconds)
-  function checkSessionTimeouts() {
-    const now = Date.now();
-    const hasActiveOrRecoveringRemote = Boolean(isConnected || isAutoReconnecting || isAwaitingRemoteRestart);
-
-    // While actively connected or recovering a remote session, continuously extend global session & auth token TTL
-    if (hasActiveOrRecoveringRemote) {
-      lastGlobalActivity = now;
       if (authToken && now - lastTokenRefreshTime > 4 * 60 * 1000) {
         refreshAuthToken();
       }
@@ -4279,7 +4280,7 @@
           const nextH = parseInt(msg.height, 10) || 0;
           const resChanged = Boolean(
             msg.os_resolution_changed ||
-            (nextW > 0 && nextH > 0 && (nextW !== hostResolution.width || nextH !== hostResolution.height))
+            (remoteOverlaysHiddenAfterFrame && nextW > 0 && nextH > 0 && (nextW !== hostResolution.width || nextH !== hostResolution.height))
           );
           if (resChanged) {
             userSelectedResolutionLabel = '';
