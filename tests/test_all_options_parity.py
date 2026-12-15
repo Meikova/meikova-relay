@@ -488,6 +488,109 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("type === 'desktop_switched'", server_src)
         self.assertIn("msg.type === 'desktop_switched'", app_src)
 
+    def test_smooth_realtime_audio_pipeline_end_to_end(self):
+        """Verifies end-to-end smooth real-time audio streaming architecture:
+        1. WASAPI loopback polls at 4ms (never 50ms), normalizes float/PCM/surround/44.1kHz -> 48kHz stereo 20ms frames,
+           and maintains a 600ms silence hangover so speech/quiet music never chop.
+        2. HostService._encode_opus_packets buffers sub-20ms chunks cleanly (returns [] instead of None -> zero double-play
+           PCM+Opus bug), emits 1 standalone MKA1 packet per 20ms Opus frame (never concatenating 2 packets), and resamples 44.1kHz.
+        3. HostService audio_queue has >=32 slots and routes MKA1 over WebRTC P2P when open; Relay Server allows 2MB headroom.
+        4. Web Client MeikovaAudioRingProcessor implements adaptive jitter priming, click-free fade-in/out & crossfade, and resampling."""
+        import numpy as np
+        from host_agent.audio_capture import (
+            WASAPI_ACTIVE_SLEEP_SEC,
+            SILENCE_HANGOVER_SEC,
+            FRAME_BYTES_20MS,
+            TARGET_SAMPLE_RATE,
+            convert_raw_to_stereo_pcm16,
+            _StereoPCMResampler,
+            _detect_wasapi_is_float,
+        )
+        from host_agent.host_service import HostService, MKA1_MAGIC
+
+        # 1. WASAPI timing, format detection, vectorized conversion, surround downmix, and 44.1 -> 48kHz resampling
+        self.assertLessEqual(WASAPI_ACTIVE_SLEEP_SEC, 0.005)
+        self.assertGreaterEqual(SILENCE_HANGOVER_SEC, 0.5)
+        self.assertEqual(FRAME_BYTES_20MS, 3840)
+        self.assertEqual(TARGET_SAMPLE_RATE, 48000)
+        self.assertTrue(_detect_wasapi_is_float(3, 32))
+        self.assertFalse(_detect_wasapi_is_float(1, 16))
+        self.assertTrue(_detect_wasapi_is_float(0xFFFE, 32, bytes.fromhex("0300000000001000800000aa00389b71")))
+        self.assertFalse(_detect_wasapi_is_float(0xFFFE, 32, bytes.fromhex("0100000000001000800000aa00389b71")))
+
+        # Float32 5.1 surround -> stereo PCM16
+        f32_51 = np.full((480, 6), 0.25, dtype=np.float32)
+        pcm_st, peak = convert_raw_to_stereo_pcm16(f32_51.tobytes(), 6, 32, is_float=True)
+        self.assertEqual(len(pcm_st), 480 * 2 * 2)
+        self.assertGreater(peak, 0.2)
+
+        # 44.1kHz stereo -> 48kHz stereo stateful resampler
+        res = _StereoPCMResampler(44100, 48000)
+        t44 = np.linspace(0, 0.1, 4410, endpoint=False)
+        sig44 = (np.sin(2 * np.pi * 440 * t44) * 12000).astype(np.int16)
+        st44 = np.column_stack((sig44, sig44)).tobytes()
+        out48 = res.process(st44)
+        self.assertGreater(len(out48), len(st44), "44.1kHz -> 48kHz resample must expand frame count cleanly")
+
+        # 2. HostService Opus framing: sub-20ms 10ms chunk returns [] (NOT None -> zero PCM double-play),
+        #    two 10ms chunks produce 1 MKA1 packet, and 40ms input produces 2 separate MKA1 packets (never glued!)
+        svc = HostService(relay_url="ws://127.0.0.1:8080", room_id="AUD-SMOOTH", pin="123456")
+        self.addCleanup(svc.stop)
+        t10 = np.linspace(0, 0.01, 480, endpoint=False)
+        s10 = (np.sin(2 * np.pi * 440 * t10) * 14000).astype(np.int16)
+        pcm_10ms = np.column_stack((s10, s10)).tobytes()
+
+        pkts_first = svc._encode_opus_packets(pcm_10ms, 48000, 2)
+        self.assertIsInstance(pkts_first, list, "Sub-20ms Opus buffer must return [] (list), NEVER None (prevents PCM double-play!)")
+        self.assertEqual(len(pkts_first), 0)
+
+        pkts_second = svc._encode_opus_packets(pcm_10ms, 48000, 2)
+        self.assertIsInstance(pkts_second, list)
+        self.assertEqual(len(pkts_second), 1)
+        self.assertEqual(pkts_second[0][:4], MKA1_MAGIC)
+
+        pcm_40ms = pcm_10ms * 4
+        pkts_40ms = svc._encode_opus_packets(pcm_40ms, 48000, 2)
+        self.assertIsInstance(pkts_40ms, list)
+        self.assertEqual(len(pkts_40ms), 2, "40ms PCM must produce 2 separate standalone MKA1 Opus packets (never concatenated!)")
+        for p in pkts_40ms:
+            self.assertEqual(p[:4], MKA1_MAGIC)
+            self.assertLess(len(p), 1000)
+
+        # 3. Verify _on_audio_chunk does NOT fall back to raw PCM JSON when Opus is enabled and buffering 10ms chunk
+        enqueued = []
+        class _DummyLoop:
+            def is_running(self): return True
+            def call_soon_threadsafe(self, fn, *args): enqueued.append(args[0])
+        svc._reset_opus_encoder()
+        svc.audio_enabled = True
+        svc.has_active_client = True
+        svc._audio_opus_enabled = True
+        svc.audio_queue = object()
+        svc.loop = _DummyLoop()
+        svc._on_audio_chunk(pcm_10ms, 48000, 2)
+        self.assertEqual(len(enqueued), 0, "First 10ms chunk must buffer silently instead of double-sending raw PCM JSON")
+        svc._on_audio_chunk(pcm_10ms, 48000, 2)
+        self.assertEqual(len(enqueued), 1)
+        self.assertIsInstance(enqueued[0], bytes)
+        self.assertEqual(enqueued[0][:4], MKA1_MAGIC)
+
+        # 4. Source invariants across Host, Relay Server, and Web Client
+        host_src = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+
+        self.assertIn("asyncio.Queue(maxsize=32)", host_src)
+        self.assertIn("mgr.send_frame_to_peers(bytes(msg), reliable=True)", host_src)
+        self.assertIn("client.ws.bufferedAmount < 2 * 1024 * 1024", server_src)
+        self.assertIn("this.targetPrimeFrames", web_app)
+        self.assertIn("this.underrunBoostMs", web_app)
+        self.assertIn("this.fadeInRemaining", web_app)
+        self.assertIn("resampleStereoLinear", web_app)
+        self.assertIn("pendingWorkletChunks", web_app)
+        self.assertEqual(web_app, pub_app, "web-client/js/app.js and relay-server/public/js/app.js must be identical")
+
 
 if __name__ == "__main__":
     unittest.main()

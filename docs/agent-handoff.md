@@ -336,3 +336,20 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Fix:** Added `_make_compat_ssl_context()` (keeps full `CERT_REQUIRED` + `check_hostname=True` TLS verification while clearing `VERIFY_X509_STRICT`) plus Windows native `curl.exe` SChannel fallback and `CREATE_NO_WINDOW` in `host_agent/virtual_audio.py` and `host_agent/virtual_display.py`.
 - **Verification:** `py_compile`, rebuilt `relay-server/agent-package.zip` (`1,013,444 bytes`), `test_all_options_parity` + `test_virtual_display` (**Ran 26 tests in 9.197s — OK, Exit Code 0**).
 - **Release:** Bumped to `v1.13.5`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.5`, pushed `origin main` and `origin v1.13.5` with `[build] [release]`.
+
+
+---
+
+## 21. Smooth Real-Time Audio Pipeline Overhaul (End-to-End Stutter Elimination)
+- **Root Causes Found Across Host -> Relay -> Web Client:**
+  1. `host_agent/audio_capture.py`: `time.sleep(0.05)` (50ms) inside WASAPI loopback loop vs 10ms WASAPI packet cadence caused 50ms burst/silence waves and WASAPI buffer overflows; pure-Python per-sample float->int16 loop blocked GIL; 0ms silence gate chopped speech pauses; non-48kHz devices (e.g. VB-CABLE at 44.1kHz) or surround devices were not normalized.
+  2. `host_agent/host_service.py`: `libopus` requires 20ms (960-sample) frames; feeding 10ms (480-sample) WASAPI chunks returned `[]` -> `_encode_opus_packet` returned `None` -> `_on_audio_chunk` fell back to sending raw Base64 PCM JSON (`audio_chunk`) on odd chunks and Opus `MKA1` (containing both chunks!) on even chunks (playing odd 10ms audio slices TWICE!). Furthermore, `b"".join(bytes(p) for p in pkts)` glued 2 Opus packets into 1 `MKA1` packet after bursts, breaking WebCodecs `AudioDecoder`; `audio_queue` had only 6 slots.
+  3. `relay-server/server.js`: `isAudioMka1` dropped ~240-byte Opus packets whenever `client.ws.bufferedAmount >= 256 KB` (exceeded by a single 2K IDR video keyframe).
+  4. `web-client/js/app.js`: `MeikovaAudioRingProcessor` had 0ms jitter priming (instant underrun crackling on 35ms WAN), hard-trimmed without crossfade (clicks/pops), hardcoded `48000` instead of Worklet `sampleRate`, and lacked client-side resampling when OS `AudioContext` ran at 44.1kHz.
+- **Fixes Applied:**
+  - `host_agent/audio_capture.py`: Tight inner WASAPI drain loop + `4ms` active poll (`20ms` idle), 200ms WASAPI shared buffer, `WAVEFORMATEXTENSIBLE` SubFormat detection, vectorized NumPy float/int16/int32 + mono/5.1->stereo normalization, stateful `48kHz` `libswresample`/NumPy resampling, exact 20ms (`960 samples = 3840 bytes`) accumulator, and `600ms` silence hangover.
+  - `host_agent/host_service.py`: Thread-safe `_encode_opus_packets()` with 96kbps `libopus`, `48kHz` resampler safety net, exact 20ms slicing emitting 1 standalone `MKA1` packet per Opus frame (returns `[]` while buffering, never falling back to duplicate PCM JSON), `audio_queue = asyncio.Queue(maxsize=32)`, and WebRTC P2P (`rtc_media_rel`) fast-path for `MKA1` in `_send_audio_loop`.
+  - `relay-server/server.js`: Raised `isAudioMka1` drop threshold from `256 KB` to `2 MB`.
+  - `web-client/js/app.js` (synced verbatim to `relay-server/public/js/app.js`): Adaptive jitter buffer (`MeikovaAudioRingProcessor`) with RTT-aware priming (`55–120ms`) + self-healing underrun boost (`+15ms` up to `+60ms`, decaying after 10s glitch-free), 128-sample linear fade-in, smooth underrun fade-out, click-free 64-sample crossfade on backlog trim, `resampleStereoLinear`, `pendingWorkletChunks` startup queue, and zero-copy transferable `ArrayBuffer`s.
+- **Verification:** `node --check` (`web-client/js/app.js`, `relay-server/public/js/app.js`, `relay-server/server.js`), `py_compile`, rebuilt `relay-server/agent-package.zip`, and `unittest tests.test_all_options_parity tests.test_realtime_streaming_perf tests.test_virtual_audio tests.test_extended_features` (**Ran 45 tests in 5.433s — OK, Exit Code 0**).
+- **Release:** Bumped to `v1.13.6`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.6`, pushed `origin main` and `origin v1.13.6` with `[build] [release]`.

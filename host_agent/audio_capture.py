@@ -4,9 +4,199 @@ import array
 import struct
 import logging
 import threading
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
 
 logger = logging.getLogger("MeikovaAudio")
+
+# Canonical audio output format matching Opus/WebCodecs native clock (48kHz stereo, 20ms = 960 frames)
+TARGET_SAMPLE_RATE = 48000
+TARGET_CHANNELS = 2
+FRAME_DURATION_MS = 20
+FRAME_SAMPLES_20MS = (TARGET_SAMPLE_RATE * FRAME_DURATION_MS) // 1000  # 960
+FRAME_BYTES_20MS = FRAME_SAMPLES_20MS * TARGET_CHANNELS * 2            # 3840 bytes (PCM16 stereo)
+
+# Active WASAPI polling (4ms << 10ms WASAPI packet period) prevents 50ms burst/overflow stuttering
+WASAPI_ACTIVE_SLEEP_SEC = 0.004
+WASAPI_IDLE_SLEEP_SEC = 0.020
+SILENCE_HANGOVER_SEC = 0.60
+
+# WAVEFORMATEXTENSIBLE SubFormat GUIDs (little-endian bytes)
+_GUID_IEEE_FLOAT = bytes.fromhex("0300000000001000800000aa00389b71")
+_GUID_PCM = bytes.fromhex("0100000000001000800000aa00389b71")
+
+
+def _detect_wasapi_is_float(w_format_tag: int, bits_per_sample: int, subformat_bytes: bytes = b"") -> bool:
+    """Determines whether a WASAPI mix format payload is IEEE 754 float32 or integer PCM."""
+    if w_format_tag == 3:  # WAVE_FORMAT_IEEE_FLOAT
+        return True
+    if w_format_tag == 1:  # WAVE_FORMAT_PCM
+        return False
+    if w_format_tag == 0xFFFE and len(subformat_bytes) >= 16:  # WAVE_FORMAT_EXTENSIBLE
+        if subformat_bytes[:16] == _GUID_IEEE_FLOAT:
+            return True
+        if subformat_bytes[:16] == _GUID_PCM:
+            return False
+    return bits_per_sample == 32
+
+
+def convert_raw_to_stereo_pcm16(
+    raw_bytes: bytes,
+    channels: int,
+    bits_per_sample: int,
+    is_float: bool = True,
+) -> Tuple[bytes, float]:
+    """Converts WASAPI captured PCM/float bytes into interleaved stereo int16 PCM and returns (pcm16_bytes, peak_abs).
+    Vectorized with NumPy (releases GIL, ~0.02ms/chunk) with safe pure-Python fallback."""
+    if not raw_bytes or channels <= 0:
+        return b"", 0.0
+
+    if _np is not None:
+        if is_float and bits_per_sample == 32:
+            usable = len(raw_bytes) - (len(raw_bytes) % (4 * channels))
+            if usable <= 0:
+                return b"", 0.0
+            arr = _np.frombuffer(raw_bytes, dtype=_np.float32, count=usable // 4).reshape(-1, channels)
+            # Guard against NaN/Inf from buggy audio drivers
+            if not _np.isfinite(arr).all():
+                arr = _np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+            peak = float(_np.max(_np.abs(arr))) if arr.size else 0.0
+            if channels == 1:
+                stereo = _np.repeat(arr, 2, axis=1)
+            elif channels == 2:
+                stereo = arr
+            else:
+                # Downmix surround (5.1/7.1) safely: front L/R + center mix
+                left = arr[:, 0]
+                right = arr[:, 1]
+                if channels >= 3:
+                    center = arr[:, 2] * 0.7071
+                    left = left + center
+                    right = right + center
+                stereo = _np.column_stack((left, right))
+            pcm16 = (_np.clip(stereo, -1.0, 1.0) * 32767.0).astype(_np.int16)
+            return pcm16.tobytes(), peak
+
+        if bits_per_sample == 16:
+            usable = len(raw_bytes) - (len(raw_bytes) % (2 * channels))
+            if usable <= 0:
+                return b"", 0.0
+            arr = _np.frombuffer(raw_bytes, dtype=_np.int16, count=usable // 2).reshape(-1, channels)
+            peak = float(_np.max(_np.abs(arr))) / 32768.0 if arr.size else 0.0
+            if channels == 1:
+                stereo = _np.repeat(arr, 2, axis=1)
+            elif channels == 2:
+                stereo = arr
+            else:
+                stereo = arr[:, :2]
+            return _np.ascontiguousarray(stereo, dtype=_np.int16).tobytes(), peak
+
+        if bits_per_sample == 32 and not is_float:
+            usable = len(raw_bytes) - (len(raw_bytes) % (4 * channels))
+            if usable <= 0:
+                return b"", 0.0
+            arr = (_np.frombuffer(raw_bytes, dtype=_np.int32, count=usable // 4).reshape(-1, channels) >> 16).astype(_np.int16)
+            peak = float(_np.max(_np.abs(arr))) / 32768.0 if arr.size else 0.0
+            if channels == 1:
+                stereo = _np.repeat(arr, 2, axis=1)
+            elif channels == 2:
+                stereo = arr
+            else:
+                stereo = arr[:, :2]
+            return _np.ascontiguousarray(stereo, dtype=_np.int16).tobytes(), peak
+
+    # Pure-Python fallback (minimal headless envs without NumPy)
+    if is_float and bits_per_sample == 32:
+        in_array = array.array('f')
+        usable = len(raw_bytes) - (len(raw_bytes) % (4 * channels))
+        in_array.frombytes(raw_bytes[:usable])
+        if not in_array:
+            return b"", 0.0
+        peak = max((abs(x) for x in in_array[::max(1, channels * 2)]), default=0.0)
+        if channels == 2:
+            pcm16 = array.array('h', (int(max(-1.0, min(1.0, x)) * 32767) for x in in_array))
+            return pcm16.tobytes(), float(peak)
+        out = array.array('h')
+        for idx in range(0, len(in_array), channels):
+            l = int(max(-1.0, min(1.0, in_array[idx])) * 32767)
+            r = int(max(-1.0, min(1.0, in_array[idx + 1])) * 32767) if channels > 1 else l
+            out.append(l)
+            out.append(r)
+        return out.tobytes(), float(peak)
+
+    if bits_per_sample == 16:
+        in_array = array.array('h')
+        usable = len(raw_bytes) - (len(raw_bytes) % (2 * channels))
+        in_array.frombytes(raw_bytes[:usable])
+        if not in_array:
+            return b"", 0.0
+        peak = max((abs(x) for x in in_array[::max(1, channels * 2)]), default=0) / 32768.0
+        if channels == 2:
+            return raw_bytes[:usable], float(peak)
+        out = array.array('h')
+        for idx in range(0, len(in_array), channels):
+            l = in_array[idx]
+            r = in_array[idx + 1] if channels > 1 else l
+            out.append(l)
+            out.append(r)
+        return out.tobytes(), float(peak)
+
+    return b"", 0.0
+
+
+class _StereoPCMResampler:
+    """Stateful stereo int16 PCM resampler to 48000 Hz using PyAV libswresample (or NumPy linear fallback)."""
+
+    def __init__(self, src_rate: int, dst_rate: int = TARGET_SAMPLE_RATE):
+        self.src_rate = int(src_rate)
+        self.dst_rate = int(dst_rate)
+        self._av = None
+        self._resampler = None
+        if self.src_rate != self.dst_rate:
+            try:
+                import av as _av
+                self._av = _av
+                self._resampler = _av.AudioResampler(format="s16", layout="stereo", rate=self.dst_rate)
+            except Exception:
+                self._av = None
+                self._resampler = None
+
+    def process(self, pcm16_stereo: bytes) -> bytes:
+        if not pcm16_stereo or self.src_rate == self.dst_rate:
+            return pcm16_stereo
+        if self._resampler is not None and self._av is not None and _np is not None:
+            try:
+                n_frames = len(pcm16_stereo) // 4
+                if n_frames <= 0:
+                    return b""
+                arr = _np.frombuffer(pcm16_stereo[: n_frames * 4], dtype=_np.int16).reshape(1, n_frames * 2)
+                af = self._av.AudioFrame.from_ndarray(arr, format="s16", layout="stereo")
+                af.sample_rate = self.src_rate
+                out_frames = self._resampler.resample(af)
+                if not out_frames:
+                    return b""
+                return b"".join(f.to_ndarray().tobytes() for f in out_frames)
+            except Exception:
+                pass
+        # NumPy linear interpolation fallback
+        if _np is not None:
+            n_in = len(pcm16_stereo) // 4
+            if n_in <= 1:
+                return pcm16_stereo
+            arr = _np.frombuffer(pcm16_stereo[: n_in * 4], dtype=_np.int16).reshape(n_in, 2).astype(_np.float32)
+            n_out = max(1, int(round(n_in * self.dst_rate / self.src_rate)))
+            x_old = _np.linspace(0.0, 1.0, n_in, endpoint=False)
+            x_new = _np.linspace(0.0, 1.0, n_out, endpoint=False)
+            out_l = _np.interp(x_new, x_old, arr[:, 0])
+            out_r = _np.interp(x_new, x_old, arr[:, 1])
+            out = _np.column_stack((out_l, out_r)).clip(-32768.0, 32767.0).astype(_np.int16)
+            return out.tobytes()
+        return pcm16_stereo
+
 
 class AudioCapture:
     """Captures system audio playback loopback via native Windows WASAPI."""
@@ -155,14 +345,24 @@ class AudioCapture:
         v_call(p_client, 8, [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(pwfx))
 
         wfx_bytes = ctypes.string_at(pwfx, 18)
-        wFormatTag, nChannels, nSamplesPerSec, nAvgBytesPerSec, nBlockAlign, wBitsPerSample = struct.unpack('<HHIIHH', wfx_bytes[:16])
-        self.sample_rate = nSamplesPerSec
-        self.channels = nChannels
-        bytes_per_sample = wBitsPerSample // 8
+        wFormatTag, nChannels, nSamplesPerSec, nAvgBytesPerSec, nBlockAlign, wBitsPerSample, cbSize = struct.unpack('<HHIIHHH', wfx_bytes[:18])
+        subformat_bytes = b""
+        if wFormatTag == 0xFFFE and cbSize >= 22:
+            try:
+                ext_bytes = ctypes.string_at(pwfx, 40)
+                subformat_bytes = ext_bytes[24:40]
+            except Exception:
+                subformat_bytes = b""
+        is_float_fmt = _detect_wasapi_is_float(wFormatTag, wBitsPerSample, subformat_bytes)
+
+        # Normalize captured output to canonical 48kHz stereo PCM16 (exact match for Opus & WebCodecs)
+        self.sample_rate = TARGET_SAMPLE_RATE
+        self.channels = TARGET_CHANNELS
+        resampler = _StereoPCMResampler(nSamplesPerSec, TARGET_SAMPLE_RATE)
 
         # AUDCLNT_SHAREMODE_SHARED=0, AUDCLNT_STREAMFLAGS_LOOPBACK=0x00020000
-        # Buffer duration 100ms (1,000,000 in 100ns units)
-        hr = v_call(p_client, 3, [ctypes.c_int, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p], 0, 0x00020000, 1000000, 0, pwfx, None)
+        # 200ms ring buffer (2,000,000 in 100ns units) gives generous OS-scheduler headroom with 0ms added latency
+        hr = v_call(p_client, 3, [ctypes.c_int, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p], 0, 0x00020000, 2000000, 0, pwfx, None)
         if hr != 0:
             ole32.CoUninitialize()
             raise RuntimeError(f"IAudioClient::Initialize loopback failed: {hex(hr & 0xffffffff)}")
@@ -175,7 +375,10 @@ class AudioCapture:
 
         # Start capture
         v_call(p_client, 10, [])
-        logger.info(f"[AudioCapture] WASAPI loopback active: {self.channels} channels @ {self.sample_rate}Hz ({wBitsPerSample}-bit)")
+        logger.info(
+            f"[AudioCapture] WASAPI loopback active: native {nChannels}ch @ {nSamplesPerSec}Hz "
+            f"({wBitsPerSample}-bit {'float' if is_float_fmt else 'pcm'}) -> normalized {TARGET_CHANNELS}ch @ {TARGET_SAMPLE_RATE}Hz (20ms frames)"
+        )
 
         p_data = ctypes.c_void_p()
         num_frames = wintypes.UINT()
@@ -183,61 +386,81 @@ class AudioCapture:
         pos = ctypes.c_uint64()
         qpc = ctypes.c_uint64()
 
+        pcm_accum = bytearray()
+        last_sound_time = 0.0
         last_chunk_time = 0.0
-        chunk_frames = int(self.sample_rate * 0.04)
-        silent_chunk = b'\x00' * (chunk_frames * self.channels * 2)
+        silent_20ms = b'\x00' * FRAME_BYTES_20MS
 
         try:
             while self.running:
-                packet_size = wintypes.UINT()
-                hr = v_call(p_capture, 5, [ctypes.POINTER(wintypes.UINT)], ctypes.byref(packet_size))
-                if hr == 0 and packet_size.value > 0:
+                drained_any = False
+                # Drain ALL immediately available WASAPI packets back-to-back without sleeping in between
+                while self.running:
+                    packet_size = wintypes.UINT()
+                    hr = v_call(p_capture, 5, [ctypes.POINTER(wintypes.UINT)], ctypes.byref(packet_size))
+                    if hr != 0 or packet_size.value == 0:
+                        break
+                    drained_any = True
                     hr = v_call(
                         p_capture, 3,
                         [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64)],
                         ctypes.byref(p_data), ctypes.byref(num_frames), ctypes.byref(flags), ctypes.byref(pos), ctypes.byref(qpc)
                     )
-                    if hr == 0 and num_frames.value > 0:
-                        is_silent = bool(flags.value & 2) or (not p_data.value)
-                        out_bytes = None
-                        if not is_silent:
-                            raw_floats = ctypes.string_at(p_data.value, num_frames.value * nBlockAlign)
-                            if wBitsPerSample == 32:
-                                in_array = array.array('f')
-                                in_array.frombytes(raw_floats)
-                                # Audio presence check: avoid flooding silent packets
-                                if any(abs(x) > 0.0005 for x in in_array[::8]):
-                                    pcm16 = array.array('h', (int(max(-1.0, min(1.0, x)) * 32767) for x in in_array))
-                                    out_bytes = pcm16.tobytes()
-                                else:
-                                    is_silent = True
-                            else:
-                                if any(b != 0 for b in raw_floats[::16]):
-                                    out_bytes = raw_floats
-                                else:
-                                    is_silent = True
+                    if hr != 0:
+                        break
+                    frames_got = int(num_frames.value)
+                    if frames_got > 0:
+                        now = time.monotonic()
+                        flag_silent = bool(flags.value & 2) or (not p_data.value)
+                        pcm48 = b""
+                        has_audio = False
 
-                        now = time.time()
-                        if out_bytes and not is_silent:
+                        if not flag_silent:
+                            raw_bytes = ctypes.string_at(p_data.value, frames_got * nBlockAlign)
+                            pcm_stereo, peak = convert_raw_to_stereo_pcm16(raw_bytes, nChannels, wBitsPerSample, is_float_fmt)
+                            if peak > 0.0003:
+                                has_audio = True
+                                last_sound_time = now
+                            if pcm_stereo and (has_audio or (now - last_sound_time) <= SILENCE_HANGOVER_SEC):
+                                pcm48 = resampler.process(pcm_stereo)
+                        elif (now - last_sound_time) <= SILENCE_HANGOVER_SEC:
+                            # Keep continuous zero-filled stream during 600ms silence hangover so speech pauses never chop
+                            out_frames = max(1, int(round(frames_got * TARGET_SAMPLE_RATE / max(1, nSamplesPerSec))))
+                            pcm48 = b'\x00' * (out_frames * TARGET_CHANNELS * 2)
+
+                        if pcm48:
+                            pcm_accum.extend(pcm48)
+                            # Emit exact 20ms (960-sample = 3840-byte) frames 1-to-1 with libopus native frame size
+                            while len(pcm_accum) >= FRAME_BYTES_20MS:
+                                frame_bytes = bytes(pcm_accum[:FRAME_BYTES_20MS])
+                                del pcm_accum[:FRAME_BYTES_20MS]
+                                if self.on_chunk:
+                                    self.on_chunk(frame_bytes, TARGET_SAMPLE_RATE, TARGET_CHANNELS)
+                                last_chunk_time = now
+                        elif (now - last_sound_time) > SILENCE_HANGOVER_SEC and pcm_accum:
+                            # Flush remaining tail padded cleanly with zeros once hangover expires
+                            if len(pcm_accum) < FRAME_BYTES_20MS:
+                                pcm_accum.extend(b'\x00' * (FRAME_BYTES_20MS - len(pcm_accum)))
+                            frame_bytes = bytes(pcm_accum[:FRAME_BYTES_20MS])
+                            pcm_accum.clear()
                             if self.on_chunk:
-                                self.on_chunk(out_bytes, self.sample_rate, self.channels)
-                            last_chunk_time = now
-                        elif now - last_chunk_time >= 1.0:
-                            # Periodic keepalive instead of flooding 25 silent packets/sec
-                            if self.on_chunk:
-                                self.on_chunk(silent_chunk, self.sample_rate, self.channels)
+                                self.on_chunk(frame_bytes, TARGET_SAMPLE_RATE, TARGET_CHANNELS)
                             last_chunk_time = now
 
-                        v_call(p_capture, 4, [wintypes.UINT], num_frames.value)
+                    v_call(p_capture, 4, [wintypes.UINT], num_frames.value)
+
+                now = time.monotonic()
+                if now - last_chunk_time >= 1.0:
+                    # Lightweight 20ms keepalive when mixer is silent or idle (confirms live pipeline)
+                    if self.on_chunk:
+                        self.on_chunk(silent_20ms, TARGET_SAMPLE_RATE, TARGET_CHANNELS)
+                    last_chunk_time = now
+                # 4ms active poll (<< 10ms WASAPI packet period) guarantees smooth steady capture with zero burstiness;
+                # drops to 20ms sleep only after >1s of full silence.
+                if (now - last_sound_time) <= 1.0:
+                    time.sleep(WASAPI_ACTIVE_SLEEP_SEC)
                 else:
-                    now = time.time()
-                    if now - last_chunk_time >= 1.0:
-                        # Periodic keepalive when mixer buffer is empty
-                        if self.on_chunk:
-                            self.on_chunk(silent_chunk, self.sample_rate, self.channels)
-                        last_chunk_time = now
-                    # Sleep 50ms when idle to eliminate CPU drain and WebSocket congestion
-                    time.sleep(0.05)
+                    time.sleep(WASAPI_IDLE_SLEEP_SEC)
         finally:
             try:
                 v_call(p_client, 11, []) # Stop

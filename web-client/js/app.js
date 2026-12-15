@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.13.5';
+    const PWA_VER = '1.13.6';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -4900,6 +4900,11 @@
     if (typeof opusAudioDecoder !== 'undefined' && opusAudioDecoder) {
       try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
       opusAudioDecoder = null;
+      opusConfiguredRate = 0;
+      opusConfiguredCh = 0;
+    }
+    if (typeof pendingWorkletChunks !== 'undefined') {
+      pendingWorkletChunks.length = 0;
     }
     if (typeof audioWorkletNode !== 'undefined' && audioWorkletNode && audioWorkletNode.port) {
       try { audioWorkletNode.port.postMessage({ type: 'reset' }); } catch (_) {}
@@ -5184,7 +5189,10 @@
     if (opusAudioDecoder) {
       try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
       opusAudioDecoder = null;
+      opusConfiguredRate = 0;
+      opusConfiguredCh = 0;
     }
+    pendingWorkletChunks.length = 0;
     const rvEl = document.getElementById('remoteVideo');
     if (rvEl) {
       try { rvEl.srcObject = null; } catch (_) {}
@@ -8524,20 +8532,60 @@
     URL.revokeObjectURL(url);
   }
 
-  // --- LIVE AUDIO STREAMING ENGINE (WASAPI/OPUS -> AUDIOWORKLET RING BUFFER) ---
+  // --- LIVE AUDIO STREAMING ENGINE (WASAPI/OPUS -> ADAPTIVE JITTER AUDIOWORKLET RING BUFFER) ---
   let isAudioStreaming = false;
   let hostHasAudioOutput = true;
   let hasAutoEnabledAudio = false;
   let audioContext = null;
   let audioWorkletNode = null;
   let audioWorkletLoading = false;
+  let pendingWorkletChunks = [];
   let opusAudioDecoder = null;
+  let opusConfiguredRate = 0;
+  let opusConfiguredCh = 0;
   let opusDecodeTimestamp = 0;
+  let lastWorkletRttSyncTs = 0;
   let nextAudioScheduledTime = 0;
+
+  function resampleStereoLinear(leftIn, rightIn, srcRate, dstRate) {
+    if (!srcRate || !dstRate || srcRate === dstRate || leftIn.length <= 1) {
+      return { left: leftIn, right: rightIn };
+    }
+    const ratio = srcRate / dstRate;
+    const outLen = Math.max(1, Math.round(leftIn.length / ratio));
+    const outL = new Float32Array(outLen);
+    const outR = new Float32Array(outLen);
+    const maxIdx = leftIn.length - 1;
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const nextIdx = idx < maxIdx ? idx + 1 : maxIdx;
+      outL[i] = leftIn[idx] + (leftIn[nextIdx] - leftIn[idx]) * frac;
+      outR[i] = rightIn[idx] + (rightIn[nextIdx] - rightIn[idx]) * frac;
+    }
+    return { left: outL, right: outR };
+  }
+
+  function syncAudioWorkletJitterConfig(force = false) {
+    if (!audioWorkletNode || !audioWorkletNode.port) return;
+    const now = performance.now();
+    if (!force && (now - lastWorkletRttSyncTs) < 2000) return;
+    lastWorkletRttSyncTs = now;
+    const rttMs = (typeof lastMeasuredRttMs === 'number' && Number.isFinite(lastMeasuredRttMs) && lastMeasuredRttMs > 0)
+      ? lastMeasuredRttMs
+      : 35;
+    try {
+      audioWorkletNode.port.postMessage({ type: 'config', rttMs });
+    } catch (_) {}
+  }
 
   function initAudioContext() {
     if (!audioContext) {
-      audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 });
+      audioContext = new (window.AudioContext || window.webkitAudioContext)({
+        sampleRate: 48000,
+        latencyHint: 'interactive'
+      });
     }
     if (audioContext.state === 'suspended') {
       audioContext.resume().catch(() => {});
@@ -8548,31 +8596,78 @@
 class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.capacity = 48000;
+    const sr = (typeof sampleRate === 'number' && sampleRate > 0) ? sampleRate : 48000;
+    this.sr = sr;
+    this.capacity = Math.max(48000, Math.floor(sr * 1.0));
     this.left = new Float32Array(this.capacity);
     this.right = new Float32Array(this.capacity);
     this.writePos = 0;
     this.readPos = 0;
     this.available = 0;
-    this.maxTargetFrames = Math.floor(48000 * 0.14);
+    this.basePrimeMs = 85;
+    this.underrunBoostMs = 0;
+    this.smoothBlocksSinceUnderrun = 0;
+    this.targetPrimeFrames = Math.floor(sr * 0.085);
+    this.trimTargetFrames = Math.floor(sr * 0.10);
+    this.maxTargetFrames = Math.floor(sr * 0.24);
+    this.priming = true;
+    this.fadeInRemaining = 0;
+    this.fadeInTotal = 128;
     this.lastL = 0;
     this.lastR = 0;
+    this._recomputeThresholds = () => {
+      const primeMs = Math.min(180, Math.max(50, this.basePrimeMs + this.underrunBoostMs));
+      const trimMs = Math.min(200, primeMs + 15);
+      const maxMs = Math.min(380, Math.max(180, primeMs + 155));
+      this.targetPrimeFrames = Math.floor(this.sr * (primeMs / 1000));
+      this.trimTargetFrames = Math.floor(this.sr * (trimMs / 1000));
+      this.maxTargetFrames = Math.floor(this.sr * (maxMs / 1000));
+    };
     this.port.onmessage = (ev) => {
       const msg = ev.data;
       if (!msg) return;
       if (msg.type === 'reset') {
         this.writePos = this.readPos = this.available = 0;
+        this.priming = true;
+        this.fadeInRemaining = 0;
+        this.underrunBoostMs = 0;
+        this.smoothBlocksSinceUnderrun = 0;
         this.lastL = this.lastR = 0;
+        this._recomputeThresholds();
+        return;
+      }
+      if (msg.type === 'config' && typeof msg.rttMs === 'number') {
+        const rtt = msg.rttMs;
+        this.basePrimeMs = rtt < 20 ? 55 : (rtt < 80 ? 85 : 120);
+        this._recomputeThresholds();
         return;
       }
       if (msg.type === 'pcm_f32' && msg.left) {
         const l = msg.left;
         const r = msg.right || msg.left;
         const n = l.length;
+        if (n <= 0) return;
         if (this.available + n > this.maxTargetFrames) {
-          const drop = Math.min(this.available, (this.available + n) - Math.floor(48000 * 0.045));
-          this.readPos = (this.readPos + drop) % this.capacity;
-          this.available -= drop;
+          const drop = Math.min(this.available, (this.available + n) - this.trimTargetFrames);
+          if (drop > 0) {
+            const oldL = this.left[this.readPos];
+            const oldR = this.right[this.readPos];
+            this.readPos = (this.readPos + drop) % this.capacity;
+            this.available -= drop;
+            // Click-free 64-sample crossfade at splice boundary after backlog trim
+            const xfade = Math.min(64, this.available);
+            for (let k = 0; k < xfade; k++) {
+              const idx = (this.readPos + k) % this.capacity;
+              const a = (k + 1) / (xfade + 1);
+              this.left[idx] = oldL * (1 - a) + this.left[idx] * a;
+              this.right[idx] = oldR * (1 - a) + this.right[idx] * a;
+            }
+          }
+        }
+        if (this.available + n > this.capacity) {
+          const overflow = (this.available + n) - this.capacity;
+          this.readPos = (this.readPos + overflow) % this.capacity;
+          this.available = Math.max(0, this.available - overflow);
         }
         for (let i = 0; i < n; i++) {
           this.left[this.writePos] = l[i];
@@ -8589,10 +8684,33 @@ class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
     const outL = out[0];
     const outR = out[1] || out[0];
     const n = outL.length;
+
+    // Adaptive jitter cushion: wait until targetPrimeFrames is buffered before playing
+    if (this.priming) {
+      if (this.available >= this.targetPrimeFrames) {
+        this.priming = false;
+        this.fadeInRemaining = this.fadeInTotal;
+      } else {
+        for (let i = 0; i < n; i++) {
+          this.lastL *= 0.90;
+          this.lastR *= 0.90;
+          outL[i] = this.lastL;
+          if (outR !== outL) outR[i] = this.lastR;
+        }
+        return true;
+      }
+    }
+
     if (this.available >= n) {
       for (let i = 0; i < n; i++) {
-        const l = this.left[this.readPos];
-        const r = this.right[this.readPos];
+        let l = this.left[this.readPos];
+        let r = this.right[this.readPos];
+        if (this.fadeInRemaining > 0) {
+          const g = (this.fadeInTotal - this.fadeInRemaining + 1) / this.fadeInTotal;
+          l *= g;
+          r *= g;
+          this.fadeInRemaining--;
+        }
         outL[i] = l;
         if (outR !== outL) outR[i] = r;
         this.readPos = (this.readPos + 1) % this.capacity;
@@ -8600,7 +8718,15 @@ class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
         this.lastR = r;
       }
       this.available -= n;
+      this.smoothBlocksSinceUnderrun++;
+      // Slowly decay underrun boost after ~10s (~3750 blocks @ 48kHz/128) of glitch-free playback
+      if (this.underrunBoostMs > 0 && this.smoothBlocksSinceUnderrun >= 3750) {
+        this.smoothBlocksSinceUnderrun = 0;
+        this.underrunBoostMs = Math.max(0, this.underrunBoostMs - 10);
+        this._recomputeThresholds();
+      }
     } else {
+      // Smooth fade-out on underrun and re-enter priming to rebuild a clean jitter cushion
       let i = 0;
       for (; i < this.available; i++) {
         const l = this.left[this.readPos];
@@ -8613,10 +8739,16 @@ class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
       }
       this.available = 0;
       for (; i < n; i++) {
-        this.lastL *= 0.92;
-        this.lastR *= 0.92;
+        this.lastL *= 0.90;
+        this.lastR *= 0.90;
         outL[i] = this.lastL;
         if (outR !== outL) outR[i] = this.lastR;
+      }
+      this.priming = true;
+      this.smoothBlocksSinceUnderrun = 0;
+      if (this.underrunBoostMs < 60) {
+        this.underrunBoostMs = Math.min(60, this.underrunBoostMs + 15);
+        this._recomputeThresholds();
       }
     }
     return true;
@@ -8631,8 +8763,16 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
           outputChannelCount: [2]
         });
         audioWorkletNode.connect(audioContext.destination);
+        syncAudioWorkletJitterConfig(true);
+        if (pendingWorkletChunks.length > 0) {
+          const queued = pendingWorkletChunks.splice(0, pendingWorkletChunks.length);
+          for (const item of queued) {
+            pushFloatAudioToWorklet(item.left, item.right, item.rate);
+          }
+        }
       }).catch(() => {
         audioWorkletNode = null;
+        pendingWorkletChunks.length = 0;
       }).finally(() => {
         try { URL.revokeObjectURL(workletBlobUrl); } catch (_) { }
         audioWorkletLoading = false;
@@ -8641,9 +8781,28 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     return audioContext;
   }
 
-  function pushFloatAudioToWorklet(leftF32, rightF32) {
+  function pushFloatAudioToWorklet(leftF32, rightF32, srcRate = 48000) {
+    let l = leftF32;
+    let r = (rightF32 && rightF32 !== leftF32) ? rightF32 : new Float32Array(leftF32);
+    const dstRate = (audioContext && audioContext.sampleRate) ? audioContext.sampleRate : 48000;
+    if (srcRate && dstRate && srcRate !== dstRate) {
+      const resampled = resampleStereoLinear(l, r, srcRate, dstRate);
+      l = resampled.left;
+      r = resampled.right;
+    }
     if (audioWorkletNode && audioWorkletNode.port) {
-      audioWorkletNode.port.postMessage({ type: 'pcm_f32', left: leftF32, right: rightF32 || leftF32 });
+      syncAudioWorkletJitterConfig(false);
+      audioWorkletNode.port.postMessage(
+        { type: 'pcm_f32', left: l, right: r },
+        [l.buffer, r.buffer]
+      );
+      return true;
+    }
+    if (audioWorkletLoading) {
+      if (pendingWorkletChunks.length >= 16) {
+        pendingWorkletChunks.shift();
+      }
+      pendingWorkletChunks.push({ left: l, right: r, rate: dstRate });
       return true;
     }
     return false;
@@ -8652,12 +8811,20 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   function handleMKA1OpusPacket(arrayBuf) {
     if (!isAudioStreaming || typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function') return;
     const dv = new DataView(arrayBuf);
-    const rate = dv.getUint16(4, false) || 48000;
-    const ch = dv.getUint8(6) || 2;
+    const rawRate = dv.getUint16(4, false) || 48000;
+    // RFC 6716 Opus WebCodecs supports only 8/12/16/24/48 kHz
+    const rate = (rawRate === 48000 || rawRate === 24000 || rawRate === 16000 || rawRate === 12000 || rawRate === 8000)
+      ? rawRate
+      : 48000;
+    const ch = dv.getUint8(6) >= 2 ? 2 : 1;
     const payload = new Uint8Array(arrayBuf, 7);
     if (!payload.byteLength) return;
     initAudioContext();
-    if (!opusAudioDecoder || opusAudioDecoder.state === 'closed') {
+    if (!opusAudioDecoder || opusAudioDecoder.state === 'closed' || opusConfiguredRate !== rate || opusConfiguredCh !== ch) {
+      if (opusAudioDecoder) {
+        try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
+        opusAudioDecoder = null;
+      }
       try {
         const audioEpoch = streamSessionEpoch;
         const dec = new AudioDecoder({
@@ -8668,6 +8835,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
             }
             try {
               const frames = audioData.numberOfFrames;
+              const decRate = audioData.sampleRate || rate;
               const left = new Float32Array(frames);
               const right = new Float32Array(frames);
               audioData.copyTo(left, { planeIndex: 0, format: 'f32-planar' });
@@ -8676,24 +8844,34 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
               } else {
                 right.set(left);
               }
-              pushFloatAudioToWorklet(left, right);
+              pushFloatAudioToWorklet(left, right, decRate);
             } catch (_) {}
             try { audioData.close(); } catch (_) {}
           },
           error: () => {
             if (audioEpoch === streamSessionEpoch && dec === opusAudioDecoder) {
               opusAudioDecoder = null;
+              opusConfiguredRate = 0;
+              opusConfiguredCh = 0;
             }
           }
         });
         opusAudioDecoder = dec;
+        opusConfiguredRate = rate;
+        opusConfiguredCh = ch;
+        opusDecodeTimestamp = 0;
         dec.configure({ codec: 'opus', sampleRate: rate, numberOfChannels: ch });
       } catch (_) {
         opusAudioDecoder = null;
+        opusConfiguredRate = 0;
+        opusConfiguredCh = 0;
         return;
       }
     }
     try {
+      if (typeof opusAudioDecoder.decodeQueueSize === 'number' && opusAudioDecoder.decodeQueueSize > 12) {
+        return;
+      }
       opusDecodeTimestamp += 20000;
       opusAudioDecoder.decode(new EncodedAudioChunk({ type: 'key', timestamp: opusDecodeTimestamp, data: payload }));
     } catch (_) {}
@@ -8715,15 +8893,16 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     const numFrames = Math.floor(int16Array.length / channels);
     if (numFrames <= 0) return;
 
-    if (audioWorkletNode && audioWorkletNode.port) {
+    if ((audioWorkletNode && audioWorkletNode.port) || audioWorkletLoading) {
       const left = new Float32Array(numFrames);
       const right = new Float32Array(numFrames);
       for (let i = 0; i < numFrames; i++) {
         left[i] = int16Array[i * channels] / 32768.0;
         right[i] = int16Array[i * channels + (channels > 1 ? 1 : 0)] / 32768.0;
       }
-      pushFloatAudioToWorklet(left, right);
-      return;
+      if (pushFloatAudioToWorklet(left, right, sampleRate)) {
+        return;
+      }
     }
 
     const audioBuf = ctx.createBuffer(channels, numFrames, sampleRate);
@@ -8739,8 +8918,8 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     source.connect(ctx.destination);
 
     const now = ctx.currentTime;
-    if (nextAudioScheduledTime < now || nextAudioScheduledTime > now + 0.18) {
-      nextAudioScheduledTime = now + 0.025;
+    if (nextAudioScheduledTime < now || nextAudioScheduledTime > now + 0.24) {
+      nextAudioScheduledTime = now + 0.085;
     }
 
     source.start(nextAudioScheduledTime);
@@ -8784,6 +8963,18 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   function updateAudioStreamUi(enabled) {
     const prev = isAudioStreaming;
     isAudioStreaming = enabled;
+    if (!enabled) {
+      pendingWorkletChunks.length = 0;
+      if (audioWorkletNode && audioWorkletNode.port) {
+        try { audioWorkletNode.port.postMessage({ type: 'reset' }); } catch (_) {}
+      }
+      if (opusAudioDecoder) {
+        try { if (opusAudioDecoder.state !== 'closed') opusAudioDecoder.close(); } catch (_) {}
+        opusAudioDecoder = null;
+        opusConfiguredRate = 0;
+        opusConfiguredCh = 0;
+      }
+    }
     if (btnToggleAudio) {
       btnToggleAudio.classList.toggle('btn-active', isAudioStreaming);
       audioSvgMuted?.classList.toggle('hidden', isAudioStreaming);

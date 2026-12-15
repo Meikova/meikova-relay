@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.13.5';
+let APP_VERSION = '1.13.6';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -3029,9 +3029,10 @@ wss.on('connection', (ws, req) => {
               const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
               const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
 
-              // Dedicated fast-path for MKA1 Opus audio packets: never overwrite queued video IDR keyframes or poison video ABR frame_acks!
+              // Dedicated fast-path for MKA1 Opus audio packets (~240B/20ms): never overwrite queued video IDR
+              // keyframes or poison video ABR frame_acks, and allow 2MB socket headroom so a 2K IDR burst never drops audio!
               if (isAudioMka1) {
-                if (client.ws.bufferedAmount < 256 * 1024) {
+                if (client.ws.bufferedAmount < 2 * 1024 * 1024) {
                   try { client.ws.send(message, { binary: true }, () => { }); } catch (_) { }
                 }
                 continue;

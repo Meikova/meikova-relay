@@ -1,6 +1,6 @@
 {
   "name": "meikova-relay-server",
-  "version": "1.13.5",
+  "version": "1.13.6",
   "description": "High-performance WebSocket Relay Server and Static File Host for Meikova Relay",
   "main": "server.js",
   "license": "MIT",

@@ -1070,7 +1070,7 @@
 
       'nav.home': 'Trang chủ',
       'ro.landing': 'TRANG CHỦ // GIỚI THIỆU',
-      'landing.badge': 'v1.13.5 // GPU H.264 & P2P // QOS EF 46 // WINDOWS • LINUX • MACOS • IPADOS',
+      'landing.badge': 'v1.13.6 // GPU H.264 & P2P // QOS EF 46 // WINDOWS • LINUX • MACOS • IPADOS',
       'landing.hero_title': 'Điều khiển máy trạm',
       'landing.hero_title_accent': 'Mượt như ngồi trực tiếp',
       'landing.hero_subtitle': 'Truyền hình ảnh 2K/4K 1:1 sắc nét 4:4:4 qua H.264/HEVC GPU & WebRTC P2P, ưu tiên băng thông QoS EF 46 chống nghẽn, mở khóa màn hình Windows SYSTEM/Winlogon và âm thanh Opus 2 chiều.',
@@ -2738,7 +2738,7 @@
 
       'nav.home': 'Home',
       'ro.landing': 'HOME // OVERVIEW',
-      'landing.badge': 'v1.13.5 // GPU H.264 & P2P // QOS EF 46 // WINDOWS • LINUX • MACOS • IPADOS',
+      'landing.badge': 'v1.13.6 // GPU H.264 & P2P // QOS EF 46 // WINDOWS • LINUX • MACOS • IPADOS',
       'landing.hero_title': 'Remote Workstation',
       'landing.hero_title_accent': 'Native Studio Precision',
       'landing.hero_subtitle': 'Crisp 2K/4K 1:1 4:4:4 streaming via hardware H.264/HEVC & WebRTC P2P, DSCP EF 46 bandwidth priority, Windows SYSTEM Winlogon/PIN unlock, and 2-way Opus audio.',

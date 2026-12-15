@@ -5,6 +5,7 @@ import time
 import json
 import base64
 import asyncio
+import threading
 import logging
 import argparse
 import unicodedata
@@ -74,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.5"
+APP_VERSION = "1.13.6"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -392,6 +393,7 @@ class HostService:
         self.audio_enabled = False
         self.has_audio_output = True
         self.audio_queue: Optional[asyncio.Queue] = None
+        self._opus_lock = threading.Lock()
 
         # Audio Playback (Client Mic -> Host Speakers)
         self.audio_playback = AudioPlayback()
@@ -629,54 +631,120 @@ class HostService:
             except Exception:
                 pass
 
-    def _encode_opus_packet(self, pcm16_bytes: bytes, rate: int, channels: int) -> Optional[bytes]:
-        """Encodes raw PCM16 stereo/mono audio into compact ~48kbps Opus MKA1 binary packet via bundled PyAV."""
+    def _reset_opus_encoder(self):
+        """Resets cached PyAV libopus encoder, resampler, and 20ms frame accumulator cleanly."""
+        lock = getattr(self, "_opus_lock", None)
+        if lock is not None:
+            with lock:
+                self._opus_ctx = None
+                self._opus_resampler = None
+                self._opus_pcm_buf = bytearray()
+                self._opus_rate = 0
+                self._opus_ch = 0
+                self._opus_pts = 0
+        else:
+            self._opus_ctx = None
+            self._opus_resampler = None
+            self._opus_pcm_buf = bytearray()
+            self._opus_rate = 0
+            self._opus_ch = 0
+            self._opus_pts = 0
+
+    def _encode_opus_packets(self, pcm16_bytes: bytes, rate: int, channels: int) -> Optional[list]:
+        """Encodes PCM16 audio into 1-packet-per-MKA1 standalone 20ms (960-sample @ 48kHz) Opus binary frames.
+        Returns:
+          - list[bytes] when PyAV/libopus is healthy (possibly empty [] while buffering a sub-20ms tail;
+            caller MUST NOT fall back to duplicate raw PCM JSON when a list is returned!).
+          - None ONLY if PyAV/libopus is unavailable or errored (true PCM JSON fallback).
+        """
         try:
             import av
             import numpy as _np
         except ImportError:
             return None
+        lock = getattr(self, "_opus_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._opus_lock = lock
         try:
-            enc = getattr(self, "_opus_ctx", None)
-            if enc is None or getattr(self, "_opus_rate", 0) != rate or getattr(self, "_opus_ch", 0) != channels:
-                enc = av.CodecContext.create("libopus", "w")
-                enc.sample_rate = 48000
-                enc.layout = "stereo" if channels >= 2 else "mono"
-                enc.format = "s16"
-                enc.bit_rate = 48000
-                enc.open()
-                self._opus_ctx = enc
-                self._opus_rate = rate
-                self._opus_ch = channels
-                self._opus_pts = 0
-            samples = _np.frombuffer(pcm16_bytes, dtype=_np.int16)
-            ch = 2 if channels >= 2 else 1
-            n_frames = len(samples) // ch
-            if n_frames <= 0:
-                return None
-            arr = samples[: n_frames * ch].reshape(1, n_frames * ch)
-            aframe = av.AudioFrame.from_ndarray(arr, format="s16", layout="stereo" if ch == 2 else "mono")
-            aframe.sample_rate = 48000
-            aframe.pts = self._opus_pts
-            self._opus_pts += n_frames
-            pkts = enc.encode(aframe)
-            if not pkts:
-                return None
-            payload = b"".join(bytes(p) for p in pkts)
-            if not payload:
-                return None
-            return MKA1_HEADER.pack(MKA1_MAGIC, min(65535, int(rate)), ch) + payload
+            with lock:
+                ch = 2 if int(channels) >= 2 else 1
+                in_rate = int(rate) if int(rate) > 0 else 48000
+                layout_name = "stereo" if ch == 2 else "mono"
+                enc = getattr(self, "_opus_ctx", None)
+                if enc is None or getattr(self, "_opus_rate", 0) != in_rate or getattr(self, "_opus_ch", 0) != ch:
+                    enc = av.CodecContext.create("libopus", "w")
+                    enc.sample_rate = 48000
+                    enc.layout = layout_name
+                    enc.format = "s16"
+                    enc.bit_rate = 96000
+                    enc.options = {"application": "audio", "frame_duration": "20", "vbr": "on"}
+                    enc.open()
+                    self._opus_ctx = enc
+                    self._opus_resampler = (
+                        av.AudioResampler(format="s16", layout=layout_name, rate=48000)
+                        if in_rate != 48000 else None
+                    )
+                    self._opus_pcm_buf = bytearray()
+                    self._opus_rate = in_rate
+                    self._opus_ch = ch
+                    self._opus_pts = 0
+
+                frame_stride = ch * 2
+                usable = len(pcm16_bytes) - (len(pcm16_bytes) % frame_stride)
+                if usable <= 0:
+                    return []
+
+                if self._opus_resampler is not None:
+                    n_in = usable // frame_stride
+                    in_arr = _np.frombuffer(pcm16_bytes[:usable], dtype=_np.int16).reshape(1, n_in * ch)
+                    in_af = av.AudioFrame.from_ndarray(in_arr, format="s16", layout=layout_name)
+                    in_af.sample_rate = in_rate
+                    res_frames = self._opus_resampler.resample(in_af)
+                    for rf in res_frames:
+                        self._opus_pcm_buf.extend(rf.to_ndarray().tobytes())
+                else:
+                    self._opus_pcm_buf.extend(pcm16_bytes[:usable])
+
+                # Slice strictly into exact 20ms (960-sample @ 48kHz) frames so each MKA1 carries
+                # exactly ONE standalone RFC 6716 Opus packet (required by WebCodecs AudioDecoder).
+                frame_samples = int(getattr(enc, "frame_size", 960) or 960)
+                frame_bytes = frame_samples * frame_stride
+                out_packets = []
+                while len(self._opus_pcm_buf) >= frame_bytes:
+                    chunk_bytes = bytes(self._opus_pcm_buf[:frame_bytes])
+                    del self._opus_pcm_buf[:frame_bytes]
+                    arr = _np.frombuffer(chunk_bytes, dtype=_np.int16).reshape(1, frame_samples * ch)
+                    aframe = av.AudioFrame.from_ndarray(arr, format="s16", layout=layout_name)
+                    aframe.sample_rate = 48000
+                    aframe.pts = self._opus_pts
+                    self._opus_pts += frame_samples
+                    pkts = enc.encode(aframe)
+                    for p in pkts:
+                        pbytes = bytes(p)
+                        if pbytes:
+                            out_packets.append(MKA1_HEADER.pack(MKA1_MAGIC, 48000, ch) + pbytes)
+                return out_packets
         except Exception:
             return None
+
+    def _encode_opus_packet(self, pcm16_bytes: bytes, rate: int, channels: int) -> Optional[bytes]:
+        """Backward-compatible single-packet wrapper around _encode_opus_packets."""
+        pkts = self._encode_opus_packets(pcm16_bytes, rate, channels)
+        if pkts:
+            return pkts[0]
+        return None
 
     def _on_audio_chunk(self, chunk: bytes, rate: int, channels: int):
         if not self.audio_enabled or not self.has_active_client or not self.audio_queue or not self.loop or not self.loop.is_running():
             return
         try:
             if getattr(self, "_audio_opus_enabled", False):
-                opus_pkt = self._encode_opus_packet(chunk, rate, channels)
-                if opus_pkt:
-                    self.loop.call_soon_threadsafe(self._enqueue_audio, opus_pkt)
+                opus_pkts = self._encode_opus_packets(chunk, rate, channels)
+                if opus_pkts is not None:
+                    # Healthy Opus path (even if [] while buffering <20ms): NEVER double-send raw PCM!
+                    for opus_pkt in opus_pkts:
+                        self.loop.call_soon_threadsafe(self._enqueue_audio, opus_pkt)
                     return
             b64 = base64.b64encode(chunk).decode("ascii")
             msg = json.dumps({
@@ -1993,9 +2061,15 @@ class HostService:
                 if self.audio_queue:
                     msg = await self.audio_queue.get()
                     if self.has_active_client and self.audio_enabled:
+                        # Prefer direct WebRTC P2P DataChannel for MKA1 binary Opus packets to avoid
+                        # Render/Cloudflare TCP head-of-line blocking behind 2K video keyframes.
+                        if isinstance(msg, (bytes, bytearray)):
+                            mgr = getattr(self, "webrtc_manager", None)
+                            if mgr is not None and mgr.send_frame_to_peers(bytes(msg), reliable=True):
+                                continue
                         await ws.send(msg)
                 else:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.02)
             except asyncio.CancelledError:
                 break
             except (websockets.ConnectionClosed, ConnectionResetError):
@@ -2265,6 +2339,7 @@ class HostService:
                                     break
                         self.audio_enabled = False
                         self._audio_opus_enabled = False
+                        self._reset_opus_encoder()
                         self.curtain_active_sessions.clear()
                         privacy_curtain.disable()
                         InputInjector.set_block_input(False)
@@ -2678,6 +2753,13 @@ class HostService:
                 elif ev_type == "audio_stream_toggle":
                     self.audio_enabled = bool(event.get("enabled", False))
                     has_output = getattr(self, "has_audio_output", True)
+                    self._reset_opus_encoder()
+                    if self.audio_queue is not None:
+                        while not self.audio_queue.empty():
+                            try:
+                                self.audio_queue.get_nowait()
+                            except Exception:
+                                break
                     if self.audio_enabled:
                         self.audio_capture.start()
                     else:
@@ -3903,7 +3985,7 @@ class HostService:
                                 pass
 
                         self.frame_queue = asyncio.Queue(maxsize=4)
-                        self.audio_queue = asyncio.Queue(maxsize=6)
+                        self.audio_queue = asyncio.Queue(maxsize=32)
                         capture_task = asyncio.create_task(self._stream_screen())
                         send_task = asyncio.create_task(self._send_frames_worker(ws))
                         audio_task = asyncio.create_task(self._send_audio_loop(ws))
