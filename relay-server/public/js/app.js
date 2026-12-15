@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.10.0';
+    const PWA_VER = '1.11.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -806,6 +806,7 @@
   let restartAttemptCount = 0;
 
   // Resilient Session Auto-Reconnect State (3 progressive retries: 3s -> 6s -> 12s, then disconnect & purge session)
+  let streamSessionEpoch = 0;
   let isAutoReconnecting = false;
   let isAwaitingReconnectLiveFrame = false;
   let autoReconnectTimer = null;
@@ -2986,7 +2987,7 @@
   let lastTokenRefreshTime = Date.now();
   let isRefreshingToken = false;
 
-  // 1. Sliding Token Refresh (Keep session alive during active usage)
+  // 1. Sliding Token Refresh (Keep session alive during active usage & active remote sessions)
   async function refreshAuthToken() {
     if (!authToken || isRefreshingToken) return;
     isRefreshingToken = true;
@@ -3003,10 +3004,19 @@
         if (data.success && data.token) {
           authToken = data.token;
           localStorage.setItem('meikova_relay_token', authToken);
+          if (window.meikovaSync && typeof window.meikovaSync.setAuthToken === 'function') {
+            window.meikovaSync.setAuthToken(authToken);
+          }
           lastTokenRefreshTime = Date.now();
         }
       } else if (res.status === 401) {
-        handleAutoLogout(window.t ? t('session.toast_global_logout', { min: timeoutGlobalMin }) : 'Phiên đăng nhập đã hết hạn');
+        // NEVER kick an operator out of an active or reconnecting remote desktop session on a background refresh 401
+        if (isConnected || isAutoReconnecting || isAwaitingRemoteRestart) {
+          console.warn('[MeikovaRelay] Background token refresh returned 401 during active remote session — keeping remote session alive.');
+          lastTokenRefreshTime = Date.now();
+        } else {
+          handleAutoLogout(window.t ? t('session.toast_global_logout', { min: timeoutGlobalMin }) : 'Phiên đăng nhập đã hết hạn');
+        }
       }
     } catch (err) {
       console.warn('Sliding token refresh warning:', err);
@@ -3015,12 +3025,26 @@
     }
   }
 
-  // 2. Global Activity Tracker
+  // 2. Global Activity Tracker (Capture phase so stopPropagation() on remoteCanvas/terminal NEVER drops activity!)
+  let _lastActivityPersistTs = 0;
   function recordUserActivity() {
     const now = Date.now();
     lastGlobalActivity = now;
-    if (isConnected) {
+    if (isConnected || isAutoReconnecting || isAwaitingRemoteRestart) {
       lastRemoteActivity = now;
+      if (now - _lastActivityPersistTs > 60000) {
+        _lastActivityPersistTs = now;
+        try {
+          const rawSess = sessionStorage.getItem('meikova_active_remote_session');
+          if (rawSess) {
+            const parsed = JSON.parse(rawSess);
+            if (parsed && parsed.room) {
+              parsed.savedAt = now;
+              sessionStorage.setItem('meikova_active_remote_session', JSON.stringify(parsed));
+            }
+          }
+        } catch (_) {}
+      }
     }
     // Proactive sliding refresh: if user is active and it has been > 4 minutes since last refresh
     if (authToken && now - lastTokenRefreshTime > 4 * 60 * 1000) {
@@ -3028,17 +3052,25 @@
     }
   }
 
-  ['mousemove', 'mousedown', 'keydown', 'wheel', 'touchstart', 'pointerdown'].forEach(evt => {
-    window.addEventListener(evt, recordUserActivity, { passive: true });
+  ['mousemove', 'mousedown', 'mouseup', 'click', 'contextmenu', 'keydown', 'keyup', 'wheel', 'touchstart', 'touchmove', 'pointerdown', 'pointermove', 'input'].forEach(evt => {
+    window.addEventListener(evt, recordUserActivity, { passive: true, capture: true });
   });
 
   // 3. Automated Inactivity Watcher (Every 5 seconds)
   function checkSessionTimeouts() {
     const now = Date.now();
+    const hasActiveOrRecoveringRemote = Boolean(isConnected || isAutoReconnecting || isAwaitingRemoteRestart);
 
-    // Condition A: Remote Session Idle (X minutes)
-    // "nếu đang kết nối dùng thì không sao, nhưng nếu không thao tác quá X phút thì sẽ tự thoát session"
-    if (isConnected) {
+    // While actively connected or recovering a remote session, continuously extend global session & auth token TTL
+    if (hasActiveOrRecoveringRemote) {
+      lastGlobalActivity = now;
+      if (authToken && now - lastTokenRefreshTime > 4 * 60 * 1000) {
+        refreshAuthToken();
+      }
+    }
+
+    // Condition A: Remote Session Idle (X minutes) — ONLY when connected, not reconnecting, and truly zero user input
+    if (isConnected && !isAutoReconnecting && !isAwaitingRemoteRestart) {
       const elapsedRemoteMin = (now - lastRemoteActivity) / 60000;
       if (elapsedRemoteMin >= timeoutRemoteMin) {
         disconnect();
@@ -3051,9 +3083,8 @@
       }
     }
 
-    // Condition B: Global Inactivity Logout (Y minutes)
-    // "còn Y phút nếu không có kết nối hay thao tác gì sẽ tự logout"
-    if (authToken && !isConnected) {
+    // Condition B: Global Inactivity Logout (Y minutes) — NEVER fires while a remote session is active or recovering
+    if (authToken && !hasActiveOrRecoveringRemote) {
       const elapsedGlobalMin = (now - lastGlobalActivity) / 60000;
       if (elapsedGlobalMin >= timeoutGlobalMin) {
         handleAutoLogout(
@@ -4038,10 +4069,7 @@
     ws.onopen = () => {
       remoteOverlaysHiddenAfterFrame = false;
       hasCompletedInitialSync = false;
-      pendingDeltaQueue.length = 0;
-      pendingFrameBlob = null;
-      resetVideoDecoderState();
-      closeWebRTCPeer();
+      flushClientMediaPipeline();
       updateTransportBadge('relay', activeVideoCodecLabel);
       roStatus.textContent = `${roomId} // ${t('ro.authenticating')}`;
       let prevSessId = mySessionId;
@@ -4138,7 +4166,8 @@
           lastHostStallProbeTime = 0;
           lastObservedRtpVideoFrames = 0;
           if (isAutoReconnecting) {
-            // Keep spinner up until first live frame / host signal confirms the host is truly alive (not a half-open TCP ghost)
+            // Keep spinner up until a BRAND-NEW live full frame is actually painted on canvas
+            // (never dismiss on MKR0 / telemetry / half-open TCP ghost, and force Host to flush & grab a fresh keyframe)
             isAwaitingReconnectLiveFrame = true;
             const curAttempt = Math.max(1, autoReconnectAttempts);
             setConnectingOverlayMode('reconnecting', {
@@ -4146,6 +4175,9 @@
               max: MAX_AUTO_RECONNECT_ATTEMPTS,
               subtext: t('deck.reconnecting_waiting_frame', { attempt: curAttempt, max: MAX_AUTO_RECONNECT_ATTEMPTS })
             });
+            try {
+              ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, force_fresh: true, ts: Date.now() }));
+            } catch (_) {}
             if (autoReconnectHandshakeTimer) clearTimeout(autoReconnectHandshakeTimer);
             autoReconnectHandshakeTimer = setTimeout(() => {
               autoReconnectHandshakeTimer = null;
@@ -4242,8 +4274,22 @@
           refreshSessionManagerList();
           loadDeviceFleet(true);
         } else if (msg.type === 'host_ready') {
-          markHostSignalAlive();
-          updateHostResolution(msg.width, msg.height);
+          markHostSignalAlive(false);
+          const nextW = parseInt(msg.width, 10) || 0;
+          const nextH = parseInt(msg.height, 10) || 0;
+          const resChanged = Boolean(
+            msg.os_resolution_changed ||
+            (nextW > 0 && nextH > 0 && (nextW !== hostResolution.width || nextH !== hostResolution.height))
+          );
+          if (resChanged) {
+            userSelectedResolutionLabel = '';
+            pendingDeltaQueue.length = 0;
+            pendingFrameBlob = null;
+            resetVideoDecoderState();
+          }
+          if (nextW > 0 && nextH > 0) {
+            updateHostResolution(nextW, nextH, false);
+          }
           if (msg.monitors) populateMonitors(msg.monitors, msg.active_id);
           if (msg.deviceName) {
             const hn = document.getElementById('chatHostName');
@@ -4768,10 +4814,39 @@
     }
   }
 
-  function markHostSignalAlive() {
+  function flushClientMediaPipeline() {
+    streamSessionEpoch++;
+    pendingFrameBlob = null;
+    pendingDeltaQueue.length = 0;
+    isFrameRendering = false;
+    lastDecodedBlobSize = -1;
+    lastDecodedSig = '';
+    if (scheduledLimitRenderTimer) {
+      clearTimeout(scheduledLimitRenderTimer);
+      scheduledLimitRenderTimer = null;
+    }
+    if (typeof p2pFragmentMap !== 'undefined' && p2pFragmentMap && typeof p2pFragmentMap.clear === 'function') {
+      p2pFragmentMap.clear();
+    }
+    if (typeof cancelPendingVSyncPaint === 'function') {
+      cancelPendingVSyncPaint();
+    }
+    if (typeof resetVideoDecoderState === 'function') {
+      resetVideoDecoderState();
+    }
+    if (typeof closeWebRTCPeer === 'function') {
+      closeWebRTCPeer();
+    }
+    if (lastDecodedBitmap) {
+      closeSurfaceObject(lastDecodedBitmap);
+      lastDecodedBitmap = null;
+    }
+  }
+
+  function markHostSignalAlive(isFreshFullFramePainted = false) {
     lastHostActivityTime = performance.now();
     lastHostStallProbeTime = 0;
-    if (isAutoReconnecting && isAwaitingReconnectLiveFrame) {
+    if (isFreshFullFramePainted && isAutoReconnecting && isAwaitingReconnectLiveFrame) {
       stopAutoReconnect();
       syncRemoteStageOverlays();
       const targetRoom = currentRoom || lastSessionRoom || 'ROOM';
@@ -4884,7 +4959,8 @@
       } catch {}
       ws = null;
     }
-    closeWebRTCPeer();
+    // Immediately wipe all queued pre-glitch blobs, deltas, P2P fragments, VSync surfaces & WebCodecs DPB
+    flushClientMediaPipeline();
 
     // All 3 progressive retries exhausted -> disconnect and permanently clear the session
     if (autoReconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) {
@@ -5044,9 +5120,7 @@
     }
     if (pingIntervalId) clearInterval(pingIntervalId);
     hasCompletedInitialSync = false;
-    closeWebRTCPeer();
-    resetVideoDecoderState();
-    cancelPendingVSyncPaint();
+    flushClientMediaPipeline();
     updateTransportBadge('hidden', '');
     if (ws) {
       try { ws.close(); } catch {}
@@ -5492,6 +5566,7 @@
   _mki1View.setUint8(3, 0x31); // 1
 
   function sendBinaryInput(evCode, flagsBtn, nx = 0, ny = 0, dx = 0, dy = 0) {
+    recordUserActivity();
     _mki1View.setUint8(4, evCode & 0xFF);
     _mki1View.setUint8(5, flagsBtn & 0xFF);
     _mki1View.setUint16(6, Math.max(0, Math.min(65535, Math.round(nx * 65535))), false);
@@ -5593,6 +5668,8 @@
           }
         }
         paintedAny = true;
+        // Confirm reconnect only after a genuine fresh full frame from the new stream epoch has been painted
+        markHostSignalAlive(true);
       }
 
       if (lastDecodedBitmap && lastDecodedBitmap !== surface) {
@@ -5814,8 +5891,13 @@
 
     if (!videoDecoder || videoDecoder.state === 'closed') {
       try {
+        const decoderEpoch = streamSessionEpoch;
         videoDecoder = new VideoDecoder({
           output: (vFrame) => {
+            if (decoderEpoch !== streamSessionEpoch) {
+              closeSurfaceObject(vFrame);
+              return;
+            }
             videoDecoderErrorCount = 0;
             enqueueReadyFullSurface(vFrame, false);
           },
@@ -6005,7 +6087,7 @@
           rvEl.classList.remove('hidden');
           rvEl.play().catch(() => {});
           updateTransportBadge('p2p', 'RTP');
-          markHostSignalAlive();
+          markHostSignalAlive(true);
           if (!remoteOverlaysHiddenAfterFrame) {
             remoteOverlaysHiddenAfterFrame = true;
             syncRemoteStageOverlays();
@@ -6085,6 +6167,7 @@
 
   function markInteractiveInputSent() {
     lastUserInputTime = performance.now();
+    recordUserActivity();
   }
 
   // Zero-Replay Network Sync Watchdog: detects when user input is genuinely awaiting a delayed WAN frame
@@ -6173,16 +6256,21 @@
 
   function handleIncomingFrame(data) {
     const now = performance.now();
-    markHostSignalAlive();
     const frameSize = data instanceof ArrayBuffer ? data.byteLength : (data && data.size ? data.size : 0);
 
     // Fast-Path for 4-byte MKR0 cached static frame tick: zero network congestion & zero decode CPU!
     if (frameSize === 4) {
+      // Never accept or clear reconnect spinner on a 4-byte cached-repeat tick before a fresh full frame arrives!
+      if (isAwaitingReconnectLiveFrame) {
+        return;
+      }
+      markHostSignalAlive(false);
       lastAcceptedFrameTickTime = now;
       recordRenderedFrameTick();
       return;
     }
 
+    markHostSignalAlive(false);
     lastRealFrameRxTime = now;
     if (isNetworkSyncOverlayVisible) {
       setNetworkSyncOverlay(false);
@@ -6220,6 +6308,11 @@
     if (data instanceof ArrayBuffer && frameSize >= 10) {
       const hdr = new Uint8Array(data, 0, 4);
       if (hdr[0] === 0x4D && hdr[1] === 0x4B && hdr[2] === 0x44 && hdr[3] === 0x31) {
+        // Drop pre-keyframe delta patches while awaiting the first live full frame after reconnect
+        if (isAwaitingReconnectLiveFrame) {
+          sendFastControl({ type: 'frame_ack', dropped: true, need_keyframe: true, ts: Date.now() });
+          return;
+        }
         if (pendingDeltaQueue.length >= 6) {
           // Extreme client decode stall: flush delta backlog & request 1 clean keyframe
           const dropped = pendingDeltaQueue.length;
@@ -6298,6 +6391,7 @@
   }
 
   async function renderDeltaPacket(arrayBuf) {
+    const myEpoch = streamSessionEpoch;
     const dv = new DataView(arrayBuf);
     const fullW = dv.getUint16(4, false);
     const fullH = dv.getUint16(6, false);
@@ -6320,11 +6414,16 @@
     if (rects.length === 0) return;
 
     const decoded = await Promise.all(rects.map(r => decodeBlob(r.blob)));
+    if (myEpoch !== streamSessionEpoch) {
+      decoded.forEach(closeSurfaceObject);
+      return;
+    }
     pendingVSyncDeltas.push({ fullW, fullH, rects, decoded });
     scheduleVSyncPaint(true);
   }
 
   async function renderQueuedFrame() {
+    const myEpoch = streamSessionEpoch;
     if (!pendingFrameBlob && pendingDeltaQueue.length === 0) {
       isFrameRendering = false;
       return;
@@ -6337,6 +6436,10 @@
       } catch (err) {
         console.warn('[MeikovaRelay] Delta render fallback error:', err);
         sendFastControl({ type: 'frame_ack', ts: Date.now() });
+      }
+      if (myEpoch !== streamSessionEpoch) {
+        isFrameRendering = false;
+        return;
       }
       if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
         renderQueuedFrame();
@@ -6351,6 +6454,11 @@
 
     try {
       const imgObj = await decodeBlob(blobToRender);
+      if (myEpoch !== streamSessionEpoch) {
+        closeSurfaceObject(imgObj);
+        isFrameRendering = false;
+        return;
+      }
       lastDecodedBlobSize = blobToRender.size;
       enqueueReadyFullSurface(imgObj, true);
     } catch (err) {
@@ -6358,6 +6466,10 @@
       sendFastControl({ type: 'frame_ack', ts: Date.now() });
     }
 
+    if (myEpoch !== streamSessionEpoch) {
+      isFrameRendering = false;
+      return;
+    }
     if (pendingFrameBlob || pendingDeltaQueue.length > 0) {
       renderQueuedFrame();
     } else {

@@ -438,13 +438,30 @@ const DB = {
     await ensureInit();
     const user = await this.validateSession(oldToken);
     if (!user) return null;
-    const newToken = crypto.randomBytes(32).toString('hex');
     const now = Date.now();
+    // Preserve Universal SSO Ed25519 JWT token verbatim (never replace with a non-existent random hex token)
+    if (user.provider === 'universal_sso' || (typeof oldToken === 'string' && oldToken.split('.').length === 3)) {
+      return { token: oldToken, user, extended: true, refreshedAt: now };
+    }
+    // Graceful Sliding Rotation: issue a fresh rotated token while keeping oldToken alive in DB
+    // so concurrent tabs, background sync workers, and active remote sessions never collide into a 401 kickout.
+    const newToken = crypto.randomBytes(32).toString('hex');
     await client.execute({
-      sql: 'UPDATE sessions SET token = ?, created_at = ? WHERE token = ?',
-      args: [newToken, now, oldToken]
+      sql: 'INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)',
+      args: [newToken, user.id, now]
     });
-    return { token: newToken, user };
+    // Extend oldToken's timestamp briefly for in-flight requests, and prune only very old stale tokens (> 7 days)
+    try {
+      await client.execute({
+        sql: 'UPDATE sessions SET created_at = ? WHERE token = ?',
+        args: [now, oldToken]
+      });
+      await client.execute({
+        sql: 'DELETE FROM sessions WHERE user_id = ? AND created_at < ?',
+        args: [user.id, now - 7 * 24 * 3600 * 1000]
+      });
+    } catch (_) {}
+    return { token: newToken, user, extended: true, refreshedAt: now };
   },
 
   async getUserByUsername(username) {

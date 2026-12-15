@@ -73,7 +73,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.10.0"
+APP_VERSION = "1.11.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -1062,6 +1062,67 @@ class HostService:
         self._force_full_frame = True
         return preset
 
+    async def _broadcast_display_topology_change(self, ws: Any):
+        """Synchronizes Host, Relay Server hostMeta, and connected Web Clients whenever OS display resolution changes locally."""
+        nw, nh = self.capture.resolution
+        self._initial_os_resolution = (nw, nh)
+        # Clear stale resolution lock (e.g. locked at 2K when user manually switched host OS down to FHD)
+        if self.custom_resolution_lock and tuple(self.custom_resolution_lock) != (nw, nh):
+            self.custom_resolution_lock = None
+        if self.capture.max_width and self.capture.max_width > nw:
+            self.capture.max_width = nw
+        self._flush_stale_frame_pipeline()
+        self.apply_quality_preset(getattr(self, "active_preset", "balanced"))
+        if ws is None or getattr(ws, "closed", False):
+            return
+        try:
+            await ws.send(json.dumps({
+                "type": "host_ready",
+                "width": nw,
+                "height": nh,
+                "deviceName": self.device_name,
+                "monitors": self.capture.monitors,
+                "active_id": self.capture.active_monitor_id,
+                "os_resolution_changed": True,
+            }))
+            await ws.send(json.dumps({
+                "type": "monitors_list",
+                "monitors": self.capture.monitors,
+                "active_id": self.capture.active_monitor_id,
+                "is_headless": getattr(self.capture, "is_headless", False),
+                "os_resolution_changed": True,
+            }))
+            if self.has_active_client:
+                fresh = await asyncio.to_thread(self.capture.capture_frame, True)
+                if fresh:
+                    self._last_sent_frame_obj_id = id(fresh)
+                    self.frames_in_flight = 1
+                    self._record_frame_sent(size_bytes=len(fresh))
+                    is_vid = (len(fresh) >= 14 and fresh[:4] == b"MKV1")
+                    await self._deliver_binary_frame(ws, fresh, is_video_pkt=is_vid)
+        except Exception as e:
+            logger.debug(f"[DisplaySync] Failed to broadcast display change: {e}")
+
+    def _flush_stale_frame_pipeline(self):
+        """Drains stale queued frames and invalidates cached/delta/H.264 encoder references so the next frame is 100% live."""
+        if self.frame_queue is not None:
+            while not self.frame_queue.empty():
+                try:
+                    self.frame_queue.get_nowait()
+                except (asyncio.QueueEmpty, ValueError):
+                    break
+        self._force_full_frame = True
+        self._last_sent_frame_obj_id = None
+        self.frames_in_flight = 0
+        self._inflight_frame_ts.clear()
+        self._bytes_in_flight = 0
+        if self.ack_event is not None and not self.ack_event.is_set():
+            self.ack_event.set()
+        if hasattr(self.capture, "invalidate_delta_reference"):
+            self.capture.invalidate_delta_reference()
+        if hasattr(self.capture, "request_video_keyframe"):
+            self.capture.request_video_keyframe()
+
     def _record_frame_sent(self, ts: Optional[float] = None, size_bytes: int = 0):
         """Records send timestamp and byte size of a real frame for BDP + end-to-end RTT tracking."""
         sz = max(0, int(size_bytes or 0))
@@ -1442,6 +1503,9 @@ class HostService:
         last_pushed_seq = -1
 
         while self.running:
+            if hasattr(self.capture, "sync_monitors_if_changed"):
+                if self.capture.sync_monitors_if_changed(force=False) or self.capture.consume_display_topology_changed():
+                    await self._broadcast_display_topology_change(self.ws)
             if not self.has_active_client:
                 await asyncio.sleep(0.05)
                 next_deadline = time.perf_counter()
@@ -1873,14 +1937,13 @@ class HostService:
 
                 # System & Room Control
                 if ev_type == "client_connected":
+                    if hasattr(self.capture, "sync_monitors_if_changed"):
+                        self.capture.sync_monitors_if_changed(force=True)
+                        self.capture.consume_display_topology_changed()
                     client_ip = str(event.get("clientIp") or event.get("client_ip") or "").strip()
                     if client_ip:
                         self._client_is_lan = self._detect_url_is_lan(client_ip) and self._detect_url_is_lan(self.relay_url)
-                    self._force_full_frame = True
-                    self._last_sent_frame_obj_id = None
-                    self.frames_in_flight = 0
-                    self._inflight_frame_ts.clear()
-                    self._bytes_in_flight = 0
+                    self._flush_stale_frame_pipeline()
                     self._base_rtt_ms = 0.0
                     self._ewma_frame_rtt_ms = 0.0
                     self._congestion_window = 2 if self.is_local_or_lan() else max(4, min(10, self._compute_bdp_target_window()))
@@ -1890,14 +1953,14 @@ class HostService:
                     self._last_probe_send_ts = 0.0
                     self.capture.delta_enabled = False
                     self.capture.suppress_standard_cursor = False
-                    if hasattr(self.capture, "invalidate_delta_reference"):
-                        self.capture.invalidate_delta_reference()
-                    # Record pre-session OS physical resolution without locking custom_resolution_lock,
-                    # so Quality Presets (balanced/speed_60/eco/crisp_hd) apply their true downscale caps unless user picks a resolution.
-                    if self._initial_os_resolution is None:
-                        self._initial_os_resolution = tuple(self.capture.resolution)
+                    # Always refresh live physical OS resolution on connect so 2K -> FHD local changes never stick
+                    self._initial_os_resolution = tuple(self.capture.resolution)
+                    if self.custom_resolution_lock and tuple(self.custom_resolution_lock) != self._initial_os_resolution:
+                        self.custom_resolution_lock = None
                     self.apply_quality_preset(getattr(self, "active_preset", "balanced"))
-                    logger.info(f"[+] Client connected (ip={client_ip}, lan={self.is_local_or_lan()}, target_fps={'UNCAPPED' if self.uncapped_fps else int(round(1.0 / self.frame_interval))})! Streaming live.")
+                    # Re-flush after preset application so initial_frame is guaranteed to be a fresh live keyframe
+                    self._flush_stale_frame_pipeline()
+                    logger.info(f"[+] Client connected (ip={client_ip}, lan={self.is_local_or_lan()}, reconnect={bool(event.get('is_reconnect'))}, target_fps={'UNCAPPED' if self.uncapped_fps else int(round(1.0 / self.frame_interval))})! Streaming live.")
                     self.has_active_client = True
                     try:
                         PowerManager.prevent_sleep(True)
@@ -1912,8 +1975,17 @@ class HostService:
                     if initial_frame:
                         self._last_sent_frame_obj_id = id(initial_frame)
                         self.frames_in_flight = 1
-                        self._record_frame_sent()
-                        await ws.send(initial_frame)
+                        self._record_frame_sent(size_bytes=len(initial_frame))
+                        is_init_vid = (len(initial_frame) >= 14 and initial_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, initial_frame, is_video_pkt=is_init_vid)
+                    await ws.send(json.dumps({
+                        "type": "host_ready",
+                        "width": self.capture.resolution[0],
+                        "height": self.capture.resolution[1],
+                        "deviceName": self.device_name,
+                        "monitors": self.capture.monitors,
+                        "active_id": self.capture.active_monitor_id,
+                    }))
                     await ws.send(json.dumps({
                         "type": "monitors_list",
                         "monitors": self.capture.monitors,
@@ -2101,37 +2173,40 @@ class HostService:
                     continue
 
                 elif ev_type == "request_keyframe":
-                    # Rate-limit keyframe requests to prevent congestion amplification spirals:
-                    # flush stale frame_queue and mark _force_full_frame, only sending immediately when
-                    # cooldown has elapsed and socket write buffer is clean.
+                    # Flush stale frame_queue and invalidate cached/delta/H.264 state so the client immediately
+                    # receives a fresh live keyframe instead of replaying old pre-glitch frames.
                     now_kf = time.perf_counter()
-                    self._force_full_frame = True
-                    if self.frame_queue is not None:
-                        while not self.frame_queue.empty():
-                            try:
-                                self.frame_queue.get_nowait()
-                            except (asyncio.QueueEmpty, ValueError):
-                                break
-                    if (now_kf - getattr(self, "_last_keyframe_req_ts", 0.0)) < 1.0:
+                    force_fresh = bool(event.get("force_fresh", False))
+                    if force_fresh or bool(event.get("flush", False)):
+                        self._flush_stale_frame_pipeline()
+                    else:
+                        self._force_full_frame = True
+                        if hasattr(self.capture, "request_video_keyframe"):
+                            self.capture.request_video_keyframe()
+                    if not force_fresh and (now_kf - getattr(self, "_last_keyframe_req_ts", 0.0)) < 0.8:
                         continue
                     self._last_keyframe_req_ts = now_kf
                     tr = getattr(ws, "transport", None)
                     buf_sz = tr.get_write_buffer_size() if (tr and hasattr(tr, "get_write_buffer_size")) else 0
-                    if buf_sz > (64 * 1024):
+                    buf_limit = (256 * 1024) if force_fresh else (64 * 1024)
+                    if buf_sz > buf_limit:
                         continue
                     self._last_sent_frame_obj_id = None
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
+                    if hasattr(self.capture, "request_video_keyframe"):
+                        self.capture.request_video_keyframe()
                     if hasattr(self.capture, "notify_input_activity"):
                         self.capture.notify_input_activity(0.15, force_reencode=True)
                     fresh_frame = await asyncio.to_thread(self.capture.capture_frame, True)
                     if fresh_frame:
                         self.frames_in_flight = min(16, max(1, self.frames_in_flight + 1))
-                        self._record_frame_sent(now_kf)
+                        self._record_frame_sent(now_kf, size_bytes=len(fresh_frame))
                         self._last_sent_frame_obj_id = id(fresh_frame)
                         if hasattr(self.capture, "commit_sent_frame"):
                             self.capture.commit_sent_frame(fresh_frame)
-                        await ws.send(fresh_frame)
+                        is_vid_kf = (len(fresh_frame) >= 14 and fresh_frame[:4] == b"MKV1")
+                        await self._deliver_binary_frame(ws, fresh_frame, is_video_pkt=is_vid_kf)
                     continue
 
                 elif ev_type == "set_stream_mode":
@@ -2737,6 +2812,9 @@ class HostService:
 
                 # Auto-Negotiate & Sync Optimal Resolution
                 elif ev_type == "sync_display_profile":
+                    if hasattr(self.capture, "sync_monitors_if_changed"):
+                        self.capture.sync_monitors_if_changed(force=True)
+                        self.capture.consume_display_topology_changed()
                     c_w = int(event.get("client_w", 1920))
                     c_h = int(event.get("client_h", 1080))
                     c_fps = int(event.get("client_fps", 60))

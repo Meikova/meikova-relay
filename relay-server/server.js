@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.10.0';
+let APP_VERSION = '1.11.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -2871,6 +2871,34 @@ wss.on('connection', (ws, req) => {
             if (client.ws.readyState === WebSocket.OPEN) {
               // Zero-Replay WAN/Cloudflare Tunnel & LAN Latest-Frame Slot:
               const msgLen = message ? (message.byteLength || message.length || 0) : 0;
+              const isMkr0 = msgLen === 4 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x52 && message[3] === 0x30;
+              const isAudioMka1 = msgLen >= 8 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x41 && message[3] === 0x31;
+              const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
+              const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
+
+              // Fresh-Keyframe Gate: after connect, reconnect, or explicit flush keyframe request,
+              // drop stale pre-glitch MKR0 / MKD1 / MKV1 P-frames until a real full JPEG or IDR keyframe arrives.
+              if (client._awaitingFreshKeyframe) {
+                if (isMkr0 || isDeltaFrame || isVideoDeltaFrame) {
+                  if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (nowMs - (client._lastKfAlertMs || 0) >= 350)) {
+                    client._lastKfAlertMs = nowMs;
+                    try {
+                      room.hostWs.send(JSON.stringify({
+                        type: 'frame_ack',
+                        dropped: true,
+                        dropped_count: 1,
+                        need_keyframe: true,
+                        ts: nowMs
+                      }));
+                    } catch (_) { }
+                  }
+                  continue;
+                }
+                if (!isAudioMka1) {
+                  client._awaitingFreshKeyframe = false;
+                }
+              }
+
               if (msgLen === 4) {
                 // 4-byte MKR0 static frame repeat tick: never flood congested sockets or queue behind pending JPEG frames
                 if (client.ws.bufferedAmount > 2 * 1024 * 1024) {
@@ -2892,8 +2920,6 @@ wss.on('connection', (ws, req) => {
               const highWaterMark = Math.max(128 * 1024, Math.min(384 * 1024, msgLen * 2));  // ponytail: was 1.5MB, reduced to 384KB max to prevent bufferbloat
               const lowWaterMark = Math.max(64 * 1024, Math.floor(highWaterMark * 0.5));  // ponytail: reduced proportionally
               if (client.ws.bufferedAmount > highWaterMark) {
-                const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
-                const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
                 const needsKeyframeOnDrop = isDeltaFrame || isVideoDeltaFrame;
                 if (needsKeyframeOnDrop) {
                   // Dropping an MKD1 or inter-frame MKV1 requires a fresh keyframe to avoid visual corruption
@@ -3389,7 +3415,8 @@ wss.on('connection', (ws, req) => {
         clientIp: ws.clientIp,
         clientDevice: ws.clientDevice,
         clientName: ws.clientName || ws.username || 'Client',
-        connectTime: Date.now()
+        connectTime: Date.now(),
+        _awaitingFreshKeyframe: true
       };
       room.clients.set(sessionId, clientInfo);
       room.clientWs = ws; // backward compat reference
@@ -3441,6 +3468,7 @@ wss.on('connection', (ws, req) => {
           type: 'client_connected',
           clientCount: room.clients.size,
           sessionId: sessionId,
+          is_reconnect: Boolean(data.is_reconnect),
           username: ws.user ? ws.user.username : (ws.username || 'Khách'),
           clientUser: ws.user ? ws.user.username : (ws.username || 'Khách'),
           clientName: ws.clientName || ws.username || 'Client',
@@ -3968,7 +3996,12 @@ wss.on('connection', (ws, req) => {
       if (room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
         if (type === 'request_keyframe' && room.clients && ws.sessionId) {
           const ce = room.clients.get(ws.sessionId);
-          if (ce) ce.latestPendingFrame = null;
+          if (ce) {
+            ce.latestPendingFrame = null;
+            if (data.flush || data.force_fresh) {
+              ce._awaitingFreshKeyframe = true;
+            }
+          }
         }
         if (type === 'toggle_privacy_curtain') {
           data.sessionId = ws.sessionId;
@@ -3989,16 +4022,49 @@ wss.on('connection', (ws, req) => {
     } else if (role === 'host' && currentRoomId) {
       const room = rooms.get(currentRoomId);
       if (room) {
-        if (type === 'display_profile_matched') {
+        if (type === 'host_ready' || type === 'resolution_changed') {
+          const nw = parseInt(data.width, 10);
+          const nh = parseInt(data.height, 10);
+          if (nw > 0 && nh > 0) {
+            if (!room.hostMeta) room.hostMeta = {};
+            room.hostMeta.width = nw;
+            room.hostMeta.height = nh;
+            if (Array.isArray(data.monitors) && data.monitors.length > 0) {
+              room.hostMeta.monitors = data.monitors;
+            }
+            if (!room.streamConfig) room.streamConfig = {};
+            room.streamConfig.width = nw;
+            room.streamConfig.height = nh;
+            if (Array.isArray(data.monitors) && data.monitors.length > 0) {
+              room.streamConfig.monitors = data.monitors;
+            }
+            DB.touchDeviceAccess(currentRoomId, room.hostMeta).catch(() => { });
+          }
+        } else if (type === 'display_profile_matched') {
           if (!room.streamConfig) room.streamConfig = {};
           room.streamConfig.qualityPreset = data.recommended_preset;
-          if (data.host_res) {
+          if (data.host_res && data.host_res[0] > 0 && data.host_res[1] > 0) {
             room.streamConfig.width = data.host_res[0];
             room.streamConfig.height = data.host_res[1];
+            if (room.hostMeta) {
+              room.hostMeta.width = data.host_res[0];
+              room.hostMeta.height = data.host_res[1];
+            }
           }
         } else if (type === 'monitors_list') {
           if (!room.streamConfig) room.streamConfig = {};
           room.streamConfig.monitors = data.monitors;
+          if (room.hostMeta && Array.isArray(data.monitors) && data.monitors.length > 0) {
+            room.hostMeta.monitors = data.monitors;
+            const activeMon = data.monitors.find(m => m.id === data.active_id) || data.monitors[0];
+            if (activeMon && activeMon.width > 0 && activeMon.height > 0) {
+              room.hostMeta.width = activeMon.width;
+              room.hostMeta.height = activeMon.height;
+              room.streamConfig.width = activeMon.width;
+              room.streamConfig.height = activeMon.height;
+              DB.touchDeviceAccess(currentRoomId, room.hostMeta).catch(() => { });
+            }
+          }
         } else if (type === 'stream_config') {
           if (!room.streamConfig) room.streamConfig = {};
           Object.assign(room.streamConfig, data);

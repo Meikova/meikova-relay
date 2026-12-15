@@ -15,6 +15,7 @@ import zlib
 import struct
 import ctypes
 import ctypes.util
+import logging
 import threading
 from pathlib import Path
 from typing import Tuple, Optional, List, Dict, Any, Callable
@@ -592,6 +593,10 @@ class ScreenCapture:
         self._cached_geom: Optional[Tuple[int, int, int, int]] = None
         self._cached_geom_ts: float = 0.0
         self._cached_geom_key: Optional[Tuple[int, int]] = None
+        self._capture_surface_gen: int = 0
+        self._display_topology_changed: bool = False
+        self._last_display_poll_ts: float = 0.0
+        self._last_display_sig: Optional[Tuple[Any, ...]] = None
         self._buffer = io.BytesIO()
         self._tls = threading.local()
         self._attach_window_station()
@@ -706,6 +711,18 @@ class ScreenCapture:
         """Returns thread-local DXGI Desktop Duplication (bettercam/dxcam) instance on Windows when explicitly selected."""
         if sys.platform != "win32" or dxcam_lib is None:
             return None
+        cur_gen = getattr(self, "_capture_surface_gen", 0)
+        if getattr(self._tls, "dxcam_gen", -1) != cur_gen:
+            old_map = getattr(self._tls, "dxcam_map", None)
+            if old_map:
+                for cam in old_map.values():
+                    try:
+                        if cam is not None:
+                            cam.close()
+                    except Exception:
+                        pass
+                old_map.clear()
+            self._tls.dxcam_gen = cur_gen
         cam_map = getattr(self._tls, "dxcam_map", None)
         if cam_map is None:
             cam_map = {}
@@ -970,6 +987,8 @@ class ScreenCapture:
             self._prev_bgra_shape = None
             self._pending_ref_commit = None
         self._last_frame_hash = None
+        self._last_encoded_frame = None
+        self._last_frame_sent_time = 0.0
         self._force_video_keyframe = True
         self._last_frame_was_video = False
         if self.video_encoder is not None:
@@ -1300,10 +1319,81 @@ class ScreenCapture:
                 pass
             self._tls.sct = None
 
+    def _probe_live_display_signature(self) -> Optional[Tuple[Any, ...]]:
+        """Lightweight OS display signature probe to detect local OS resolution / monitor topology changes (e.g. 2K -> FHD)."""
+        if user32:
+            try:
+                phys = self._get_win32_physical_primary_res() or (0, 0)
+                vx = int(user32.GetSystemMetrics(SM_XVIRTUALSCREEN))
+                vy = int(user32.GetSystemMetrics(SM_YVIRTUALSCREEN))
+                vw = int(user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+                vh = int(user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+                cm = int(user32.GetSystemMetrics(80))  # SM_CMONITORS
+                return ("win32", phys[0], phys[1], vx, vy, vw, vh, cm)
+            except Exception:
+                return None
+        # Non-Windows fallback: compare current monitor geometry tuple
+        try:
+            mons = self.detect_monitors()
+            return ("other", tuple((m.get("x", 0), m.get("y", 0), m.get("width", 0), m.get("height", 0)) for m in mons))
+        except Exception:
+            return None
+
+    def sync_monitors_if_changed(self, force: bool = False) -> bool:
+        """Detects live OS resolution/monitor changes (e.g. 2K -> FHD locally on Host), updates self.monitors,
+        and resets GDI/DXGI/H.264 capture surfaces so frames & mouse coordinates immediately match the new display."""
+        now = time.perf_counter()
+        if not force and (now - getattr(self, "_last_display_poll_ts", 0.0)) < 1.0:
+            return False
+        self._last_display_poll_ts = now
+
+        sig = self._probe_live_display_signature()
+        if sig is None:
+            return False
+
+        prev_sig = getattr(self, "_last_display_sig", None)
+        if prev_sig is None:
+            self._last_display_sig = sig
+            if not force:
+                return False
+
+        if not force and sig == prev_sig:
+            return False
+
+        old_res = self.resolution
+        old_mons_sig = tuple((m.get("x", 0), m.get("y", 0), m.get("width", 0), m.get("height", 0)) for m in (self.monitors or []))
+        detected = self.detect_monitors()
+        if not detected:
+            self._last_display_sig = sig
+            return False
+
+        new_mons_sig = tuple((m.get("x", 0), m.get("y", 0), m.get("width", 0), m.get("height", 0)) for m in detected)
+        self._last_display_sig = sig
+
+        if new_mons_sig != old_mons_sig:
+            self.monitors = detected
+            if self.active_monitor_id > len(self.monitors):
+                self.active_monitor_id = 0
+            self.reset_capture_surface()
+            new_res = self.resolution
+            self._display_topology_changed = True
+            logging.getLogger("MeikovaScreenCapture").info(
+                f"[DisplaySync] Live OS display changed: {old_res[0]}x{old_res[1]} -> {new_res[0]}x{new_res[1]} (monitors={len(self.monitors)})"
+            )
+            return True
+        return False
+
+    def consume_display_topology_changed(self) -> bool:
+        if getattr(self, "_display_topology_changed", False):
+            self._display_topology_changed = False
+            return True
+        return False
+
     def reset_capture_surface(self):
         """Safely destroys stale capture contexts after resolution change.
         Windows: destroy DXGI Desktop Duplication + GDI DIBSection.
         Linux/macOS: mss is stateless, just clear geometry cache."""
+        self._capture_surface_gen = getattr(self, "_capture_surface_gen", 0) + 1
         # Windows: destroy thread-local DXGI instances
         cam_map = getattr(self._tls, "dxcam_map", None)
         if cam_map:
@@ -1811,6 +1901,7 @@ class ScreenCapture:
         if cached is not None and getattr(self, "_cached_geom_key", None) == geom_key and (now - getattr(self, "_cached_geom_ts", 0.0)) < 0.25:
             left, top, w, h = cached
         else:
+            self.sync_monitors_if_changed(force=False)
             left, top, w, h = 0, 0, 1920, 1080
             if self.active_monitor_id == 0:
                 if user32:
@@ -1819,9 +1910,16 @@ class ScreenCapture:
                     w = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN)
                     h = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
                     if len(self.monitors) == 1:
-                        m0 = self.monitors[0]
-                        w = max(w, int(m0.get("width", w)))
-                        h = max(h, int(m0.get("height", h)))
+                        # Use live physical resolution from EnumDisplaySettingsW (handles both DPI scaling
+                        # AND shrinking from 2K -> FHD cleanly, never clamping upward to a stale 2K monitor cache!)
+                        phys_live = self._get_win32_physical_primary_res()
+                        if phys_live and phys_live[0] > 0 and phys_live[1] > 0:
+                            w, h = phys_live
+                        else:
+                            m0 = self.monitors[0]
+                            mw, mh = int(m0.get("width", 0)), int(m0.get("height", 0))
+                            if mw > 0 and mh > 0:
+                                w, h = mw, mh
                 elif self.monitors:
                     min_x = min(m.get("x", m.get("rect", (0, 0, 1920, 1080))[0]) for m in self.monitors)
                     min_y = min(m.get("y", m.get("rect", (0, 0, 1920, 1080))[1]) for m in self.monitors)

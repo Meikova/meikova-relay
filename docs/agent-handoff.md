@@ -162,3 +162,27 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 
 ### Các phần còn tồn đọng & Cảnh báo kỹ thuật
 - Thay đổi chạm mã nguồn native (`host_agent/network_qos.py`, `host_agent/host_service.py`, `host_agent/gui_agent.py`, `scripts/build.py`) đang trên working tree; khi phát hành cần nâng version (khuyến nghị `v1.10.0` hoặc `v1.9.1`) và push kèm `[build] [release]` + tag để CI/CD biên dịch lại bộ cài đa nền tảng.
+
+
+## 10. Phiên Khắc Phục 3 Lỗi Thực Tế (Zero Stale Frame Replay, Sliding Session Renewal, Dynamic 2K -> FHD Sync) & Nâng Cấp Trang Chủ Studio Bento
+
+### Mục tiêu hoàn thành
+1. **Triệt tiêu hiện tượng đứng đơ / phát lại khung hình cũ sau khi kết nối lại:**
+   - `host_agent/screen_capture.py` + `host_agent/host_service.py`: Xóa `_last_encoded_frame` trong `invalidate_delta_reference()`, thêm `_flush_stale_frame_pipeline()` xả sạch `frame_queue`, reset bộ đếm `frames_in_flight`/`_bytes_in_flight`, ép IDR keyframe mới trong `client_connected` & `request_keyframe (force_fresh=True)`.
+   - `relay-server/server.js`: Bổ sung cổng `_awaitingFreshKeyframe` chặn toàn bộ gói `MKR0`/`MKD1`/`MKV1` P-frame cũ cho tới khi nhận được khung hình đầy đủ (JPEG hoặc IDR keyframe) tươi mới.
+   - `web-client/js/app.js`: Thêm bộ đếm thế hệ `streamSessionEpoch` + `flushClientMediaPipeline()` xóa mọi blob/delta/P2P fragment/VSync surface/VideoDecoder DPB cũ, kiểm tra epoch trong mọi callback giải mã bất đồng bộ, và chỉ ẩn overlay xoay vòng khi `flushVSyncPaint()` thực sự vẽ khung hình mới nhất lên canvas (`markHostSignalAlive(true)`).
+2. **Sửa lỗi bị văng phiên khi đang thao tác remote:**
+   - `relay-server/db.js`: Chuyển `refreshSession()` sang Graceful Sliding Rotation (cấp token xoay vòng mới bằng `INSERT` đồng thời gia hạn giữ sống `oldToken` cho các tab/request đang chạy song song, bảo toàn nguyên vẹn Universal SSO Ed25519 JWT không ghi đè thành hex giả).
+   - `web-client/js/app.js`: Chuyển lắng nghe hoạt động `recordUserActivity` sang `capture: true` (chống bị `stopPropagation()` trên canvas/terminal chặn mất), gọi `recordUserActivity()` ngay trên mọi gói `sendBinaryInput`/`markInteractiveInputSent`, tự động gia hạn phiên & token mỗi 4 phút trong `checkSessionTimeouts()` khi đang remote, đồng bộ `meikovaSync.setAuthToken()`, và tuyệt đối không auto-logout trên `401` nền khi phiên remote đang hoạt động.
+3. **Khắc phục xung đột độ phân giải màn hình (`2K -> FHD`):**
+   - `host_agent/screen_capture.py`: Loại bỏ lỗi kẹp ngược `max(live, stale_2k)` trong `_compute_current_params()`, thêm `sync_monitors_if_changed()` theo dõi `EnumDisplaySettingsW` / `GetSystemMetrics`, tự reset DXGI (`_capture_surface_gen`), GDI DIBSection và H.264 encoder khi OS đổi độ phân giải.
+   - `host_agent/host_service.py`, `relay-server/server.js`, `web-client/js/app.js`: Tự xóa `custom_resolution_lock` cũ, phát `host_ready`/`monitors_list` (`os_resolution_changed: True`), cập nhật trực tiếp `room.hostMeta` + DB trên Relay Server, và reset `VideoDecoder`/nhãn phân giải trên Web Client.
+4. **Nâng cấp trang chủ chuẩn Meikova Ambient Dark Instrument:**
+   - `web-client/{index.html,css/style.css,js/i18n.js}` (và đồng bộ `relay-server/public/`): Tiêu đề hiển thị 2 tông sáng tối chuẩn dấu tiếng Việt, nền chấm lưới quang học + spotlight mint/ice, dải **Signal Architecture 4 chặng**, lưới **Studio Precision Bento Grid** 7 thẻ bất đối xứng với chip thông số kỹ thuật, đồng bộ bảng màu Duplex Bridge Mint + Ice Cyan ở trung tâm tải về (loại bỏ tím ngoại lai `#A855F7`).
+
+### Lệnh kiểm tra đã chạy & Exit Code
+- `node --check` trên `relay-server/db.js`, `relay-server/server.js`, `relay-server/public/js/app.js`, `relay-server/public/js/i18n.js` -> **Exit Code 0**.
+- `.venv\Scripts\python.exe -m unittest discover -s tests -v` -> **Ran 338 tests in 89.218s — OK (skipped=1)**, **Exit Code 0**.
+
+### Các phần còn tồn đọng
+- Thay đổi nằm trên working tree (`main`), sẵn sàng nâng version (khuyến nghị `v1.10.1` hoặc `v1.11.0`) và push `[build] [release]` + tag khi người dùng yêu cầu.

@@ -21,8 +21,8 @@
   <meta name="apple-mobile-web-app-title" content="Meikova Relay">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   
-  <link rel="stylesheet" href="/css/tokens.css?v=1.10.0">
-  <link rel="stylesheet" href="/css/style.css?v=1.10.0">
+  <link rel="stylesheet" href="/css/tokens.css?v=1.11.0">
+  <link rel="stylesheet" href="/css/style.css?v=1.11.0">
 </head>
 <body>
 
@@ -175,13 +175,16 @@
           <div class="landing-hero-left">
             <div class="landing-telemetry-badge mono-font">
               <span class="status-dot online"></span>
-              <span data-i18n="landing.badge">v1.10.0 // OWASP HARDENED // ĐA NỀN TẢNG // WINDOWS • LINUX • MACOS • IPADOS</span>
+              <span data-i18n="landing.badge">v1.11.0 // GPU H.264 &amp; P2P // QOS EF 46 // WINDOWS • LINUX • MACOS • IPADOS</span>
             </div>
 
-            <h1 class="landing-hero-title brand-font" data-i18n="landing.hero_title">ĐIỀU KHIỂN TỪ XA ĐA NỀN TẢNG CHÍNH XÁC CAO</h1>
+            <h1 class="landing-hero-title brand-font">
+              <span data-i18n="landing.hero_title">Điều khiển máy trạm</span>
+              <span class="hero-title-accent" data-i18n="landing.hero_title_accent">Mượt như ngồi trực tiếp</span>
+            </h1>
             
             <p class="landing-hero-subtitle" data-i18n="landing.hero_subtitle">
-              Màn hình 120 FPS, âm thanh 2 chiều, kéo thả bố cục đa màn hình, thanh Deck 3 chế độ thông minh và quản trị máy trạm Windows, macOS, Linux an toàn qua Outbound Relay.
+              Truyền hình ảnh 2K/4K 1:1 sắc nét 4:4:4 qua H.264/HEVC GPU &amp; WebRTC P2P, ưu tiên băng thông QoS EF 46 chống nghẽn, mở khóa màn hình Windows SYSTEM/Winlogon và âm thanh Opus 2 chiều.
             </p>
 
             <!-- Primary Floating Action Deck -->
@@ -230,23 +233,23 @@
             <!-- Telemetry Spec Strip -->
             <div class="landing-stats-strip mono-font">
               <div class="stat-cell">
+                <span class="stat-val">2K / 4K</span>
+                <span class="stat-lbl" data-i18n="landing.stat_fps">1:1 Sắc nét 4:4:4</span>
+              </div>
+              <div class="stat-divider"></div>
+              <div class="stat-cell">
+                <span class="stat-val">P2P + QoS</span>
+                <span class="stat-lbl" data-i18n="landing.stat_latency">WebRTC · DSCP EF 46</span>
+              </div>
+              <div class="stat-divider"></div>
+              <div class="stat-cell">
+                <span class="stat-val">SYSTEM</span>
+                <span class="stat-lbl" data-i18n="landing.stat_monitors">Winlogon &amp; UAC</span>
+              </div>
+              <div class="stat-divider"></div>
+              <div class="stat-cell">
                 <span class="stat-val">&lt; 15ms</span>
-                <span class="stat-lbl" data-i18n="landing.stat_latency">&lt; 15ms Độ trễ</span>
-              </div>
-              <div class="stat-divider"></div>
-              <div class="stat-cell">
-                <span class="stat-val">120 FPS</span>
-                <span class="stat-lbl" data-i18n="landing.stat_fps">60-120 FPS Stream</span>
-              </div>
-              <div class="stat-divider"></div>
-              <div class="stat-cell">
-                <span class="stat-val">MULTI-MON</span>
-                <span class="stat-lbl" data-i18n="landing.stat_monitors">Đa màn hình Grid</span>
-              </div>
-              <div class="stat-divider"></div>
-              <div class="stat-cell">
-                <span class="stat-val">3-DECK</span>
-                <span class="stat-lbl" data-i18n="landing.stat_deck">Deck 3 Chế độ</span>
+                <span class="stat-lbl" data-i18n="landing.stat_deck">Zero-Replay · 120 FPS</span>
               </div>
             </div>
           </div>
@@ -291,7 +294,7 @@
                     <span class="topo-flow-pip"></span>
                     <span class="topo-flow-pip pip-delayed"></span>
                   </div>
-                  <span class="topo-badge">120 FPS</span>
+                  <span class="topo-badge">H.264 / P2P</span>
                 </div>
 
                 <!-- Node 2: Meikova Relay Hub -->
@@ -312,7 +315,7 @@
                     <span class="topo-flow-pip pip-cyan"></span>
                     <span class="topo-flow-pip pip-cyan pip-delayed"></span>
                   </div>
-                  <span class="topo-badge">4K READY</span>
+                  <span class="topo-badge">QoS EF 46</span>
                 </div>
 
                 <!-- Node 3: Remote Workstation -->
@@ -418,6 +421,48 @@
         </div>
       </div>
 
+      <!-- REALTIME SIGNAL ARCHITECTURE STRIP -->
+      <div class="landing-section-wrap landing-pipeline-wrap" id="landingPipelineStrip">
+        <div class="landing-pipeline-header">
+          <span class="pipeline-kicker mono-font" data-i18n="landing.pipe_kicker">SIGNAL ARCHITECTURE // ENGINE v1.10</span>
+          <h2 class="landing-section-title brand-font" data-i18n="landing.pipe_title">Chuỗi truyền tải chuẩn phòng thu không trễ nhịp</h2>
+        </div>
+        <div class="landing-pipeline-grid">
+          <div class="pipeline-node">
+            <div class="pipeline-node-top mono-font">
+              <span class="pipeline-step">01</span>
+              <span class="pipeline-tag">GPU CODEC + 4:4:4</span>
+            </div>
+            <h3 class="brand-font" data-i18n="landing.pipe_1_title">Bắt hình &amp; Làm nét tự động</h3>
+            <p data-i18n="landing.pipe_1_desc">H.264/HEVC phần cứng kết hợp ảnh tĩnh 4:4:4 sắc nét, tự đồng bộ tức thì khi máy trạm đổi 2K sang FHD.</p>
+          </div>
+          <div class="pipeline-node">
+            <div class="pipeline-node-top mono-font">
+              <span class="pipeline-step">02</span>
+              <span class="pipeline-tag">P2P + QOS EF 46</span>
+            </div>
+            <h3 class="brand-font" data-i18n="landing.pipe_2_title">Ưu tiên băng thông chống 4K nghẽn</h3>
+            <p data-i18n="landing.pipe_2_desc">WebRTC P2P trực tiếp + Windows qWave &amp; Policy QoS DSCP EF 46 giữ phiên mượt ngay cả khi host mở YouTube 4K.</p>
+          </div>
+          <div class="pipeline-node">
+            <div class="pipeline-node-top mono-font">
+              <span class="pipeline-step">03</span>
+              <span class="pipeline-tag">SCM SYSTEM</span>
+            </div>
+            <h3 class="brand-font" data-i18n="landing.pipe_3_title">Xuyên màn hình khóa &amp; UAC</h3>
+            <p data-i18n="landing.pipe_3_desc">Dịch vụ Windows NT AUTHORITY\SYSTEM hỗ trợ thao tác trực tiếp trên Winlogon, gửi SAS và nhập PIN mở khóa.</p>
+          </div>
+          <div class="pipeline-node">
+            <div class="pipeline-node-top mono-font">
+              <span class="pipeline-step">04</span>
+              <span class="pipeline-tag">ZERO-REPLAY</span>
+            </div>
+            <h3 class="brand-font" data-i18n="landing.pipe_4_title">Phục hồi tức thì, không đứng frame</h3>
+            <p data-i18n="landing.pipe_4_desc">Tự xóa khung hình cũ khi mạng chập chờn, thử lại 3 lần tăng dần, tự gia hạn phiên xuyên suốt lúc đang điều khiển.</p>
+          </div>
+        </div>
+      </div>
+
       <!-- DUAL ARCHITECTURE MODES SHOWCASE -->
       <div class="landing-section-wrap" id="landingModesSection">
         <div class="landing-section-title-wrap">
@@ -478,103 +523,109 @@
         </div>
       </div>
 
-      <!-- STUDIO PRECISION CAPABILITIES -->
+      <!-- STUDIO PRECISION CAPABILITIES (BENTO GRID) -->
       <div class="landing-section-wrap" id="landingFeaturesSection">
         <div class="landing-section-title-wrap">
           <h2 class="landing-section-title brand-font" data-i18n="landing.features_title">Khả năng điều khiển chuẩn Studio &amp; Đa Nền tảng</h2>
           <p class="landing-section-subtitle" data-i18n="landing.features_subtitle">Được tối ưu hoá từng mili-giây để đem lại cảm giác như đang thao tác trực tiếp trước màn hình máy trạm</p>
         </div>
 
-        <div class="landing-feat-grid">
-          <!-- Feat 1: 120 FPS & Multi-Monitor -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
+        <div class="landing-feat-grid landing-bento-grid">
+          <!-- Bento 1 (Wide): GPU H.264/HEVC, WebRTC P2P & 2K/4K 4:4:4 -->
+          <div class="instrument-card landing-feat-item bento-wide bento-featured">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
+              </div>
+              <span class="bento-kicker mono-font">VIDEO PIPELINE // 1:1 STUDIO</span>
             </div>
-            <h4 class="brand-font" data-i18n="landing.feat_stream_title">Màn hình 120 FPS &amp; Đa Màn hình (Multi-Monitor Grid)</h4>
-            <p data-i18n="landing.feat_stream_desc">Tự động nhận diện mọi màn hình máy trạm. Trực tiếp kéo thả sắp xếp vị trí hiển thị trên lưới Grid theo thực tế vật lý, chuyển đổi 1-click hoặc xem toàn cảnh.</p>
+            <h4 class="brand-font" data-i18n="landing.feat_stream_title">H.264/HEVC GPU, WebRTC P2P &amp; 2K/4K Sắc nét 4:4:4</h4>
+            <p data-i18n="landing.feat_stream_desc">Tự động nhận diện phần cứng NVENC/QSV/AMF và màn hình đa tầng. Tự lấy khung hình mới nhất không replay khi mạng chập chờn và đồng bộ động khi máy trạm đổi độ phân giải 2K/FHD.</p>
+            <div class="bento-spec-chips mono-font">
+              <span>H.264 / HEVC</span>
+              <span>4:4:4 CRISP SNAP</span>
+              <span>WEBRTC P2P</span>
+              <span>MULTI-MONITOR GRID</span>
+            </div>
           </div>
 
-          <!-- Feat 2: 3-Mode Floating Deck -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="6" rx="2"></rect><rect x="4" y="14" width="16" height="6" rx="2"></rect></svg>
-            </div>
-            <h4 class="brand-font" data-i18n="landing.feat_deck_title">Thanh Điều khiển Floating Deck 3 Chế độ</h4>
-            <p data-i18n="landing.feat_deck_desc">Linh hoạt lựa chọn: Đáy nổi, Mép trên ghim cố định hoặc Mép trên tự động ẩn (rê chuột/chạm để trượt ra), hoàn toàn không che thanh Taskbar hay vùng làm việc.</p>
-          </div>
-
-          <!-- Feat 3: Cross-Platform Host Agent -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-            </div>
-            <h4 class="brand-font" data-i18n="landing.feat_cross_title">Máy trạm Đa Nền tảng (Windows, macOS, Linux)</h4>
-            <p data-i18n="landing.feat_cross_desc">Host Agent tối ưu hóa cho Windows (Win32 API/Service 24/7), Linux (systemd daemon), macOS (Launchd/Apple Silicon M1-M4) kết nối xuyên suốt qua Outbound Relay.</p>
-          </div>
-
-          <!-- Feat 4: 2-Way Audio & Mic Talkback -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path><path d="M19 10v2a7 7 0 0 1-14 0v-2"></path><line x1="12" y1="19" x2="12" y2="23"></line><line x1="8" y1="23" x2="16" y2="23"></line></svg>
-            </div>
-            <h4 class="brand-font" data-i18n="landing.feat_audio_title">Âm thanh 2 chiều &amp; Mic Talkback</h4>
-            <p data-i18n="landing.feat_audio_desc">Truyền âm thanh hệ thống cực nét qua WebAudio PCM, bật mic từ xa nói sang máy trạm không giật lag.</p>
-          </div>
-
-          <!-- Feat 5: Live Interactive Terminal -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
-            </div>
-            <h4 class="brand-font" data-i18n="landing.feat_term_title">Terminal tương tác thời gian thực</h4>
-            <p data-i18n="landing.feat_term_desc">Gõ lệnh trực tiếp như native shell (PowerShell / Bash / Zsh), pipeline realtime, nhận phản hồi ngay trên giao diện web không cần mở màn hình.</p>
-          </div>
-
-          <!-- Feat 6: File Manager & Direct Editor -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-            </div>
-            <h4 class="brand-font" data-i18n="landing.feat_files_title">Quản lý tệp 2 chiều &amp; Sửa trực tiếp</h4>
-            <p data-i18n="landing.feat_files_desc">Duyệt toàn bộ ổ đĩa, kéo thả upload/download và mở sửa trực tiếp file text/code ngay trên trình duyệt mà không cần tải file về.</p>
-          </div>
-          <!-- Feat 7: Winlogon & Secure UAC Desktop Unlock -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+          <!-- Bento 2: Windows SYSTEM Service — Winlogon & UAC -->
+          <div class="instrument-card landing-feat-item bento-accent">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+              </div>
+              <span class="bento-kicker mono-font">SESSION 0 -&gt; 1</span>
             </div>
             <h4 class="brand-font" data-i18n="landing.feat_winlogon_title">Mở khóa Winlogon &amp; Xử lý UAC Từ xa</h4>
-            <p data-i18n="landing.feat_winlogon_desc">Triệt tiêu hoàn toàn màn hình đen khi máy trạm khóa (Win + L) hoặc hiện xác nhận quyền quản trị UAC, hỗ trợ mở khóa từ xa 1 chạm an toàn.</p>
+            <p data-i18n="landing.feat_winlogon_desc">Triệt tiêu hoàn toàn màn hình đen khi khóa máy (Win + L) hoặc hiện hộp thoại UAC, hỗ trợ gửi SAS và nhập PIN Windows Hello từ xa 1 chạm.</p>
           </div>
 
-          <!-- Feat 8: Smart Keep-Awake & 2s Hardware Telemetry -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>
+          <!-- Bento 3: Network QoS EF 46 & Anti-4K Saturation -->
+          <div class="instrument-card landing-feat-item bento-accent">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"></path><path d="M1.42 9a16 16 0 0 1 21.16 0"></path><path d="M8.53 16.11a6 6 0 0 1 6.95 0"></path><line x1="12" y1="20" x2="12.01" y2="20"></line></svg>
+              </div>
+              <span class="bento-kicker mono-font">DSCP EF 46 // QWAVE</span>
             </div>
-            <h4 class="brand-font" data-i18n="landing.feat_power_telemetry_title">Quản trị Nguồn &amp; Xung nhịp Phần cứng</h4>
-            <p data-i18n="landing.feat_power_telemetry_desc">Smart Keep-Awake chống ngủ khi có kết nối, đánh thức RTC Wakeup, theo dõi CPU, RAM, Pin định kỳ 2 giây trực tiếp trên thanh điều khiển.</p>
+            <h4 class="brand-font" data-i18n="landing.feat_qos_title">Ưu tiên Băng thông QoS &amp; Chống ngắt 4K</h4>
+            <p data-i18n="landing.feat_qos_desc">Gắn nhãn gói tin ưu tiên DSCP EF 46, Windows qWave, Policy QoS và nâng ưu tiên tiến trình giúp giữ kết nối bền bỉ ngay cả khi máy trạm xem YouTube 4K.</p>
           </div>
 
-          <!-- Feat 9: OWASP Top 10 Hardened Security Shield -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+          <!-- Bento 4 (Wide): Floating Deck 3 Modes + Opus Audio + Touch -->
+          <div class="instrument-card landing-feat-item bento-wide">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="6" rx="2"></rect><rect x="4" y="14" width="16" height="6" rx="2"></rect></svg>
+              </div>
+              <span class="bento-kicker mono-font">STUDIO DECK // OPUS 2-WAY</span>
             </div>
-            <h4 class="brand-font" data-i18n="landing.feat_security_title">Lá chắn Bảo mật OWASP Top 10 &amp; Chống Brute-Force</h4>
-            <p data-i18n="landing.feat_security_desc">5-Strike Lockout 15 phút, chống DDoS body limiter 1MB, CSPRNG 9 chữ số, chống chiếm quyền host secret, thoát rèm che khẩn cấp Esc x3.</p>
-          </div>
-
-          <!-- Feat 10: Zero-Config Autonomous Database Engine -->
-          <div class="instrument-card landing-feat-item">
-            <div class="feat-icon-box">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+            <h4 class="brand-font" data-i18n="landing.feat_deck_title">Thanh Floating Deck 3 Chế độ, Âm thanh Opus &amp; Cảm ứng Di động</h4>
+            <p data-i18n="landing.feat_deck_desc">Linh hoạt Đáy nổi, Mép trên ghim cố định hoặc tự động ẩn. Kết hợp truyền âm thanh 2 chiều chuẩn Opus MKA1, chuột nhị phân 14-byte MKI1 và đầy đủ cử chỉ iPadOS/Mobile.</p>
+            <div class="bento-spec-chips mono-font">
+              <span>3-MODE DECK</span>
+              <span>OPUS MKA1 AUDIO</span>
+              <span>14B MKI1 INPUT</span>
+              <span>IPADOS &amp; TOUCH</span>
             </div>
-            <h4 class="brand-font" data-i18n="landing.feat_db_title">Cơ sở dữ liệu Tự trị Không Cấu hình (Zero-Config DB)</h4>
-            <p data-i18n="landing.feat_db_desc">Tự động dự phòng SQLite WAL nội bộ tốc độ cao khi không thiết lập biến môi trường, khởi động 1-click không phụ thuộc dịch vụ ngoài.</p>
           </div>
 
+          <!-- Bento 5: Terminal Shell + 2-Way File Manager -->
+          <div class="instrument-card landing-feat-item">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
+              </div>
+              <span class="bento-kicker mono-font">SHELL &amp; FILES</span>
+            </div>
+            <h4 class="brand-font" data-i18n="landing.feat_term_title">Terminal Thời gian thực &amp; Quản lý Tệp 2 chiều</h4>
+            <p data-i18n="landing.feat_term_desc">Chạy PowerShell / Bash / Zsh trực tiếp trên trình duyệt, kéo thả truyền tệp dung lượng lớn kèm trình sửa mã trực tiếp không cần tải về.</p>
+          </div>
+
+          <!-- Bento 6: OWASP Top 10 Shield & Zero-Config DB -->
+          <div class="instrument-card landing-feat-item">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path><polyline points="9 12 11 14 15 10"></polyline></svg>
+              </div>
+              <span class="bento-kicker mono-font">OWASP TOP 10 // WAL</span>
+            </div>
+            <h4 class="brand-font" data-i18n="landing.feat_security_title">Bảo mật OWASP Top 10 &amp; CSDL Tự trị</h4>
+            <p data-i18n="landing.feat_security_desc">5-Strike Lockout 15 phút, xác thực Ed25519 SSO, tự gia hạn phiên khi đang remote, thoát rèm che Esc x3 và cơ sở dữ liệu SQLite WAL / Turso không cần cấu hình.</p>
+          </div>
+
+          <!-- Bento 7: Cross-Platform Host Agent & Telemetry -->
+          <div class="instrument-card landing-feat-item">
+            <div class="bento-head-row">
+              <div class="feat-icon-box">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"></path><line x1="12" y1="2" x2="12" y2="12"></line></svg>
+              </div>
+              <span class="bento-kicker mono-font">WIN • MAC • LINUX</span>
+            </div>
+            <h4 class="brand-font" data-i18n="landing.feat_power_telemetry_title">Đa Nền tảng, Quản trị Nguồn &amp; Telemetry 2s</h4>
+            <p data-i18n="landing.feat_power_telemetry_desc">Hỗ trợ Windows Service 24/7, macOS Apple Silicon M1-M4, Linux systemd/X11, Smart Keep-Awake, RTC Auto-Wakeup và nhịp CPU/RAM thời gian thực.</p>
+          </div>
         </div>
       </div>
 
@@ -671,9 +722,9 @@
           </div>
 
           <!-- Card 3: PowerShell One-Liner -->
-          <div class="instrument-card landing-dl-card ps1-card">
+          <div class="instrument-card landing-dl-card ps1-card dl-card--ice">
             <div>
-              <div class="dl-badge mono-font" style="color:#A855F7;">DEVOPS // 1-LINE SCRIPT</div>
+              <div class="dl-badge mono-font" style="color:#38BDF8;">DEVOPS // 1-LINE SCRIPT</div>
               <h3 class="brand-font dl-card-title" data-i18n="landing.dl_ps1_title">Cài đặt 1 dòng lệnh (PowerShell)</h3>
               <p class="dl-card-desc" data-i18n="landing.dl_ps1_desc">Dành cho IT Admin / DevOps triển khai hàng loạt máy trạm chỉ với một câu lệnh PowerShell duy nhất.</p>
               <div class="ps1-box">
@@ -689,7 +740,7 @@
                 </div>
               </div>
             </div>
-            <button type="button" id="btnLandingCopyPs1" class="btn-pill btn-dl-two-line dl-action-btn" style="border-color: #A855F7; color: #E9D5FF; background: rgba(168, 85, 247, 0.12);">
+            <button type="button" id="btnLandingCopyPs1" class="btn-pill btn-dl-two-line dl-action-btn dl-btn-ice">
               <svg id="copySvgIcon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0;"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               <div class="btn-dl-text-wrap">
                 <span class="btn-dl-title" id="copyBtnText" data-i18n="landing.dl_ps1_copy">Sao chép lệnh PowerShell</span>
@@ -760,27 +811,27 @@
           </div>
 
           <!-- Linux Card 3: Standalone Tarball & ARM64 -->
-          <div class="instrument-card landing-dl-card ps1-card">
+          <div class="instrument-card landing-dl-card ps1-card dl-card--ice">
             <div>
-              <div class="dl-badge mono-font" style="color:#A855F7;">LINUX TARBALL // PORTABLE</div>
+              <div class="dl-badge mono-font" style="color:#38BDF8;">LINUX TARBALL // PORTABLE</div>
               <h3 class="brand-font dl-card-title" data-i18n="landing.dl_linux_tar_title">Gói Linux Độc lập (.tar.gz)</h3>
               <p class="dl-card-desc" data-i18n="landing.dl_linux_tar_desc">Gói nén chứa file thực thi ELF độc lập, unit file systemd và script install.sh tương thích mọi bản phân phối Linux.</p>
-              <div class="dl-spec-chamber" style="border-color: rgba(168, 85, 247, 0.25); background: rgba(168, 85, 247, 0.04);">
+              <div class="dl-spec-chamber dl-spec-chamber--ice">
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_linux_tar_f1">Chạy trực tiếp không cần cài đặt</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_linux_tar_f2">Tương thích Fedora, Arch, RHEL, Mint</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_linux_tar_f3">Kèm mã nguồn Python universal</span>
                 </div>
               </div>
             </div>
-            <button type="button" id="btnLandingDlLinuxTar" class="btn-pill btn-dl-two-line dl-action-btn" style="border-color: #A855F7; color: #E9D5FF; background: rgba(168, 85, 247, 0.12);">
+            <button type="button" id="btnLandingDlLinuxTar" class="btn-pill btn-dl-two-line dl-action-btn dl-btn-ice">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
               <div class="btn-dl-text-wrap">
                 <span class="btn-dl-title" data-i18n="landing.dl_linux_tar_btn">Tải meikova-relay-linux.tar.gz</span>
@@ -854,27 +905,27 @@
           </div>
 
           <!-- macOS Card 3: Launchd Service -->
-          <div class="instrument-card landing-dl-card ps1-card">
+          <div class="instrument-card landing-dl-card ps1-card dl-card--ice">
             <div>
-              <div class="dl-badge mono-font" style="color:#A855F7;">LAUNCHD // AUTO-RUN</div>
+              <div class="dl-badge mono-font" style="color:#38BDF8;">LAUNCHD // AUTO-RUN</div>
               <h3 class="brand-font dl-card-title" data-i18n="landing.dl_macos_launchd_title">Dịch vụ Khởi động (Launchd 24/7)</h3>
               <p class="dl-card-desc" data-i18n="landing.dl_macos_launchd_desc">Đăng ký LaunchAgent com.meikova.relay.plist để tự động chạy ngầm mỗi khi người dùng đăng nhập vào macOS.</p>
-              <div class="dl-spec-chamber" style="border-color: rgba(168, 85, 247, 0.25); background: rgba(168, 85, 247, 0.04);">
+              <div class="dl-spec-chamber dl-spec-chamber--ice">
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_macos_launchd_f1">Tự động chạy qua launchctl</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_macos_launchd_f2">Hoạt động ngầm không hiện cửa sổ</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_macos_launchd_f3">Không kẹt tường lửa qua Outbound Tunnel</span>
                 </div>
               </div>
             </div>
-            <button type="button" id="btnLandingDlMacosPlist" class="btn-pill btn-dl-two-line dl-action-btn" style="border-color: #A855F7; color: #E9D5FF; background: rgba(168, 85, 247, 0.12);">
+            <button type="button" id="btnLandingDlMacosPlist" class="btn-pill btn-dl-two-line dl-action-btn dl-btn-ice">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
               <div class="btn-dl-text-wrap">
                 <span class="btn-dl-title" data-i18n="landing.dl_mac_plist">Tải com.meikova.relay.plist</span>
@@ -947,27 +998,27 @@
           </div>
 
           <!-- Web Card 3: Virtual Keyboard & Hotkeys -->
-          <div class="instrument-card landing-dl-card ps1-card">
+          <div class="instrument-card landing-dl-card ps1-card dl-card--ice">
             <div>
-              <div class="dl-badge mono-font" style="color:#A855F7;">SYSTEM SHORTCUTS // NO BARRIERS</div>
+              <div class="dl-badge mono-font" style="color:#38BDF8;">SYSTEM SHORTCUTS // NO BARRIERS</div>
               <h3 class="brand-font dl-card-title" data-i18n="landing.dl_web_shortcuts_title">Bàn phím Ảo &amp; Phím tắt Hệ thống</h3>
               <p class="dl-card-desc" data-i18n="landing.dl_web_shortcuts_desc">Thanh công cụ tích hợp sẵn các phím chức năng đặc thù của máy trạm: Windows Key, Ctrl+Alt+Del, Alt+Tab, Esc và chuyển đổi đa màn hình.</p>
-              <div class="dl-spec-chamber" style="border-color: rgba(168, 85, 247, 0.25); background: rgba(168, 85, 247, 0.04);">
+              <div class="dl-spec-chamber dl-spec-chamber--ice">
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_web_shortcuts_f1">Phím gửi Ctrl+Alt+Del khẩn cấp</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_web_shortcuts_f2">Tổ hợp phím Windows / Command đầy đủ</span>
                 </div>
                 <div class="dl-spec-item">
-                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#A855F7;"><polyline points="20 6 9 17 4 12"/></svg>
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" style="color:#38BDF8;"><polyline points="20 6 9 17 4 12"/></svg>
                   <span data-i18n="landing.dl_web_shortcuts_f3">Khóa / Chống vô tình gửi phím tắt trình duyệt</span>
                 </div>
               </div>
             </div>
-            <button type="button" class="btn-pill btn-dl-two-line dl-action-btn" style="border-color: #A855F7; color: #E9D5FF; background: rgba(168, 85, 247, 0.12);" onclick="document.getElementById('btnLandingStart')?.click();">
+            <button type="button" class="btn-pill btn-dl-two-line dl-action-btn dl-btn-ice" onclick="document.getElementById('btnLandingStart')?.click();">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
               <div class="btn-dl-text-wrap">
                 <span class="btn-dl-title" data-i18n="landing.dl_start_manage">Bắt đầu quản trị ngay</span>
@@ -1205,7 +1256,7 @@
           </div>
           <div class="guard-telemetry guard-telemetry--br mono-font" aria-hidden="true">
             <span class="telemetry-label" data-i18n="deck.telemetry_engine">ENGINE</span>
-            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.10.0</span>
+            <span class="telemetry-val" data-i18n="deck.telemetry_engine_val">MEIKOVA RELAY v1.11.0</span>
           </div>
 
           <!-- Central Ambient Glass Instrument Card -->
@@ -4312,13 +4363,13 @@
     </div>
   </div>
 
-  <script src="/js/i18n.js?v=1.10.0"></script>
-  <script src="/js/sync_engine.js?v=1.10.0"></script>
-  <script src="/js/app.js?v=1.10.0"></script>
+  <script src="/js/i18n.js?v=1.11.0"></script>
+  <script src="/js/sync_engine.js?v=1.11.0"></script>
+  <script src="/js/app.js?v=1.11.0"></script>
   <script>
     if ('serviceWorker' in navigator && !window.pywebview) {
       window.addEventListener('load', () => {
-        navigator.serviceWorker.register('/sw.js?v=1.10.0').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=1.11.0').then((reg) => {
           document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible') {
               reg.update().catch(() => {});

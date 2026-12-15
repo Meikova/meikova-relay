@@ -199,7 +199,7 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("const MAX_AUTO_RECONNECT_ATTEMPTS = AUTO_RECONNECT_DELAYS_MS.length;", app_js)
         # Silent frozen-frame host liveness watchdog & live-frame confirmation
         self.assertIn("function startHostLivenessWatchdog()", app_js)
-        self.assertIn("function markHostSignalAlive()", app_js)
+        self.assertIn("function markHostSignalAlive(", app_js)
         self.assertIn("isAwaitingReconnectLiveFrame", app_js)
         self.assertIn("handleAutoReconnecting('host_stall')", app_js)
         # Continue retrying when host is still offline instead of aborting on attempt 1
@@ -215,6 +215,93 @@ class TestAllOptionsParity(unittest.TestCase):
         # Relay server faster heartbeat & host_online feedback on pong
         self.assertIn("WS_HEARTBEAT_INTERVAL_MS", server_js)
         self.assertIn("pongPayload.host_online = hostOnline", server_js)
+
+    def test_zero_stale_frame_replay_after_reconnect(self):
+        """Verifies Host, Relay, and Web Client flush stale pre-glitch frames and gate until a fresh live keyframe paints."""
+        import asyncio
+        from host_agent.host_service import HostService
+
+        svc = HostService("ws://127.0.0.1:8080", "RD-FLUSH", "123456")
+        try:
+            svc.frame_queue = asyncio.Queue()
+            svc.frame_queue.put_nowait(b"STALE_FRAME_1")
+            svc.frame_queue.put_nowait(b"STALE_FRAME_2")
+            svc.capture._last_encoded_frame = b"STALE_CACHED_FRAME"
+            svc.frames_in_flight = 5
+            svc._bytes_in_flight = 123456
+            svc._last_sent_frame_obj_id = 999999
+
+            svc._flush_stale_frame_pipeline()
+
+            self.assertTrue(svc.frame_queue.empty())
+            self.assertIsNone(svc.capture._last_encoded_frame)
+            self.assertEqual(svc.frames_in_flight, 0)
+            self.assertEqual(svc._bytes_in_flight, 0)
+            self.assertIsNone(svc._last_sent_frame_obj_id)
+            self.assertTrue(svc._force_full_frame)
+        finally:
+            svc.stop()
+
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        self.assertIn("_awaitingFreshKeyframe", server_js)
+        self.assertIn("is_reconnect: Boolean(data.is_reconnect)", server_js)
+        self.assertIn("function flushClientMediaPipeline()", app_js)
+        self.assertIn("streamSessionEpoch++", app_js)
+        self.assertIn("force_fresh: true", app_js)
+        self.assertIn("markHostSignalAlive(true);", app_js)
+
+    def test_sliding_session_renewal_never_kicks_active_remote(self):
+        """Verifies graceful sliding rotation, capture-phase activity tracking, and 401 guard during active remote."""
+        db_js = (REPO_ROOT / "relay-server/db.js").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+
+        # DB sliding refresh must NOT overwrite/destroy active token in-place or corrupt Universal SSO JWTs
+        self.assertIn("INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)", db_js)
+        self.assertIn("UPDATE sessions SET created_at = ? WHERE token = ?", db_js)
+        self.assertIn("user.provider === 'universal_sso'", db_js)
+        self.assertNotIn("UPDATE sessions SET token = ?, created_at = ? WHERE token = ?", db_js)
+
+        # Client activity capture-phase tracking & active remote protection
+        self.assertIn("{ passive: true, capture: true }", app_js)
+        self.assertIn("hasActiveOrRecoveringRemote", app_js)
+        self.assertIn("keeping remote session alive", app_js)
+        self.assertIn("window.meikovaSync.setAuthToken(authToken)", app_js)
+
+    def test_dynamic_os_resolution_shrink_2k_to_fhd_sync(self):
+        """Verifies changing Host OS resolution locally (2K -> FHD) updates ScreenCapture, HostService, Relay hostMeta, and Web Client."""
+        from unittest.mock import patch
+        from host_agent.screen_capture import ScreenCapture
+
+        cap = ScreenCapture(quality=70)
+        try:
+            # Start with 2K single monitor cached
+            cap.monitors = [{"id": 1, "name": "Màn 1", "rect": (0, 0, 2560, 1440), "x": 0, "y": 0, "left": 0, "top": 0, "width": 2560, "height": 1440}]
+            cap._last_display_sig = ("win32", 2560, 1440, 0, 0, 2560, 1440, 1)
+            cap._cached_geom = (0, 0, 2560, 1440)
+            self.assertEqual(cap.resolution, (2560, 1440))
+
+            # Simulate user switching Windows display locally from 2K -> FHD (1920x1080)
+            fhd_monitors = [{"id": 1, "name": "Màn 1", "rect": (0, 0, 1920, 1080), "x": 0, "y": 0, "left": 0, "top": 0, "width": 1920, "height": 1080}]
+            with patch.object(cap, "_probe_live_display_signature", return_value=("win32", 1920, 1080, 0, 0, 1920, 1080, 1)), \
+                 patch.object(cap, "detect_monitors", return_value=fhd_monitors), \
+                 patch.object(cap, "_get_win32_physical_primary_res", return_value=(1920, 1080)):
+                changed = cap.sync_monitors_if_changed(force=True)
+                self.assertTrue(changed)
+                self.assertEqual(cap.resolution, (1920, 1080))
+                self.assertTrue(cap.consume_display_topology_changed())
+                self.assertFalse(cap.consume_display_topology_changed())
+                # Verify _compute_current_params never clamps back up to stale 2K
+                _, _, w, h, _, _ = cap._compute_current_params()
+                self.assertEqual((w, h), (1920, 1080))
+        finally:
+            cap.close()
+
+        server_js = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        app_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        self.assertIn("type === 'host_ready' || type === 'resolution_changed'", server_js)
+        self.assertIn("room.hostMeta.width = nw;", server_js)
+        self.assertIn("msg.os_resolution_changed", app_js)
 
 
 if __name__ == "__main__":
