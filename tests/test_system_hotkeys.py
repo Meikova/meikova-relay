@@ -58,5 +58,21 @@ class TestSystemHotkeys(unittest.TestCase):
         self.assertIn("'deck.tools_whiteboard'", i18n_content)
         self.assertIn("'deck.tools_curtain'", i18n_content)
 
+    def test_remote_lock_shortcut_and_meta_l_routing_and_parity(self):
+        root = Path(__file__).resolve().parent.parent
+        web_js = (root / "web-client" / "js" / "app.js").read_text(encoding="utf-8")
+        pub_js = (root / "relay-server" / "public" / "js" / "app.js").read_text(encoding="utf-8")
+        web_i18n = (root / "web-client" / "js" / "i18n.js").read_text(encoding="utf-8")
+        pub_i18n = (root / "relay-server" / "public" / "js" / "i18n.js").read_text(encoding="utf-8")
+        web_html = (root / "web-client" / "index.html").read_text(encoding="utf-8")
+        pub_html = (root / "relay-server" / "public" / "index.html").read_text(encoding="utf-8")
+
+        self.assertEqual(web_js, pub_js)
+        self.assertEqual(web_i18n, pub_i18n)
+        self.assertEqual(web_html, pub_html)
+        self.assertIn("isDomMetaLock || isSafeRemoteLock", web_js)
+        self.assertIn("combo: 'lock'", web_js)
+        self.assertIn("Ctrl+Alt+Shift+L", web_i18n)
+
 if __name__ == "__main__":
     unittest.main()

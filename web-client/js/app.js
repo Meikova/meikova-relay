@@ -10268,6 +10268,25 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       }
     }
 
+    // Remote Workstation Lock interception:
+    // 1) Windows reserves physical Win+L at kernel level for the local PC; provide OS-safe Ctrl+Alt+Shift+L
+    //    (without clashing with IDE Ctrl+Alt+L formatting) to lock ONLY the remote Host cleanly.
+    // 2) On macOS/Linux/ChromeOS or virtual input where Meta+L reaches DOM, route to LockWorkStation via system_hotkey
+    //    instead of raw SendInput(0x5B+0x4C) which Windows Host ignores.
+    const isDomMetaHeld = e.metaKey || pressedRemoteVks.has('MetaLeft') || pressedRemoteVks.has('MetaRight');
+    const isDomMetaLock = isDomMetaHeld && !e.ctrlKey && !e.altKey && e.code === 'KeyL';
+    const isSafeRemoteLock = e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && e.code === 'KeyL';
+    if (isDomMetaLock || isSafeRemoteLock) {
+      e.preventDefault();
+      e.stopPropagation();
+      releaseAllHeldRemoteInputs(true);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'system_hotkey', combo: 'lock' }));
+        showToast(t('toast.combo_sent', { combo: t('deck.combo_lock') || 'Lock Workstation' }), 'info', 2000);
+      }
+      return;
+    }
+
     const vk = JS_TO_VK[e.code] || 0;
     if (vk > 0) {
       // Intercept browser shortcuts (Ctrl+S/F/R/P/A/C/X/Z/Y/K/L/H/D/U, Space, Arrows, F1-F12, Tab, Backspace, Alt)

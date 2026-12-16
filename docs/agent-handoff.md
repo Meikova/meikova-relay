@@ -618,3 +618,17 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Full suite `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **362 tests in 185.312s — OK (skipped=1, Exit Code 0)**.
 
 
+---
+
+## 38. Remote Lock Shortcut Routing (`Ctrl+Alt+Shift+L` & DOM `Meta+L` -> `system_hotkey`)
+- **Root Cause Analysis:**
+  1. On Windows client machines, pressing physical `Win + L` is intercepted at Windows kernel / `winlogon` Secure Attention level **before** Chrome/Edge (`navigator.keyboard.lock` in Fullscreen) or `WebView2` can observe `L`, so Windows always locks the local machine sitting in front of the user.
+  2. Even on non-Windows OSes or virtual keyboards where `Meta + L` reached the DOM `keydown` listener (`web-client/js/app.js`), sending raw `key_down(0x5B) + key_down(0x4C)` via `SendInput` does not lock a remote Windows host (`SendInput` ignores `Win+L` and requires `user32.LockWorkStation()` via `system_hotkey: "lock"`).
+- **Changes:**
+  - `web-client/js/app.js` & `relay-server/public/js/app.js`: Intercepted DOM `Meta+L` and added OS-safe remote lock shortcut **`Ctrl+Alt+Shift+L`** (`isDomMetaLock || isSafeRemoteLock`) in `keydown`, releasing held keys (`releaseAllHeldRemoteInputs(true)`) and sending `{ type: 'system_hotkey', combo: 'lock' }`.
+  - `web-client/js/i18n.js`, `relay-server/public/js/i18n.js`, `web-client/index.html`, `relay-server/public/index.html`: Clarified Windows local `Win+L` reservation and documented `Ctrl+Alt+Shift+L` + the Shortcuts menu **"Win + L"** button across VI/EN dictionaries.
+  - `tests/test_system_hotkeys.py`: Added `test_remote_lock_shortcut_and_meta_l_routing_and_parity`.
+- **Verification:** `node --check` on `web-client/js/app.js` and `web-client/js/i18n.js` passed (`Exit Code 0`), and `-W error::ResourceWarning -m unittest tests.test_system_hotkeys tests.test_i18n tests.test_all_options_parity tests.test_pwa_manifest tests.test_20_point_upgrade tests.test_zero_bufferbloat_flow_control tests.test_desktop_client` passed (**75 tests in 19.912s — OK, Exit Code 0**).
+
+
+
