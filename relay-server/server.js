@@ -2033,12 +2033,26 @@ if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
 )
 
 :TRY_PROGRAMDATA_EXE
-if not exist "%ADMIN_DIR%\\MeikovaRelayHost.exe" goto :CHECK_STANDALONE_DONE
+if not exist "%ADMIN_DIR%\\MeikovaRelayHost.exe" goto :TRY_USER_PROFILES_EXE
 set "CHK_TARGET=%ADMIN_DIR%\\MeikovaRelayHost.exe"
 call :CHECK_PYINSTALLER_EXE
-if errorlevel 1 goto :CHECK_STANDALONE_DONE
+if errorlevel 1 goto :TRY_USER_PROFILES_EXE
 echo [i] Tim thay MeikovaRelayHost.exe dang co trong %ADMIN_DIR% - Dang su dung ban nay...
 copy /y "%ADMIN_DIR%\\MeikovaRelayHost.exe" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
+if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" (
+    set "USE_STANDALONE=1"
+    goto :CHECK_STANDALONE_DONE
+)
+
+:TRY_USER_PROFILES_EXE
+set "FOUND_PROFILE_EXE="
+for /f "usebackq delims=" %%F in (\`powershell -NoProfile -ExecutionPolicy Bypass -Command "$root = if ($env:MEIKOVA_USERS_ROOT) { $env:MEIKOVA_USERS_ROOT } else { Join-Path $env:SystemDrive 'Users' }; Get-ChildItem -Path (Join-Path $root '*\\AppData\\Local\\MeikovaRelayHost\\MeikovaRelayHost.exe') -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -ge 20000000 } | Sort-Object LastWriteTime -Descending | Select-Object -First 1 -ExpandProperty FullName"\`) do set "FOUND_PROFILE_EXE=%%F"
+if "%FOUND_PROFILE_EXE%"=="" goto :CHECK_STANDALONE_DONE
+set "CHK_TARGET=%FOUND_PROFILE_EXE%"
+call :CHECK_PYINSTALLER_EXE
+if errorlevel 1 goto :CHECK_STANDALONE_DONE
+echo [i] Tim thay MeikovaRelayHost.exe trong thu muc nguoi dung khac: %FOUND_PROFILE_EXE%
+copy /y "%FOUND_PROFILE_EXE%" "%TARGET_DIR%\\MeikovaRelayHost.exe" >nul 2>&1
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" set "USE_STANDALONE=1"
 
 :CHECK_STANDALONE_DONE
@@ -2046,6 +2060,12 @@ if exist "%TARGET_DIR%\\MeikovaRelayHost.exe" set "USE_STANDALONE=1"
 if "%USE_STANDALONE%"=="1" (
     echo [OK] Ban Standalone Desktop san sang hoat dong - Khong can Python
     goto :WRITE_CONFIG
+)
+
+if "%SKIP_DOWNLOAD%"=="1" (
+    echo [LOI] Che do --offline khong tim thay file MeikovaRelayHost.exe hop le tren may.
+    echo [i] Hay dat file MeikovaRelayHost.exe canh file setup.bat hoac trong %TARGET_DIR% roi chay lai.
+    exit /b 1
 )
 
 echo [*] Khong the tai ban Standalone. Chuyen sang che do chay qua Python...

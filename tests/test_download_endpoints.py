@@ -179,6 +179,9 @@ class TestDownloadEndpoints(unittest.TestCase):
             app_dir.mkdir(parents=True)
             prog_data = td_path / "progdata"
             prog_data.mkdir(parents=True)
+            users_root = td_path / "Users"
+            other_user_dir = users_root / "kiempd" / "AppData" / "Local" / "MeikovaRelayHost"
+            other_user_dir.mkdir(parents=True)
             dl_dir = td_path / "dl"
             dl_dir.mkdir()
             stub_exe = dl_dir / "MeikovaRelayHost.exe"
@@ -190,6 +193,7 @@ class TestDownloadEndpoints(unittest.TestCase):
                 **os.environ,
                 "LOCALAPPDATA": str(local_app),
                 "ProgramData": str(prog_data),
+                "MEIKOVA_USERS_ROOT": str(users_root),
                 "PATH": f"{fake_bin};{os.environ['PATH']}",
             }
             bat_file = dl_dir / "Setup-MeikovaHost.bat"
@@ -247,11 +251,31 @@ class TestDownloadEndpoints(unittest.TestCase):
             self.assertIn("--install-admin", launched_svc)
             self.assertIn("--config", launched_svc)
 
-            # 4. --uninstall cleans isolated TARGET_DIR cleanly
+            # 4. Cross-user profile discovery: empty Admin LOCALAPPDATA + no co-located EXE,
+            #    only C:\Users\kiempd\AppData\Local\MeikovaRelayHost\MeikovaRelayHost.exe exists
+            marker.unlink()
+            shutil.move(str(stub_exe), str(other_user_dir / "MeikovaRelayHost.exe"))
+            for p in list(app_dir.glob("*")):
+                if p.is_file():
+                    p.unlink()
+            res_cross = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res_cross.returncode, 0, f"stdout={res_cross.stdout}\nstderr={res_cross.stderr}")
+            self.assertEqual(res_cross.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res_cross.stderr}")
+            self.assertIn("thu muc nguoi dung khac", res_cross.stdout)
+            self.assertTrue(marker.exists(), "Cross-user profile MeikovaRelayHost.exe was not reused")
+
+            # 5. --uninstall cleans isolated TARGET_DIR cleanly
             res3 = subprocess.run(["cmd.exe", "/c", str(bat_file), "--uninstall"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(res3.returncode, 0, f"stdout={res3.stdout}\nstderr={res3.stderr}")
             self.assertEqual(res3.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res3.stderr}")
             self.assertFalse(app_dir.exists(), "--uninstall must remove isolated TARGET_DIR")
+
+            # 6. Strict --offline fails cleanly without attempting winget/Python when ZERO EXEs exist anywhere
+            (other_user_dir / "MeikovaRelayHost.exe").unlink()
+            res_miss = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(res_miss.returncode, 1)
+            self.assertNotIn("winget", res_miss.stdout)
+            self.assertIn("Che do --offline khong tim thay", res_miss.stdout)
 
     def test_setup_linux_download_with_account_and_user_id(self):
         url = f"http://127.0.0.1:{self.port}/api/download/setup-linux.sh?account=LinuxUser&userId=usr_linux99"

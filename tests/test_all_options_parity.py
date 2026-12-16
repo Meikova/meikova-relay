@@ -614,6 +614,8 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn('if /i "%%~A"=="--offline" set "SKIP_DOWNLOAD=1"', server_src)
         self.assertIn(":TRY_LOCAL_SCRIPT_EXE", server_src)
         self.assertIn(":TRY_PROGRAMDATA_EXE", server_src)
+        self.assertIn(":TRY_USER_PROFILES_EXE", server_src)
+        self.assertIn("Che do --offline khong tim thay file MeikovaRelayHost.exe", server_src)
         self.assertIn("goto :PS_DL", server_src)
         self.assertIn("$tail=[Math]::Min(65536,$len)", server_src)
         self.assertIn("MEIKOVA_CLI_ARGS", server_src)
