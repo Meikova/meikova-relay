@@ -60,9 +60,17 @@ class TestFullSystemE2E(unittest.IsolatedAsyncioTestCase):
     def tearDownClass(cls):
         if cls.server_process:
             cls.server_process.terminate()
-            cls.server_process.wait()
-            if cls.server_process.stdout: cls.server_process.stdout.close()
-            if cls.server_process.stderr: cls.server_process.stderr.close()
+            try:
+                cls.server_process.wait(timeout=3.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            finally:
+                if cls.server_process.stdout: cls.server_process.stdout.close()
+                if cls.server_process.stderr: cls.server_process.stderr.close()
         if cls.temp_db_path:
             for ext in ["", "-wal", "-shm"]:
                 try:
@@ -248,21 +256,22 @@ class TestFullSystemE2E(unittest.IsolatedAsyncioTestCase):
                 "exp": now_sec + 3600,
             }
         })
-        mock_id_token = subprocess.check_output(["node", "-e", sign_script, sign_payload], text=True).strip()
+        def _auth_google():
+            mock_id_token = subprocess.check_output(["node", "-e", sign_script, sign_payload], text=True).strip()
+            req_data = json.dumps({"credential": mock_id_token}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/api/auth/google",
+                data=req_data,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(res.get("success"))
+                self.assertEqual(res["user"]["username"], email)
+                return res.get("token")
 
-        # 1. Google Auth endpoint
-        req_data = json.dumps({"credential": mock_id_token}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/google",
-            data=req_data,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            res = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(res.get("success"))
-            user_token = res.get("token")
-            self.assertEqual(res["user"]["username"], email)
+        user_token = await asyncio.to_thread(_auth_google)
 
         # 2. Host Agent connects and links using account email
         host_room = f"G-ROOM-{int(time.time())}"
@@ -280,18 +289,21 @@ class TestFullSystemE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host_ack.get("status"), "ok")
 
         # 3. Call GET /api/devices with Google user's token
-        req = urllib.request.Request(
-            f"{self.base_url}/api/devices",
-            headers={"Authorization": f"Bearer {user_token}"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            data = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(data.get("success"))
-            devices = data.get("devices", [])
-            self.assertGreaterEqual(len(devices), 1)
-            matched = any(d["room_id"] == host_room for d in devices)
-            self.assertTrue(matched)
+        def _fetch_devices_04():
+            req = urllib.request.Request(
+                f"{self.base_url}/api/devices",
+                headers={"Authorization": f"Bearer {user_token}"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data.get("success"))
+                return data.get("devices", [])
+
+        devices = await asyncio.to_thread(_fetch_devices_04)
+        self.assertGreaterEqual(len(devices), 1)
+        matched = any(d["room_id"] == host_room for d in devices)
+        self.assertTrue(matched)
 
         await host_ws.close()
 

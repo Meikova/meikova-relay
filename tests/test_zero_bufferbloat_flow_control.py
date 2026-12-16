@@ -290,9 +290,14 @@ class TestRelayRealtimeRateLimit(unittest.IsolatedAsyncioTestCase):
         deadline = time.time() + 8.0
         while time.time() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
-                    break
-            except OSError:
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection("127.0.0.1", self.port),
+                    timeout=0.2,
+                )
+                writer.close()
+                await writer.wait_closed()
+                break
+            except (OSError, asyncio.TimeoutError):
                 await asyncio.sleep(0.1)
 
     async def asyncTearDown(self):
@@ -302,6 +307,17 @@ class TestRelayRealtimeRateLimit(unittest.IsolatedAsyncioTestCase):
                 self.proc.wait(timeout=3)
             except Exception:
                 self.proc.kill()
+                try:
+                    self.proc.wait(timeout=2)
+                except Exception:
+                    pass
+            finally:
+                for stream in (self.proc.stdout, self.proc.stderr):
+                    if stream:
+                        try:
+                            stream.close()
+                        except Exception:
+                            pass
 
     async def test_active_session_mouse_and_frame_ack_not_rate_limited(self):
         """Sustained burst of 150 mouse_move + 150 frame_ack on authenticated session must NOT trigger RELAY_MESSAGE_FLOOD."""

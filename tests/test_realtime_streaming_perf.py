@@ -257,6 +257,10 @@ class TestSecurityInfraAndParity(unittest.TestCase):
                 cls.proc.wait(timeout=3)
             except Exception:
                 cls.proc.kill()
+                try:
+                    cls.proc.wait(timeout=2)
+                except Exception:
+                    pass
             for stream in (cls.proc.stdout, cls.proc.stderr):
                 if stream:
                     try:

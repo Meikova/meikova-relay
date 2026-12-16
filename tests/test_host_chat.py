@@ -146,9 +146,15 @@ class TestHostChat(unittest.TestCase):
                 pass
             try:
                 del chat
+            except Exception:
+                pass
+            try:
                 del root
             except Exception:
                 pass
+            tk._default_root = None
+            import gc
+            gc.collect()
 
 if __name__ == "__main__":
     unittest.main()

@@ -49,6 +49,17 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
                 except (ConnectionRefusedError, OSError):
                     time.sleep(0.1)
             if not ready:
+                cls.server_process.terminate()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    cls.server_process.kill()
+                    try:
+                        cls.server_process.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                if cls.server_process.stdout: cls.server_process.stdout.close()
+                if cls.server_process.stderr: cls.server_process.stderr.close()
                 raise unittest.SkipTest(f"Relay server did not listen on port {cls.port} within 8s")
         except FileNotFoundError:
             raise unittest.SkipTest("Node.js runtime not installed, skipping tests.")
@@ -57,9 +68,17 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
     def tearDownClass(cls):
         if cls.server_process:
             cls.server_process.terminate()
-            cls.server_process.wait()
-            if cls.server_process.stdout: cls.server_process.stdout.close()
-            if cls.server_process.stderr: cls.server_process.stderr.close()
+            try:
+                cls.server_process.wait(timeout=3.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            finally:
+                if cls.server_process.stdout: cls.server_process.stdout.close()
+                if cls.server_process.stderr: cls.server_process.stderr.close()
         if cls.temp_db_path:
             for ext in ["", "-wal", "-shm"]:
                 try:
@@ -106,22 +125,23 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         username = f"kiemp_{int(time.time())}"
         email = f"{username}@gmail.com"
 
-        sso_token = self._generate_mock_sso_token(user_id, username, email, "Kiem Pham")
-        self.assertTrue(len(sso_token) > 20)
+        def _step1_sso_login():
+            tok = self._generate_mock_sso_token(user_id, username, email, "Kiem Pham")
+            self.assertTrue(len(tok) > 20)
+            req_data = json.dumps({"token": tok}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/api/auth/sso/callback",
+                data=req_data,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(data.get("success"))
+                self.assertEqual(data["user"]["id"], user_id)
+                return data.get("token")
 
-        # 1. SSO Login Callback
-        req_data = json.dumps({"token": sso_token}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/sso/callback",
-            data=req_data,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            data = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(data.get("success"))
-            session_token = data.get("token")
-            self.assertEqual(data["user"]["id"], user_id)
+        session_token = await asyncio.to_thread(_step1_sso_login)
 
         # 2. Host Agent connects via WebSocket sending account username (without @gmail.com)
         host_room = f"RD-{int(time.time()) % 100000}"
@@ -139,18 +159,21 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ack.get("status"), "ok")
 
         # 3. Web client queries GET /api/devices with session token
-        req = urllib.request.Request(
-            f"{self.base_url}/api/devices",
-            headers={"Authorization": f"Bearer {session_token}"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            res_data = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(res_data.get("success"))
-            devices = res_data.get("devices", [])
-            self.assertGreaterEqual(len(devices), 1)
-            matched = any(d["room_id"] == host_room for d in devices)
-            self.assertTrue(matched, f"Device {host_room} must appear in user's device list")
+        def _fetch_devices_01():
+            req = urllib.request.Request(
+                f"{self.base_url}/api/devices",
+                headers={"Authorization": f"Bearer {session_token}"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                return json.loads(resp.read().decode("utf-8"))
+
+        res_data = await asyncio.to_thread(_fetch_devices_01)
+        self.assertTrue(res_data.get("success"))
+        devices = res_data.get("devices", [])
+        self.assertGreaterEqual(len(devices), 1)
+        matched = any(d["room_id"] == host_room for d in devices)
+        self.assertTrue(matched, f"Device {host_room} must appear in user's device list")
 
         await host_ws.close()
 
@@ -160,16 +183,19 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         username = f"user2_{int(time.time())}"
         email = f"{username}@company.vn"
 
-        sso_token = self._generate_mock_sso_token(user_id, username, email)
-        req_data = json.dumps({"token": sso_token}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/sso/callback",
-            data=req_data,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            session_token = data.get("token")
+        def _step1_sso_02():
+            tok = self._generate_mock_sso_token(user_id, username, email)
+            req_data = json.dumps({"token": tok}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/api/auth/sso/callback",
+                data=req_data,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("token")
+
+        session_token = await asyncio.to_thread(_step1_sso_02)
 
         # Host Agent connects using full email
         host_room = f"RD-EMAIL-{int(time.time()) % 100000}"
@@ -187,15 +213,18 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ack.get("status"), "ok")
 
         # Web client queries devices
-        req = urllib.request.Request(
-            f"{self.base_url}/api/devices",
-            headers={"Authorization": f"Bearer {session_token}"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            res_data = json.loads(resp.read().decode("utf-8"))
-            devices = res_data.get("devices", [])
-            matched = any(d["room_id"] == host_room for d in devices)
-            self.assertTrue(matched)
+        def _fetch_devices_02():
+            req = urllib.request.Request(
+                f"{self.base_url}/api/devices",
+                headers={"Authorization": f"Bearer {session_token}"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                res_data = json.loads(resp.read().decode("utf-8"))
+                return res_data.get("devices", [])
+
+        devices = await asyncio.to_thread(_fetch_devices_02)
+        matched = any(d["room_id"] == host_room for d in devices)
+        self.assertTrue(matched)
 
         await host_ws.close()
 
@@ -235,14 +264,17 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         password = "Password123!"
 
         # 1. Local user registers offline with email
-        reg_data = json.dumps({"username": username_local, "password": password, "email": email}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/register",
-            data=reg_data,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 201)
+        def _register_alice():
+            reg_data = json.dumps({"username": username_local, "password": password, "email": email}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/api/auth/register",
+                data=reg_data,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 201)
+
+        await asyncio.to_thread(_register_alice)
 
         # 2. Host agent connects using local username
         host_room = f"RD-ALICE-{suffix}"
@@ -259,50 +291,52 @@ class TestAuthSyncAndLinking(unittest.IsolatedAsyncioTestCase):
         ack = json.loads(await host_ws.recv())
         self.assertEqual(ack.get("status"), "ok")
 
-        # 3. Gateway syncs account with same email
+        # 3. Gateway syncs account with same email & logs in via SSO
         gateway_user_id = f"usr_gateway_{suffix}"
-        sync_payload = json.dumps({
-            "accounts": [{
-                "email": email,
-                "gateway_user_id": gateway_user_id,
-                "username": f"alice_corp_{suffix}",
-                "display_name": "Alice Corp"
-            }]
-        }).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/sync/gateway",
-            data=sync_payload,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            self.assertEqual(resp.status, 200)
-            sync_res = json.loads(resp.read().decode("utf-8"))
-            self.assertTrue(sync_res.get("success"))
-            self.assertEqual(sync_res["results"][0]["action"], "LINKED")
-            self.assertEqual(sync_res["results"][0]["userId"], gateway_user_id)
 
-        # 4. User logs in via Gateway SSO token with gateway_user_id
-        sso_token = self._generate_mock_sso_token(gateway_user_id, f"alice_corp_{suffix}", email, "Alice Corp")
-        req_data = json.dumps({"token": sso_token}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.base_url}/api/auth/sso/callback",
-            data=req_data,
-            headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            session_data = json.loads(resp.read().decode("utf-8"))
-            user_token = session_data["token"]
+        def _sync_and_sso():
+            sync_payload = json.dumps({
+                "accounts": [{
+                    "email": email,
+                    "gateway_user_id": gateway_user_id,
+                    "username": f"alice_corp_{suffix}",
+                    "display_name": "Alice Corp"
+                }]
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/api/auth/sync/gateway",
+                data=sync_payload,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                sync_res = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(sync_res.get("success"))
+                self.assertEqual(sync_res["results"][0]["action"], "LINKED")
+                self.assertEqual(sync_res["results"][0]["userId"], gateway_user_id)
 
-        # 5. Device previously added by local user MUST now appear under SSO user!
-        req = urllib.request.Request(
-            f"{self.base_url}/api/devices",
-            headers={"Authorization": f"Bearer {user_token}"}
-        )
-        with urllib.request.urlopen(req) as resp:
-            devices_res = json.loads(resp.read().decode("utf-8"))
-            devices = devices_res.get("devices", [])
-            matched = any(d["room_id"] == host_room for d in devices)
-            self.assertTrue(matched, f"Device {host_room} must be linked to {gateway_user_id}")
+            sso_token = self._generate_mock_sso_token(gateway_user_id, f"alice_corp_{suffix}", email, "Alice Corp")
+            req_data = json.dumps({"token": sso_token}).encode("utf-8")
+            req2 = urllib.request.Request(
+                f"{self.base_url}/api/auth/sso/callback",
+                data=req_data,
+                headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req2) as resp2:
+                session_data = json.loads(resp2.read().decode("utf-8"))
+                u_tok = session_data["token"]
+
+            req3 = urllib.request.Request(
+                f"{self.base_url}/api/devices",
+                headers={"Authorization": f"Bearer {u_tok}"}
+            )
+            with urllib.request.urlopen(req3) as resp3:
+                devices_res = json.loads(resp3.read().decode("utf-8"))
+                return devices_res.get("devices", [])
+
+        devices = await asyncio.to_thread(_sync_and_sso)
+        matched = any(d["room_id"] == host_room for d in devices)
+        self.assertTrue(matched, f"Device {host_room} must be linked to {gateway_user_id}")
 
         await host_ws.close()
 

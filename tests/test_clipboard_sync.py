@@ -79,6 +79,9 @@ class TestClipboardSync(unittest.TestCase):
         finally:
             service.stop()
             loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=2.0)
+            if not loop.is_running():
+                loop.close()
 
     def test_clipboard_manager_ignore_duplicate_echo(self):
         """Test clipboard manager does not trigger callback if content is identical."""
@@ -157,6 +160,9 @@ class TestClipboardSync(unittest.TestCase):
         finally:
             service.stop()
             loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=2.0)
+            if not loop.is_running():
+                loop.close()
 
     @unittest.skipUnless(sys.platform == "win32", "Windows ctypes native only")
     def test_clipboard_image_and_files_roundtrip(self):

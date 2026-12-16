@@ -66,10 +66,17 @@ class TestFlappingAndSuperseded(unittest.IsolatedAsyncioTestCase):
             cls.server_process.terminate()
             try:
                 cls.server_process.wait(timeout=2.0)
-                if cls.server_process.stdout: cls.server_process.stdout.close()
-                if cls.server_process.stderr: cls.server_process.stderr.close()
             except Exception:
                 cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            finally:
+                if cls.server_process.stdout:
+                    cls.server_process.stdout.close()
+                if cls.server_process.stderr:
+                    cls.server_process.stderr.close()
         if cls.temp_db_path and os.path.exists(cls.temp_db_path):
             try:
                 os.remove(cls.temp_db_path)

@@ -605,6 +605,8 @@ X-GNOME-Autostart-enabled=true
         disp = os.environ.get("DISPLAY")
         if not disp:
             return True
+        if not shutil.which("xrandr"):
+            return False
         try:
             res = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=3)
             return " connected" not in res.stdout

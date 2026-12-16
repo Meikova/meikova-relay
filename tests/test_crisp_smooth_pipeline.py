@@ -318,9 +318,14 @@ class TestWebRTCP2PBridgeAndSignaling(unittest.IsolatedAsyncioTestCase):
             deadline = time.time() + 8.0
             while time.time() < deadline:
                 try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                        break
-                except OSError:
+                    _, writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", port),
+                        timeout=0.2,
+                    )
+                    writer.close()
+                    await writer.wait_closed()
+                    break
+                except (OSError, asyncio.TimeoutError):
                     await asyncio.sleep(0.1)
 
             url = f"ws://127.0.0.1:{port}"

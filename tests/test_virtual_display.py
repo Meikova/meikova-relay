@@ -90,5 +90,16 @@ class TestVirtualDisplay(unittest.TestCase):
         self.assertIsInstance(res, dict)
         self.assertIn("activated", res)
 
+    def test_linux_missing_xrandr_does_not_emit_warning(self):
+        """Missing xrandr binary on headless Linux must log at DEBUG without WARNING spam."""
+        from host_agent.virtual_display import _last_res_change_time_ref
+        _last_res_change_time_ref[0] = 0.0
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("shutil.which", return_value=None), \
+             self.assertLogs("MeikovaVirtualDisplay", level="DEBUG") as cm:
+            res = set_display_resolution(1920, 1080)
+        self.assertTrue(res.get("success", False))
+        self.assertFalse(any("WARNING" in line for line in cm.output))
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,8 @@ def is_headless_display() -> bool:
         disp = os.environ.get("DISPLAY")
         if not disp:
             return True
+        if not shutil.which("xrandr"):
+            return False
         try:
             res = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=3)
             return " connected" not in res.stdout
@@ -616,26 +618,31 @@ def set_display_resolution(width: int, height: int, refresh_rate: int = 60) -> D
 
     # 2. Linux
     elif sys.platform.startswith("linux"):
-        try:
-            res = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=3)
-            out_name = None
-            for line in res.stdout.splitlines():
-                if " connected" in line:
-                    out_name = line.split()[0]
-                    break
+        if not shutil.which("xrandr"):
+            logger.debug("[VirtualDisplay] xrandr binary unavailable; using virtual canvas resolution")
+        else:
+            try:
+                res = subprocess.run(["xrandr"], capture_output=True, text=True, timeout=3)
+                out_name = None
+                for line in res.stdout.splitlines():
+                    if " connected" in line:
+                        out_name = line.split()[0]
+                        break
 
-            if out_name:
-                cmd = ["xrandr", "--output", out_name, "--mode", f"{width}x{height}"]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
-                if r.returncode == 0:
-                    logger.info(f"[VirtualDisplay] Linux xrandr applied {width}x{height} on {out_name}")
-                    _last_res_change_time_ref[0] = time.monotonic()
-                    return {"success": True, "width": width, "height": height, "native": True, "message": f"Đã áp dụng {width}x{height} trên {out_name}"}
+                if out_name:
+                    cmd = ["xrandr", "--output", out_name, "--mode", f"{width}x{height}"]
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+                    if r.returncode == 0:
+                        logger.info(f"[VirtualDisplay] Linux xrandr applied {width}x{height} on {out_name}")
+                        _last_res_change_time_ref[0] = time.monotonic()
+                        return {"success": True, "width": width, "height": height, "native": True, "message": f"Đã áp dụng {width}x{height} trên {out_name}"}
 
-            subprocess.run(["xrandr", "-s", f"{width}x{height}"], capture_output=True, timeout=3)
-            subprocess.run(["xrandr", "--fb", f"{width}x{height}"], capture_output=True, timeout=3)
-        except Exception as e:
-            logger.warning(f"[VirtualDisplay] Linux xrandr error: {e}")
+                subprocess.run(["xrandr", "-s", f"{width}x{height}"], capture_output=True, timeout=3)
+                subprocess.run(["xrandr", "--fb", f"{width}x{height}"], capture_output=True, timeout=3)
+            except FileNotFoundError:
+                logger.debug("[VirtualDisplay] xrandr binary unavailable; using virtual canvas resolution")
+            except Exception as e:
+                logger.warning(f"[VirtualDisplay] Linux xrandr error: {e}")
 
         _last_res_change_time_ref[0] = time.monotonic()
         return {

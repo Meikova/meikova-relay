@@ -59,15 +59,34 @@ class TestMultiClientSessions(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.1)
 
         if not ready:
+            cls.server_process.terminate()
+            try:
+                cls.server_process.wait(timeout=2.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            if cls.server_process.stdout: cls.server_process.stdout.close()
+            if cls.server_process.stderr: cls.server_process.stderr.close()
             raise unittest.SkipTest("Relay server did not start listening on port 9015 within 8s")
 
     @classmethod
     def tearDownClass(cls):
         if cls.server_process:
             cls.server_process.terminate()
-            cls.server_process.wait()
-            if cls.server_process.stdout: cls.server_process.stdout.close()
-            if cls.server_process.stderr: cls.server_process.stderr.close()
+            try:
+                cls.server_process.wait(timeout=3.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            finally:
+                if cls.server_process.stdout: cls.server_process.stdout.close()
+                if cls.server_process.stderr: cls.server_process.stderr.close()
         if cls.temp_db_path:
             for ext in ["", "-wal", "-shm"]:
                 try:

@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -51,6 +52,15 @@ class TestBlockInputHooks(unittest.TestCase):
         self.assertIsInstance(res, bool)
         # Restore
         InputInjector.set_block_input(False)
+
+    def test_linux_missing_xinput_does_not_emit_warning(self):
+        """Missing xinput binary on headless Linux must not emit WARNING logs."""
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("shutil.which", return_value=None), \
+             self.assertLogs("InputInjector", level="DEBUG") as cm:
+            res = InputInjector.set_block_input(True)
+        self.assertFalse(res)
+        self.assertFalse(any("WARNING" in line for line in cm.output))
 
 
 if __name__ == "__main__":

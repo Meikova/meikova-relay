@@ -532,3 +532,24 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `tests/test_all_options_parity.py`: Added `test_gui_manages_existing_system_service_and_headless_worker`.
 - **Verification:** `py_compile`, `unittest` (`test_all_options_parity`, `test_cross_platform_agent`, `test_deployment_manager`, `test_flapping_connection`, `test_host_chat`, `test_gui_i18n`, `test_leak_regression`: **70/70 PASS, 4.199s, Exit Code 0**), rebuilt `relay-server/agent-package.zip`.
 - **Release (`v1.14.5`):** Bundles commits `f273d71` (32-char PIN input + Cockpit double-border CSS & Edge `::-ms-reveal` fix) and `ef4f7c1` (Unified Host GUI control over pre-existing Windows System Service & headless workers), plus POSIX `sys.modules['host_agent.windows_service']` mock fix in `tests/test_all_options_parity.py`. Bumped to `v1.14.5`, rebuilt `relay-server/agent-package.zip` (67 files), verified under simulated Linux (without `ctypes.WINFUNCTYPE`) & Windows (**28/28 PASS, Exit Code 0**), tagged `v1.14.5`, and pushed `origin main` + `origin v1.14.5` with `[build] [release]`.
+
+
+---
+
+## 33. Eliminate CI ResourceWarnings, Headless `pystray._xorg` Dock Tracebacks & Noisy Test Logs
+- **Root Causes Identified in CI & `-W error::ResourceWarning` Runs:**
+  1. `pystray._xorg` `[ERROR] Failed to dock icon` + `AssertionError` (`assert self._systray_manager`) twice on Linux Xvfb when `MeikovaRelayHostGUI(root)` started the OS tray worker thread in `test_gui_i18n.py` under test mode.
+  2. Leaked `asyncio` event loops (`_UnixSelectorEventLoop` / `ProactorEventLoop`) and internal `socketpair` FDs in `tests/test_clipboard_sync.py` (`test_on_local_clipboard_change`, `test_on_local_clipboard_image_and_files` stopped background loops without `t.join()` + `loop.close()`).
+  3. Unclosed `subprocess.Popen` `stdout`/`stderr` pipes across `tearDownClass` / `asyncTearDown` / startup timeout/skip branches (`test_zero_bufferbloat_flow_control.py`, `test_security_penetration.py`, `test_turso_relay.py`, `test_flapping_connection.py`, `test_topology_architect.py`, `test_download_endpoints.py`, `test_full_system_e2e.py`, `test_integration_relay.py`, `test_multi_client_sessions.py`, `test_realtime_streaming_perf.py`, `test_auth_sync_and_linking.py`), triggering `ResourceWarning: unclosed file <_io.BufferedReader>`.
+  4. `RuntimeWarning: the Tcl interpreter is leaked because it was deallocated in a thread other than the one it was created in` caused by `tests/test_host_chat.py` (`test_chat_window_headless`) omitting `tk._default_root = None` and `gc.collect()` on the main thread.
+  5. Blocking synchronous `urllib.request.urlopen`, `subprocess.check_output`, and `socket.create_connection` calls inside `async def` tests emitting asyncio slow-callback `[WARNING]`s (`test_topology_architect.py`, `test_auth_sync_and_linking.py`, `test_full_system_e2e.py`, `test_crisp_smooth_pipeline.py`, `test_zero_bufferbloat_flow_control.py`).
+  6. Redundant `[WARNING]` log spam (`Linux xinput block error` / `Linux xrandr error: [Errno 2]`) on minimal Linux CI containers lacking `xinput` / `xrandr` binaries.
+- **Fixes:**
+  - `host_agent/gui_agent.py`: Guarded `_init_system_tray` and `HostApi` `tray_worker` thread startup against spawning physical OS tray daemons when `MEIKOVA_TEST_MODE == "1"` or `"unittest" in sys.modules`.
+  - `host_agent/input_injector.py`, `host_agent/virtual_display.py`, `host_agent/engines/linux_engine.py`: Added `shutil.which(...)` / `FileNotFoundError` handling so absent `xinput`/`xrandr` binaries log cleanly at `DEBUG` instead of `[WARNING]` while preserving fallback state and genuine error warnings. Added regression assertions in `tests/test_block_input_hooks.py` and `tests/test_virtual_display.py`.
+  - `tests/test_clipboard_sync.py`: Joined background event-loop threads (`t.join(timeout=2.0)`) and closed event loops (`loop.close()`) in `finally:`.
+  - `tests/test_host_chat.py`: Cleared `tk._default_root = None` and invoked `gc.collect()` synchronously on the main thread after `root.destroy()`.
+  - Hardened `Popen` pipe/wait cleanup across all 11 server-spawning test suites and converted blocking calls inside `async def` tests in 5 async test suites to `await asyncio.to_thread(...)` / `await asyncio.wait_for(asyncio.open_connection(...), ...)`.
+- **Verification (Exit Code 0):**
+  - Strict `-W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **356 tests PASS in 184.782s (1 skipped, Exit Code 0)**, 0 `ResourceWarning`s, 0 `RuntimeWarning`s, 0 slow-callback warnings from edited test suites, and 0 missing `xinput`/`xrandr` warnings under mocked Linux.
+  - Rebuilt `relay-server/agent-package.zip` (`1,033,260 bytes`) and committed with `[build]` for full Windows/Linux/macOS CI verification.

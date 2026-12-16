@@ -63,6 +63,16 @@ class TestTursoRelay(unittest.TestCase):
                 time.sleep(0.1)
         if not ready:
             cls.server_process.terminate()
+            try:
+                cls.server_process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                cls.server_process.kill()
+                cls.server_process.wait(timeout=3)
+            finally:
+                if cls.server_process.stdout:
+                    cls.server_process.stdout.close()
+                if cls.server_process.stderr:
+                    cls.server_process.stderr.close()
             raise RuntimeError(f"Server failed to start on port {cls.port} within 10s")
 
     @classmethod
@@ -71,10 +81,14 @@ class TestTursoRelay(unittest.TestCase):
             cls.server_process.terminate()
             try:
                 cls.server_process.wait(timeout=3)
-                if cls.server_process.stdout: cls.server_process.stdout.close()
-                if cls.server_process.stderr: cls.server_process.stderr.close()
             except subprocess.TimeoutExpired:
                 cls.server_process.kill()
+                cls.server_process.wait(timeout=3)
+            finally:
+                if cls.server_process.stdout:
+                    cls.server_process.stdout.close()
+                if cls.server_process.stderr:
+                    cls.server_process.stderr.close()
 
     def test_01_health_check(self):
         url = f"http://127.0.0.1:{self.port}/api/health"

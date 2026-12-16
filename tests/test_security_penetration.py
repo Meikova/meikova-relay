@@ -80,7 +80,19 @@ class TestSecurityPenetration(unittest.IsolatedAsyncioTestCase):
     def tearDownClass(cls):
         if cls.server_process:
             cls.server_process.terminate()
-            cls.server_process.communicate()
+            try:
+                cls.server_process.communicate(timeout=3.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.communicate(timeout=2.0)
+                except Exception:
+                    pass
+            finally:
+                if cls.server_process.stdout and not cls.server_process.stdout.closed:
+                    cls.server_process.stdout.close()
+                if cls.server_process.stderr and not cls.server_process.stderr.closed:
+                    cls.server_process.stderr.close()
         if cls.temp_db_path:
             for ext in ["", "-wal", "-shm"]:
                 try:

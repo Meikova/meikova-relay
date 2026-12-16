@@ -1811,6 +1811,9 @@ class MeikovaRelayHostGUI:
             except Exception:
                 pass
 
+        if os.environ.get("MEIKOVA_TEST_MODE") == "1" or "unittest" in sys.modules:
+            return
+
         threading.Thread(target=tray_worker, daemon=True).start()
 
     def _minimize_to_tray(self):
@@ -3309,6 +3312,9 @@ def launch_webview_app(autostart: bool = False):
                         traceback.print_exc(file=f)
                 except Exception:
                     pass
+
+        if os.environ.get("MEIKOVA_TEST_MODE") == "1" or "unittest" in sys.modules:
+            return
 
         threading.Thread(target=tray_worker, daemon=True).start()
 

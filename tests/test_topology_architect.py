@@ -65,15 +65,31 @@ class TestTopologyArchitect(unittest.IsolatedAsyncioTestCase):
                 time.sleep(0.1)
 
         if not ready:
+            cls.server_process.terminate()
+            try:
+                cls.server_process.wait(timeout=2.0)
+            except Exception:
+                cls.server_process.kill()
+                try:
+                    cls.server_process.wait(timeout=2.0)
+                except Exception:
+                    pass
+            if cls.server_process.stdout: cls.server_process.stdout.close()
+            if cls.server_process.stderr: cls.server_process.stderr.close()
             raise unittest.SkipTest(f"Relay server did not start on port {cls.server_port} within 8s")
 
     @classmethod
     def tearDownClass(cls):
         if cls.server_process:
             cls.server_process.terminate()
-            stdout, stderr = cls.server_process.communicate()
-            if cls.server_process.stdout: cls.server_process.stdout.close()
-            if cls.server_process.stderr: cls.server_process.stderr.close()
+            try:
+                stdout, stderr = cls.server_process.communicate(timeout=3.0)
+            except Exception:
+                cls.server_process.kill()
+                stdout, stderr = cls.server_process.communicate()
+            finally:
+                if cls.server_process.stdout: cls.server_process.stdout.close()
+                if cls.server_process.stderr: cls.server_process.stderr.close()
             print("\n--- SERVER STDOUT ---\n", stdout.decode("utf-8", errors="replace"))
             print("\n--- SERVER STDERR ---\n", stderr.decode("utf-8", errors="replace"))
         if cls.temp_db_path:
@@ -88,55 +104,59 @@ class TestTopologyArchitect(unittest.IsolatedAsyncioTestCase):
     async def test_issue2_device_machine_id_isolation_api(self):
         """Issue 2: Linking 2 devices with same account & device_name but different machine_id isolates both devices."""
         base_url = f"http://127.0.0.1:{self.server_port}"
-        u_name = f"user_iso_{uuid.uuid4().hex[:6]}"
-        reg_payload = json.dumps({"username": u_name, "password": "SecurePassword123"}).encode()
-        req_reg = urllib.request.Request(f"{base_url}/api/auth/register", data=reg_payload, headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req_reg) as resp:
-            reg_data = json.loads(resp.read().decode())
-        token = reg_data.get("token")
-        self.assertTrue(bool(token))
 
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        def _run_sync():
+            u_name = f"user_iso_{uuid.uuid4().hex[:6]}"
+            reg_payload = json.dumps({"username": u_name, "password": "SecurePassword123"}).encode()
+            req_reg = urllib.request.Request(f"{base_url}/api/auth/register", data=reg_payload, headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req_reg) as resp:
+                reg_data = json.loads(resp.read().decode())
+            token = reg_data.get("token")
+            self.assertTrue(bool(token))
 
-        # Link Device A (Machine GUID A, default deviceName 'Workstation')
-        room_a = f"ROOM-ISO-A-{uuid.uuid4().hex[:4]}"
-        dev_a_payload = json.dumps({
-            "roomId": room_a,
-            "pin": "123456",
-            "deviceName": "Workstation",
-            "machineId": "HW-MACHINE-GUID-AAA"
-        }).encode()
-        req_a = urllib.request.Request(f"{base_url}/api/devices/link", data=dev_a_payload, headers=headers)
-        with urllib.request.urlopen(req_a) as resp:
-            res_a = json.loads(resp.read().decode())
-            self.assertTrue(res_a.get("success"))
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
 
-        # Link Device B (Machine GUID B, SAME deviceName 'Workstation' on same account)
-        room_b = f"ROOM-ISO-B-{uuid.uuid4().hex[:4]}"
-        dev_b_payload = json.dumps({
-            "roomId": room_b,
-            "pin": "654321",
-            "deviceName": "Workstation",
-            "machineId": "HW-MACHINE-GUID-BBB"
-        }).encode()
-        req_b = urllib.request.Request(f"{base_url}/api/devices/link", data=dev_b_payload, headers=headers)
-        with urllib.request.urlopen(req_b) as resp:
-            res_b = json.loads(resp.read().decode())
-            self.assertTrue(res_b.get("success"))
+            # Link Device A (Machine GUID A, default deviceName 'Workstation')
+            room_a = f"ROOM-ISO-A-{uuid.uuid4().hex[:4]}"
+            dev_a_payload = json.dumps({
+                "roomId": room_a,
+                "pin": "123456",
+                "deviceName": "Workstation",
+                "machineId": "HW-MACHINE-GUID-AAA"
+            }).encode()
+            req_a = urllib.request.Request(f"{base_url}/api/devices/link", data=dev_a_payload, headers=headers)
+            with urllib.request.urlopen(req_a) as resp:
+                res_a = json.loads(resp.read().decode())
+                self.assertTrue(res_a.get("success"))
 
-        # Fetch devices list: MUST contain BOTH distinct devices without overwriting
-        req_list = urllib.request.Request(f"{base_url}/api/devices", headers=headers)
-        with urllib.request.urlopen(req_list) as resp:
-            devices_data = json.loads(resp.read().decode())
-            devices = devices_data.get("devices", [])
+            # Link Device B (Machine GUID B, SAME deviceName 'Workstation' on same account)
+            room_b = f"ROOM-ISO-B-{uuid.uuid4().hex[:4]}"
+            dev_b_payload = json.dumps({
+                "roomId": room_b,
+                "pin": "654321",
+                "deviceName": "Workstation",
+                "machineId": "HW-MACHINE-GUID-BBB"
+            }).encode()
+            req_b = urllib.request.Request(f"{base_url}/api/devices/link", data=dev_b_payload, headers=headers)
+            with urllib.request.urlopen(req_b) as resp:
+                res_b = json.loads(resp.read().decode())
+                self.assertTrue(res_b.get("success"))
 
-        self.assertEqual(len(devices), 2)
-        dev_a = next((d for d in devices if d.get("machine_id") == "HW-MACHINE-GUID-AAA"), None)
-        dev_b = next((d for d in devices if d.get("machine_id") == "HW-MACHINE-GUID-BBB"), None)
-        self.assertIsNotNone(dev_a)
-        self.assertIsNotNone(dev_b)
-        self.assertEqual(dev_a.get("room_id"), room_a)
-        self.assertEqual(dev_b.get("room_id"), room_b)
+            # Fetch devices list: MUST contain BOTH distinct devices without overwriting
+            req_list = urllib.request.Request(f"{base_url}/api/devices", headers=headers)
+            with urllib.request.urlopen(req_list) as resp:
+                devices_data = json.loads(resp.read().decode())
+                devices = devices_data.get("devices", [])
+
+            self.assertEqual(len(devices), 2)
+            dev_a = next((d for d in devices if d.get("machine_id") == "HW-MACHINE-GUID-AAA"), None)
+            dev_b = next((d for d in devices if d.get("machine_id") == "HW-MACHINE-GUID-BBB"), None)
+            self.assertIsNotNone(dev_a)
+            self.assertIsNotNone(dev_b)
+            self.assertEqual(dev_a.get("room_id"), room_a)
+            self.assertEqual(dev_b.get("room_id"), room_b)
+
+        await asyncio.to_thread(_run_sync)
 
     async def test_issue6_client_connected_detailed_metadata(self):
         """Issue 6: Host receives complete operator metadata (username, clientName, clientIp, machineId)."""

@@ -531,8 +531,12 @@ class InputInjector:
 
         # 2. Linux
         elif sys.platform.startswith("linux"):
+            import shutil
+            import subprocess
+            if not shutil.which("xinput"):
+                logger.debug("[InputInjector] xinput binary unavailable; skipping X11 input block")
+                return False
             try:
-                import subprocess
                 res = subprocess.run(["xinput", "list", "--id-only"], capture_output=True, text=True, timeout=3)
                 if res.returncode == 0:
                     action = "disable" if blocked else "enable"
@@ -540,6 +544,8 @@ class InputInjector:
                         if dev_id.isdigit():
                             subprocess.run(["xinput", action, dev_id], capture_output=True, timeout=1)
                     return True
+            except FileNotFoundError:
+                logger.debug("[InputInjector] xinput binary unavailable; skipping X11 input block")
             except Exception as e:
                 logger.warning(f"[InputInjector] Linux xinput block error: {e}")
             return False
