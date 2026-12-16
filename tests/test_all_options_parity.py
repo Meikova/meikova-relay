@@ -1286,6 +1286,8 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn('window.__onConfigSynced', view_src)
 
         with tempfile.TemporaryDirectory() as td:
+            from types import SimpleNamespace
+            fake_win_svc = SimpleNamespace(read_system_worker_state=lambda: None)
             api = HostApi({"room_id": "RD-SVC-TEST"}, Path(td) / "config.json")
             try:
                 # 1. Closing GUI window (stop_external=False) MUST NOT call stop_windows_service_and_wait
@@ -1300,18 +1302,18 @@ class TestAllOptionsParity(unittest.TestCase):
                 # 2. Clicking STOP SERVICE when UAC/SCM stop FAILS must keep UI honest (_is_running=True)
                 api._external_worker_mode = "system_service"
                 api._is_running = True
-                with patch("host_agent.gui_agent.sys.platform", "win32"), \
+                with patch.dict("sys.modules", {"host_agent.windows_service": fake_win_svc}), \
+                     patch("host_agent.gui_agent.sys.platform", "win32"), \
                      patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
-                     patch("host_agent.windows_service.read_system_worker_state", return_value=None), \
                      patch("host_agent.gui_agent.stop_windows_service_and_wait", return_value=(False, "UAC denied")) as mock_stop_fail:
                     api.stop_service(stop_external=True)
                     mock_stop_fail.assert_called_once()
                     self.assertTrue(api._is_running, "GUI must NOT flip to stopped if System Service failed to stop")
 
                 # 3. Clicking STOP SERVICE when System Service stop SUCCEEDS flips _is_running=False
-                with patch("host_agent.gui_agent.sys.platform", "win32"), \
+                with patch.dict("sys.modules", {"host_agent.windows_service": fake_win_svc}), \
+                     patch("host_agent.gui_agent.sys.platform", "win32"), \
                      patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
-                     patch("host_agent.windows_service.read_system_worker_state", return_value=None), \
                      patch("host_agent.gui_agent.stop_windows_service_and_wait", return_value=(True, "Stopped")) as mock_stop_ok:
                     api.stop_service(stop_external=True)
                     mock_stop_ok.assert_called_once()
@@ -1321,8 +1323,8 @@ class TestAllOptionsParity(unittest.TestCase):
                 # 4. Clicking STOP SERVICE when headless_worker is active sends STOP on WORKER_IPC_PORT
                 api._external_worker_mode = "headless_worker"
                 api._is_running = True
-                with patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
-                     patch("host_agent.windows_service.read_system_worker_state", return_value=None), \
+                with patch.dict("sys.modules", {"host_agent.windows_service": fake_win_svc}), \
+                     patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
                      patch("host_agent.gui_agent.send_worker_ipc_command", side_effect=["OK:STOPPING", None]) as mock_ipc:
                     api.stop_service(stop_external=True)
                     mock_ipc.assert_any_call("STOP", timeout=1.2)

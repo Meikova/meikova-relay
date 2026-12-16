@@ -1,5 +1,5 @@
-// Meikova Relay PWA Service Worker (v1.14.4)
-const CACHE_NAME = 'meikova-relay-cache-v1.14.4';
+// Meikova Relay PWA Service Worker (v1.14.5)
+const CACHE_NAME = 'meikova-relay-cache-v1.14.5';
 const APP_SHELL = [
   '/',
   '/index.html',
