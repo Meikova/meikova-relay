@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.14.5';
+    const PWA_VER = '1.14.6';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -5164,6 +5164,15 @@
             if (ws && ws.readyState === WebSocket.OPEN && !isAwaitingReconnectLiveFrame && !document.hidden && !tabRecentlyResumed && !inReconnectGrace) {
               try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
             }
+            if (rtt >= 260 && !pingInitTimerId && ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
+              pingInitTimerId = setTimeout(() => {
+                pingInitTimerId = null;
+                if (isConnected && !document.hidden && ws && ws.readyState === WebSocket.OPEN) {
+                  lastPingSend = performance.now();
+                  try { ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) })); } catch (_) {}
+                }
+              }, 650);
+            }
           }
         } else if (msg.type === 'chat_message') {
           appendChatMessage(msg.sender || 'Máy trạm', msg.message, false);
@@ -6794,7 +6803,7 @@
     if (!isKf && (videoDecoderAwaitingKf || !videoDecoder || videoDecoder.state !== 'configured')) {
       sendFastControl({ type: 'frame_ack', ts: Date.now() });
       const nowMs = performance.now();
-      if (nowMs - lastVideoKfReqMs > 500) {
+      if (nowMs - lastVideoKfReqMs > 900) {
         lastVideoKfReqMs = nowMs;
         sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
       }
@@ -6806,7 +6815,7 @@
       sendFastControl({ type: 'frame_ack', ts: Date.now() });
       videoDecoderAwaitingKf = true;
       const nowQ = performance.now();
-      if (nowQ - lastVideoKfReqMs > 400) {
+      if (nowQ - lastVideoKfReqMs > 900) {
         lastVideoKfReqMs = nowQ;
         sendFastControl({ type: 'request_keyframe', flush: true, ts: Date.now() });
       }
@@ -6870,11 +6879,19 @@
         });
         videoDecoderLastCodec = codecStr;
         videoDecoderLastKey = cfgKey;
+        const liveCodecLbl = codecId === 2 ? 'VP8+4:4:4' : (codecId === 3 ? 'HEVC+4:4:4' : 'H.264+4:4:4');
+        if (activeVideoCodecLabel !== liveCodecLbl) {
+          updateTransportBadge(activeTransportMode, liveCodecLbl);
+        }
       } catch (_) {
         try {
           videoDecoder.configure({ codec: codecStr, optimizeForLatency: true });
           videoDecoderLastCodec = codecStr;
           videoDecoderLastKey = cfgKey;
+          const liveCodecLbl = codecId === 2 ? 'VP8+4:4:4' : (codecId === 3 ? 'HEVC+4:4:4' : 'H.264+4:4:4');
+          if (activeVideoCodecLabel !== liveCodecLbl) {
+            updateTransportBadge(activeTransportMode, liveCodecLbl);
+          }
         } catch (cfgErr) {
           console.warn('[MeikovaRelay] VideoDecoder configure failed:', cfgErr);
           sendFastControl({ type: 'frame_ack', dropped: true, ts: Date.now() });

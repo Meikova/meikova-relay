@@ -391,6 +391,151 @@ class TestClientWatchdogAndFpsDefaults(unittest.TestCase):
         # Must NOT force uncapped: true when user has not explicitly picked an FPS override
         self.assertIn("hasExplicitFpsOverride", web_js)
 
+        # Must update transportBadge live when MKV1 VideoDecoder configures
+        self.assertIn("activeVideoCodecLabel !== liveCodecLbl", web_js)
+        self.assertIn("lastVideoKfReqMs > 900", web_js)
+
+
+class TestRttRecoveryAndMkr0Pacing(unittest.TestCase):
+    """Regression tests for 60Hz MKR0 jitter stability, >2000ms RTT drain-and-recover, and eager H.264 badge."""
+
+    def setUp(self):
+        self.service = HostService(
+            relay_url="wss://meikova-relay.onrender.com",
+            room_id="REC-RTT-1",
+            pin="123456",
+            fps=60,
+            quality=80,
+        )
+        self.service._client_is_lan = False
+        self.service.has_active_client = True
+
+    def tearDown(self):
+        self.service.stop()
+
+    def test_60hz_mkr0_does_not_halve_under_jitter_or_single_inflight_frame(self):
+        """60Hz ticks with 1-1.5ms OS jitter and one 180KB frame in flight must stay ~60Hz (not halve to 30/15 FPS)."""
+        async def run():
+            mkr0_times = []
+
+            class DummyTransport:
+                def get_write_buffer_size(self):
+                    return 0
+
+            class DummyWS:
+                closed = False
+                open = True
+                transport = DummyTransport()
+
+                async def send(self, data):
+                    if data == MICRO_FRAME_REPEAT:
+                        mkr0_times.append(time.perf_counter())
+
+            ws = DummyWS()
+            self.service.frame_queue = asyncio.Queue(maxsize=4)
+            # Simulate one healthy crisp frame (180KB) currently waiting on WAN ACK (<256KB)
+            self.service._bytes_in_flight = 180 * 1024
+            self.service.frames_in_flight = 1
+            static_frame = b"\xff\xd8" + (b"x" * 2048)
+
+            async def producer():
+                # 16 ticks spaced at alternating 15.3ms / 16.4ms (~62Hz with scheduling jitter)
+                for idx in range(16):
+                    if not self.service.running:
+                        break
+                    if self.service.frame_queue.full():
+                        try:
+                            self.service.frame_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    await self.service.frame_queue.put(static_frame)
+                    await asyncio.sleep(0.0153 if (idx % 2) else 0.0164)
+
+            prod_task = asyncio.create_task(producer())
+            send_task = asyncio.create_task(self.service._send_frames_worker(ws))
+            try:
+                await asyncio.wait_for(prod_task, timeout=1.5)
+                await asyncio.sleep(0.03)
+            finally:
+                self.service.running = False
+                send_task.cancel()
+                try:
+                    await send_task
+                except asyncio.CancelledError:
+                    pass
+            return len(mkr0_times)
+
+        sent = asyncio.run(run())
+        self.assertGreaterEqual(
+            sent,
+            13,
+            f"60Hz MKR0 under jitter halved to low FPS: only {sent}/16 ticks delivered!",
+        )
+
+        relay_src = (ROOT / "relay-server" / "server.js").read_text(encoding="utf-8")
+        self.assertIn("nowMs - (client._lastMkr0FwdMs || 0) < 8", relay_src)
+        self.assertIn("congested: false", relay_src)
+
+    def test_high_rtt_triggers_drain_breaker_and_recovers_to_baseline(self):
+        """Extreme RTT spike (>=2388ms / >=5000ms) must engage pipe drain circuit breaker, slash bitrate, and recover on <200ms."""
+        ws = AsyncMock()
+        self.service.capture.set_video_codec_enabled(True, prefer_h264=True, prefer_vp8=True, bitrate_kbps=6000)
+        self.service._base_rtt_ms = 42.0
+        self.service._congestion_window = 5
+
+        # Spike 2388ms via _update_congestion_control (and ensure 6500ms via client_rtt is NOT ignored!)
+        self.service._update_congestion_control(2388.0)
+        self.assertTrue(self.service.capture.wan_congested)
+        self.assertLess(self.service.capture.video_bitrate_kbps, 6000)
+        self.assertGreater(self.service._pipe_drain_until, time.perf_counter())
+
+        prev_kbps = self.service.capture.video_bitrate_kbps
+        self.service._last_congestion_trigger_ts = 0.0
+        asyncio.run(self.service.handle_control_event(json.dumps({"type": "client_rtt", "rtt_ms": 6500}), ws))
+        self.assertLess(self.service.capture.video_bitrate_kbps, prev_kbps)
+
+        # Healthy RTT returns -> drain breaker must release cleanly so FPS can recover immediately
+        self.service._update_congestion_control(44.0)
+        self.assertEqual(self.service._pipe_drain_until, 0.0)
+        self.service._on_frame_ack_sample(46.0)
+        self.assertFalse(self.service.capture.wan_congested)
+
+    def test_eager_video_codec_reporting_and_wan_slow_start_cap(self):
+        """sync_display_profile must report resolved video_codec before motion and start WAN bitrate gently."""
+        sent_pkts = []
+
+        class DummyWS:
+            open = True
+            closed = False
+
+            async def send(self, data):
+                if isinstance(data, str):
+                    sent_pkts.append(json.loads(data))
+
+        ws = DummyWS()
+        hw, hh = self.service.capture.resolution
+        asyncio.run(self.service.handle_control_event(json.dumps({
+            "type": "sync_display_profile",
+            "client_w": hw,
+            "client_h": hh,
+            "client_fps": 60,
+            "preferred_preset": "native_1to1",
+            "capabilities": {
+                "webcodecs_h264": True,
+                "webcodecs_vp8": True,
+                "delta_rects": True,
+            },
+        }), ws))
+
+        matched = [m for m in sent_pkts if m.get("type") == "display_profile_matched"]
+        self.assertEqual(len(matched), 1)
+        self.assertTrue(matched[0].get("video_codec"), f"Expected eager video_codec name, got {matched[0]}")
+        self.assertLessEqual(
+            self.service.capture.video_bitrate_kbps,
+            5400,
+            "WAN slow-start bitrate must begin conservatively before healthy ACKs confirm capacity",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

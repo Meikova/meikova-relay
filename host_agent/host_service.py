@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.14.5"
+APP_VERSION = "1.14.6"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -491,6 +491,9 @@ class HostService:
         self._last_keyframe_req_ts: float = 0.0
         self._last_cursor_check_ts: float = 0.0
         self._last_probe_send_ts: float = 0.0
+        self._pipe_drain_until: float = 0.0
+        self._last_idr_guard_ts: float = 0.0
+        self._last_congestion_trigger_ts: float = 0.0
         self._preset_base_quality: int = quality
         self._preset_base_max_width: Optional[int] = None
 
@@ -1334,7 +1337,12 @@ class HostService:
         if hasattr(self.capture, "idle_refinement_max_bytes"):
             hw, hh = self.capture.resolution
             px_scale = max(1.0, min(3.0, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
-            self.capture.idle_refinement_max_bytes = int(((650 * 1024) if is_lan else (380 * 1024)) * px_scale)
+            if is_lan:
+                self.capture.idle_refinement_max_bytes = int(650 * 1024 * px_scale)
+            elif bool(getattr(self, "_using_proxy", False)):
+                self.capture.idle_refinement_max_bytes = int(min(170 * 1024, 130 * 1024 * px_scale))
+            else:
+                self.capture.idle_refinement_max_bytes = int(min(260 * 1024, 190 * 1024 * px_scale))
         self._force_full_frame = True
         return preset
 
@@ -1384,6 +1392,7 @@ class HostService:
         self.frames_in_flight = 0
         self._inflight_frame_ts.clear()
         self._bytes_in_flight = 0
+        self._pipe_drain_until = 0.0
 
     def _flush_stale_frame_pipeline(self):
         """Drains stale queued frames and invalidates cached/delta/H.264 encoder references so the next frame is 100% live."""
@@ -1445,32 +1454,38 @@ class HostService:
         return max(4, min(8, bdp))
 
     def _on_pipeline_congestion(self, frame_rtt_ms: float = 0.0, relay_congested: bool = False, queue_delay_ms: float = 0.0):
-        """Applies smooth bitrate shedding on video streams (never cwnd=1 death spiral) and tightens JPEG window on congestion."""
-        severe = relay_congested or queue_delay_ms >= 200.0 or frame_rtt_ms >= 300.0
+        """Applies smooth bitrate shedding on video streams (never cwnd=1 death spiral) and activates short pipe-drain on severe RTT spikes."""
+        severe = relay_congested or queue_delay_ms >= 180.0 or frame_rtt_ms >= 280.0
+        extreme = queue_delay_ms >= 320.0 or frame_rtt_ms >= 480.0
         is_video_mode = bool(getattr(self.capture, "video_codec_enabled", False))
         if hasattr(self.capture, "wan_congested"):
-            self.capture.wan_congested = bool(severe)
+            self.capture.wan_congested = bool(severe or extreme)
         if is_video_mode:
             # Keep video pipeline flowing (>=3 frames direct WAN, >=2 behind corporate HTTP proxy) and shed bitrate cleanly
             using_proxy = bool(getattr(self, "_using_proxy", False))
-            min_cwnd = 2 if using_proxy else 3
+            min_cwnd = 2 if (using_proxy or extreme) else 3
             self._congestion_window = max(min_cwnd, self._congestion_window - (2 if severe else 1))
         elif severe:
             self._congestion_window = 1
         else:
             self._congestion_window = max(1, self._congestion_window // 2)
+        if extreme and not self.is_local_or_lan():
+            now_drain = time.perf_counter()
+            drain_dur = min(0.85, max(0.22, (max(frame_rtt_ms, queue_delay_ms) - 150.0) / 1600.0))
+            self._pipe_drain_until = max(float(getattr(self, "_pipe_drain_until", 0.0) or 0.0), now_drain + drain_dur)
         self._consecutive_frame_healthy = 0
         self._consecutive_frame_congested += 1
-        if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 180.0 or frame_rtt_ms >= 300.0:
+        if relay_congested or self._consecutive_frame_congested >= 2 or queue_delay_ms >= 150.0 or frame_rtt_ms >= 280.0:
             if is_video_mode:
                 hw, hh = self.capture.resolution
                 px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
                 using_proxy = bool(getattr(self, "_using_proxy", False))
-                # Corporate HTTP proxies throttle per-TCP-socket throughput; allow lower bitrate floor to keep RTT tight
-                floor_base = 1100 if (using_proxy or severe) else 1800
-                min_kbps = int(floor_base * min(1.8, px_scale))
+                # Corporate HTTP proxies / severe WAN congestion allow a tight bitrate floor so standing TCP queues drain fast
+                floor_base = 650 if (using_proxy or extreme) else (1050 if severe else 1700)
+                min_kbps = int(floor_base * min(1.5, px_scale))
                 cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", int(5500 * px_scale)) or int(5500 * px_scale))
-                next_kbps = max(min_kbps, int(cur_kbps * (0.76 if severe else 0.86)))
+                step_factor = 0.68 if extreme else (0.76 if severe else 0.86)
+                next_kbps = max(min_kbps, int(cur_kbps * step_factor))
                 self.capture.video_bitrate_kbps = next_kbps
                 if getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.set_bitrate_kbps(next_kbps)
@@ -1527,7 +1542,9 @@ class HostService:
             )
         if is_congested:
             self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms, queue_delay_ms=max(queue_delay_ms, ewma_queue_delay))
-        elif ewma_queue_delay < 60.0:
+        elif ewma_queue_delay < 75.0:
+            if ewma_queue_delay < 60.0 and frame_rtt_ms < 260.0:
+                self._pipe_drain_until = 0.0
             if hasattr(self.capture, "wan_congested"):
                 self.capture.wan_congested = False
             self._consecutive_frame_healthy += 1
@@ -1576,33 +1593,47 @@ class HostService:
             self._client_is_lan = False
             self._consecutive_high_rtt += 1
             self._consecutive_low_rtt = 0
-            # Immediate bufferbloat relief when RTT spikes >= 500ms (drains TCP queue so mouse/keyboard stay instant)
-            if rtt_ms >= 500.0:
-                self._on_pipeline_congestion(frame_rtt_ms=float(rtt_ms), relay_congested=(rtt_ms >= 800.0), queue_delay_ms=max(0.0, float(rtt_ms) - max(40.0, self._base_rtt_ms or 60.0)))
+            # Immediate bufferbloat relief when RTT spikes >= 300ms with queueing delay >= 140ms (drains TCP queue fast)
+            q_est = max(0.0, float(rtt_ms) - (self._base_rtt_ms if self._base_rtt_ms > 0.0 else 60.0))
+            if (rtt_ms >= 480.0 or (rtt_ms >= 300.0 and q_est >= 140.0)):
+                now_trig = time.perf_counter()
+                if (now_trig - float(getattr(self, "_last_congestion_trigger_ts", 0.0) or 0.0)) >= 0.25:
+                    self._last_congestion_trigger_ts = now_trig
+                    self._on_pipeline_congestion(
+                        frame_rtt_ms=float(rtt_ms),
+                        relay_congested=(rtt_ms >= 650.0),
+                        queue_delay_ms=q_est,
+                    )
             if self._consecutive_high_rtt >= 3:
                 if self.capture.quality > 40:
                     self.capture.quality = max(38, self.capture.quality - 8)
                 if not has_custom_fps:
                     self.frame_interval = min(1.0 / 30.0, max(1.0 / 60.0, self.frame_interval * 1.25))
                 self._consecutive_high_rtt = 0
-        elif rtt_ms < 60:
+        elif rtt_ms < 200:
             if rtt_ms < 20:
+                self._pipe_drain_until = 0.0
                 self._client_is_lan = True
                 if not has_custom_fps and self.active_preset not in ("eco", "grayscale", "extreme_144"):
                     self.frame_interval = 1.0 / 120.0
-            else:
+            elif rtt_ms < 60:
+                self._pipe_drain_until = 0.0
                 self._client_is_lan = False
                 if not has_custom_fps and self.active_preset not in ("ultra_120", "extreme_144", "native_120_1to1", "eco", "grayscale"):
                     self.frame_interval = 1.0 / 60.0
+            else:
+                self._client_is_lan = False
+                if (rtt_ms - (self._base_rtt_ms if self._base_rtt_ms > 0.0 else 60.0)) < 90.0:
+                    self._pipe_drain_until = 0.0
             self._consecutive_low_rtt += 1
             self._consecutive_high_rtt = 0
-            if self._consecutive_low_rtt >= 10:
+            if self._consecutive_low_rtt >= 6 and rtt_ms < 140:
                 target_q = int(getattr(self, "_preset_base_quality", 82) or 82)
                 if self.capture.quality < target_q:
                     self.capture.quality = min(target_q, self.capture.quality + 4)
                 if getattr(self.capture, "video_codec_enabled", False):
                     cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
-                    target_kbps = 9000 if self.is_local_or_lan() else 6500
+                    target_kbps = int(getattr(self, "_preset_base_bitrate_kbps", 9000 if self.is_local_or_lan() else 6500) or (9000 if self.is_local_or_lan() else 6500))
                     if cur_kbps < target_kbps:
                         next_kbps = min(target_kbps, cur_kbps + 800)
                         self.capture.video_bitrate_kbps = next_kbps
@@ -1876,9 +1907,13 @@ class HostService:
                 cur_seq = getattr(self.capture, "_last_encoded_seq", 0)
                 if frame_bytes and self.frame_queue is not None:
                     if self.frame_queue.full():
+                        # Never discard an unsent MKV1 frame just to push an identical cached object
+                        if frame_bytes is getattr(self, "_last_sent_frame_ref", None):
+                            frame_bytes = None
+                    if frame_bytes and self.frame_queue.full():
                         try:
                             dropped_q = self.frame_queue.get_nowait()
-                            # Never silently drop an un-sent MKV1 P-frame without requesting a fresh IDR keyframe
+                            # Rate-limit IDR requests on queue wrap (prevents 66ms 250KB IDR storms during RTT spikes!)
                             if (
                                 isinstance(dropped_q, (bytes, bytearray))
                                 and len(dropped_q) >= 6
@@ -1886,13 +1921,18 @@ class HostService:
                                 and not (len(frame_bytes) >= 6 and frame_bytes[:4] == b"MKV1" and (frame_bytes[5] & 0x01))
                                 and hasattr(self.capture, "request_video_keyframe")
                             ):
-                                self.capture.request_video_keyframe()
+                                now_idr = time.perf_counter()
+                                min_idr_gap = 1.0 if (getattr(self.capture, "wan_congested", False) or float(getattr(self, "last_rtt_ms", 0.0) or 0.0) >= 260.0) else 0.35
+                                if (now_idr - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= min_idr_gap:
+                                    self._last_idr_guard_ts = now_idr
+                                    self.capture.request_video_keyframe()
                         except asyncio.QueueEmpty:
                             pass
-                    try:
-                        self.frame_queue.put_nowait(frame_bytes)
-                    except asyncio.QueueFull:
-                        pass
+                    if frame_bytes:
+                        try:
+                            self.frame_queue.put_nowait(frame_bytes)
+                        except asyncio.QueueFull:
+                            pass
             except Exception as cap_err:
                 logger.warning(f"Frame capture error (recovered): {cap_err}")
                 await asyncio.sleep(0.05)
@@ -2078,22 +2118,31 @@ class HostService:
                     next_send_qpc = time.perf_counter()
 
                 is_lan = self.is_local_or_lan()
+                rtt_cur = float(getattr(self, "last_rtt_ms", 0.0) or 0.0)
+                wan_cong_flag = bool(getattr(self.capture, "wan_congested", False))
+                using_proxy_flag = bool(getattr(self, "_using_proxy", False))
+                keepalive_iv = float(qos_prof.get("keepalive_interval_sec", 5.0))
                 transport = getattr(ws, "transport", None)
                 if transport and hasattr(transport, "get_write_buffer_size"):
-                    # Keep TCP write buffer bounded so control-plane PING/PONG never starve under 4K YouTube load,
-                    # without false-triggering congestion or 10ms pauses on normal single 2K/FHD keyframes!
-                    max_buf = (384 * 1024) if is_lan else int(qos_prof.get("max_buf_wan", 256 * 1024))
+                    # Keep TCP write buffer tightly bounded (even tighter behind HTTP proxy / congestion)
+                    # so control-plane PING/PONG & input never starve behind queued video frames!
+                    if is_lan:
+                        max_buf = 384 * 1024
+                    elif using_proxy_flag or wan_cong_flag or rtt_cur >= 280.0:
+                        max_buf = min(int(qos_prof.get("max_buf_wan", 256 * 1024)), 96 * 1024 if using_proxy_flag else 128 * 1024)
+                    else:
+                        max_buf = int(qos_prof.get("max_buf_wan", 256 * 1024))
                     buf_size = transport.get_write_buffer_size()
                     if buf_size > max_buf:
                         now_shed = time.perf_counter()
                         if self._buf_high_since <= 0.0:
                             self._buf_high_since = now_shed
-                        sustained_congestion = (now_shed - self._buf_high_since) >= 0.15 or buf_size > int(max_buf * 1.8)
+                        sustained_congestion = (now_shed - self._buf_high_since) >= 0.12 or buf_size > int(max_buf * 1.6)
                         if sustained_congestion:
-                            if now_shed - getattr(self, "_last_buf_shed_ts", 0.0) >= 0.6:
+                            if now_shed - getattr(self, "_last_buf_shed_ts", 0.0) >= 0.5:
                                 self._last_buf_shed_ts = now_shed
                                 self._on_pipeline_congestion(relay_congested=True)
-                            # Drain stale queued frames safely; if an MKV1 video frame is dropped, immediately request IDR
+                            # Drain stale queued frames cleanly; rate-limit IDR request so pipe can empty
                             dropped_mkv = False
                             while self.frame_queue is not None and not self.frame_queue.empty():
                                 try:
@@ -2103,11 +2152,53 @@ class HostService:
                                 except asyncio.QueueEmpty:
                                     break
                             if dropped_mkv and hasattr(self.capture, "request_video_keyframe"):
-                                self.capture.request_video_keyframe()
-                        await asyncio.sleep(0.002)
+                                if (now_shed - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= 0.9:
+                                    self._last_idr_guard_ts = now_shed
+                                    self.capture.request_video_keyframe()
+                        if time.time() - last_heartbeat > keepalive_iv:
+                            try:
+                                await ws.send(json.dumps({"type": "ping", "ts": time.time()}))
+                                last_heartbeat = time.time()
+                            except Exception:
+                                break
+                        await asyncio.sleep(0.008)
                         continue
                     else:
                         self._buf_high_since = 0.0
+
+                # Explicit Pipe-Drain Recovery Circuit Breaker: when RTT climbed high (>=480ms / extreme queue delay),
+                # briefly let the standing TCP/Proxy queue drain to baseline instead of pouring MORE frames on top!
+                now_drain_chk = time.perf_counter()
+                drain_until = float(getattr(self, "_pipe_drain_until", 0.0) or 0.0)
+                if not is_lan and drain_until > now_drain_chk:
+                    if self.frames_in_flight <= 0 or (0.0 < rtt_cur < 240.0 and not wan_cong_flag):
+                        self._pipe_drain_until = 0.0
+                    else:
+                        while self.frame_queue is not None and not self.frame_queue.empty():
+                            try:
+                                self.frame_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        if time.time() - last_heartbeat > keepalive_iv:
+                            try:
+                                await ws.send(json.dumps({"type": "ping", "ts": time.time()}))
+                                last_heartbeat = time.time()
+                            except Exception:
+                                break
+                        if self.ack_event is not None:
+                            self.ack_event.clear()
+                            try:
+                                await asyncio.wait_for(self.ack_event.wait(), timeout=0.08)
+                            except asyncio.TimeoutError:
+                                pass
+                        else:
+                            await asyncio.sleep(0.05)
+                        continue
+                elif drain_until > 0.0 and now_drain_chk >= drain_until:
+                    self._pipe_drain_until = 0.0
+                    if hasattr(self.capture, "request_video_keyframe") and (now_drain_chk - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= 0.6:
+                        self._last_idr_guard_ts = now_drain_chk
+                        self.capture.request_video_keyframe()
 
                 try:
                     frame = await asyncio.wait_for(self.frame_queue.get(), timeout=1.0)
@@ -2115,9 +2206,7 @@ class HostService:
                     frame = None
 
                 if frame:
-                    # Coalesce queued frames safely: NEVER drop an ordered MKV1 video P-frame when queue depth is small
-                    # (dropping a 10KB P-frame forces a 230KB IDR keyframe = 23x worse!). Only coalesce JPEG/MKD1/MKR0
-                    # or shed extreme MKV1 overflow (>= 3 backed-up frames).
+                    # Coalesce queued frames safely: NEVER drop an ordered MKV1 video P-frame unless extreme overflow (>= 3)
                     frame_is_mkv = isinstance(frame, (bytes, bytearray)) and len(frame) >= 6 and frame[:4] == b"MKV1"
                     if not frame_is_mkv or self.frame_queue.qsize() >= 3:
                         orphaned_mkv = False
@@ -2128,7 +2217,9 @@ class HostService:
                                 nxt_is_mkv = isinstance(nxt, (bytes, bytearray)) and len(nxt) >= 6 and nxt[:4] == b"MKV1"
                                 nxt_is_kf = nxt_is_mkv and bool(nxt[5] & 0x01)
                                 if prev_is_mkv and nxt_is_mkv and not nxt_is_kf:
-                                    if hasattr(self.capture, "request_video_keyframe"):
+                                    now_iq = time.perf_counter()
+                                    if hasattr(self.capture, "request_video_keyframe") and (now_iq - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= 0.9:
+                                        self._last_idr_guard_ts = now_iq
                                         self.capture.request_video_keyframe()
                                     orphaned_mkv = True
                                 elif nxt_is_kf or not nxt_is_mkv:
@@ -2165,19 +2256,24 @@ class HostService:
                             and getattr(self.capture, "_input_dirty_until", 0.0) > 0.0
                             and (now_pc - getattr(self.capture, "_input_dirty_until", 0.0)) > 15.0
                         )
-                        # Rate-limit static MKR0 ticks even when uncapped_fps=True so tiny frames never flood
-                        # the TCP/Cloudflare pipe or browser event loop (max ~60Hz active, ~10Hz idle eco = 240 B/s).
-                        min_mkr0_iv = 0.10 if is_idle_eco else 0.0166
-                        if self._bytes_in_flight > (128 * 1024):
+                        # Rate-limit static MKR0 ticks with 1.67ms 60Hz jitter margin (0.0150s -> <= 17 ticks / 250ms,
+                        # never halving 60 FPS -> 30 -> 15 FPS!) and never pause MKR0 for a single healthy in-flight frame.
+                        min_mkr0_iv = 0.10 if is_idle_eco else 0.0150
+                        if transport and hasattr(transport, "get_write_buffer_size") and transport.get_write_buffer_size() > (64 * 1024):
                             await asyncio.sleep(0.008)
                             continue
-                        if transport and hasattr(transport, "get_write_buffer_size") and transport.get_write_buffer_size() > (64 * 1024):
-                            await asyncio.sleep(0.01)
+                        if self._bytes_in_flight > (256 * 1024):
+                            await asyncio.sleep(0.005)
                             continue
                         elapsed_mkr0 = now_pc - getattr(self, "_last_mkr0_sent_time", 0.0)
                         if elapsed_mkr0 < min_mkr0_iv:
-                            await asyncio.sleep(min(0.015, max(0.003, min_mkr0_iv - elapsed_mkr0)))
-                            continue
+                            wait_rem = min_mkr0_iv - elapsed_mkr0
+                            if not is_idle_eco and wait_rem <= 0.0025:
+                                await asyncio.sleep(wait_rem)
+                                now_pc = time.perf_counter()
+                            else:
+                                await asyncio.sleep(min(0.012, max(0.002, wait_rem)))
+                                continue
                         self._last_mkr0_sent_time = now_pc
                         await ws.send(MICRO_FRAME_REPEAT)
                     else:
@@ -2194,23 +2290,29 @@ class HostService:
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
                         using_proxy = bool(getattr(self, "_using_proxy", False))
                         wan_congested = bool(getattr(self.capture, "wan_congested", False))
+                        rtt_live_chk = float(getattr(self, "last_rtt_ms", 0.0) or 0.0)
                         effective_max_in_flight = max(1, min(max_in_flight, cwnd))
                         if is_video_pkt and s_mode != "low_latency_drop":
-                            if wan_congested or using_proxy:
-                                # Respect congestion control tightly on corporate HTTP proxies so TCP queues drain
-                                # instead of bloating RTT and starving audio packets sharing the same WebSocket.
-                                effective_max_in_flight = max(2, min(4 if using_proxy else 5, cwnd))
+                            if is_lan:
+                                effective_max_in_flight = max(effective_max_in_flight, 6)
+                            elif wan_congested or using_proxy or rtt_live_chk >= 260.0:
+                                # Tighten in-flight cap behind proxies / congestion so standing queues stay near zero
+                                effective_max_in_flight = max(2, min(3 if (wan_congested or rtt_live_chk >= 320.0) else 4, cwnd))
                             else:
-                                effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
+                                effective_max_in_flight = max(effective_max_in_flight, min(7, max(3, cwnd)))
                         elif s_mode == "low_latency_drop":
                             effective_max_in_flight = min(effective_max_in_flight, 2 if is_lan else 3)
                         is_hi_res = (self.capture.resolution[0] >= 2560)
-                        if using_proxy or wan_congested:
-                            wan_byte_cap = 220 * 1024
+                        if wan_congested and rtt_live_chk >= 350.0:
+                            wan_byte_cap = 112 * 1024
+                        elif using_proxy or wan_congested or rtt_live_chk >= 260.0:
+                            wan_byte_cap = 160 * 1024
+                        elif is_hi_res:
+                            wan_byte_cap = 340 * 1024
                         else:
-                            wan_byte_cap = (768 * 1024) if is_hi_res else (480 * 1024)
+                            wan_byte_cap = 220 * 1024
                         lan_byte_cap = (1280 * 1024) if is_hi_res else (768 * 1024)
-                        max_inflight_bytes = lan_byte_cap if is_lan else ((180 * 1024) if cwnd <= 1 else wan_byte_cap)
+                        max_inflight_bytes = lan_byte_cap if is_lan else ((140 * 1024) if cwnd <= 1 else wan_byte_cap)
 
                         rtt_ms_est = max(
                             float(getattr(self, "last_rtt_ms", 0.0) or 0.0),
@@ -2219,15 +2321,15 @@ class HostService:
                             40.0,
                         )
                         rtt_sec = max(0.04, rtt_ms_est / 1000.0)
-                        # Reap leaked/lost in-flight ACKs older than max(0.45s, 3*RTT) to eliminate 0-FPS stalls
-                        self._reap_stale_inflight(now_pc, max(0.45, min(0.95, rtt_sec * 3.0)))
+                        # Scale stale ACK reaper above real link RTT (up to 3.2s) so high RTT never double-pumps TCP!
+                        self._reap_stale_inflight(now_pc, max(0.75, min(3.2, max(rtt_sec, 0.08) * 4.0)))
 
                         over_frame_cap = self.frames_in_flight >= effective_max_in_flight
                         over_byte_cap = (self.frames_in_flight >= 1 and self._bytes_in_flight >= max_inflight_bytes)
                         if is_real_jpeg and (over_frame_cap or over_byte_cap):
                             if self.ack_event is not None:
                                 self.ack_event.clear()
-                                wait_timeout = max(0.12, min(0.38, rtt_sec * 1.8))
+                                wait_timeout = max(0.10, min(0.26, rtt_sec * 1.6))
                                 ack_received = True
                                 try:
                                     await asyncio.wait_for(self.ack_event.wait(), timeout=wait_timeout)
@@ -2236,11 +2338,17 @@ class HostService:
 
                                 if not ack_received and (self.frames_in_flight >= effective_max_in_flight or self._bytes_in_flight >= max_inflight_bytes):
                                     # Closed-loop backpressure: client/link did not ACK in time.
-                                    # Tighten window & quality, and allow at most 1 slow probe per cooldown
-                                    # instead of blindly blasting full JPEGs into TCP buffers.
-                                    self._on_pipeline_congestion(frame_rtt_ms=wait_timeout * 1000.0)
+                                    in_grace_ack = time.perf_counter() < float(getattr(self, "_reconnect_grace_until", 0.0) or 0.0)
+                                    if not in_grace_ack:
+                                        self._on_pipeline_congestion(frame_rtt_ms=max(wait_timeout * 1000.0, float(getattr(self, "last_rtt_ms", 0.0) or 0.0)))
+                                    if time.time() - last_heartbeat > keepalive_iv:
+                                        try:
+                                            await ws.send(json.dumps({"type": "ping", "ts": time.time()}))
+                                            last_heartbeat = time.time()
+                                        except Exception:
+                                            break
                                     now_probe = time.perf_counter()
-                                    probe_cooldown = max(0.30, min(1.0, rtt_sec * 3.0))
+                                    probe_cooldown = max(0.24, min(0.65, rtt_sec * 2.5))
                                     if (now_probe - getattr(self, "_last_probe_send_ts", 0.0)) < probe_cooldown:
                                         continue
                                     self._last_probe_send_ts = now_probe
@@ -2259,7 +2367,9 @@ class HostService:
                                             nxt_mkv = isinstance(nxt_after_ack, (bytes, bytearray)) and len(nxt_after_ack) >= 6 and nxt_after_ack[:4] == b"MKV1"
                                             nxt_kf = nxt_mkv and bool(nxt_after_ack[5] & 0x01)
                                             if prev_mkv and nxt_mkv and not nxt_kf:
-                                                if hasattr(self.capture, "request_video_keyframe"):
+                                                now_ia = time.perf_counter()
+                                                if hasattr(self.capture, "request_video_keyframe") and (now_ia - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= 0.9:
+                                                    self._last_idr_guard_ts = now_ia
                                                     self.capture.request_video_keyframe()
                                                 orphaned_after_ack = True
                                             elif nxt_kf or not nxt_mkv:
@@ -2342,6 +2452,13 @@ class HostService:
                             mgr = getattr(self, "webrtc_manager", None)
                             if mgr is not None and mgr.send_frame_to_peers(audio_wire, reliable=True):
                                 continue
+                            ws_tr = getattr(ws, "transport", None)
+                            get_wbs = getattr(ws_tr, "get_write_buffer_size", None) if ws_tr is not None else None
+                            if callable(get_wbs) and not asyncio.iscoroutinefunction(get_wbs):
+                                buf_val = get_wbs()
+                                if isinstance(buf_val, (int, float)) and buf_val > (192 * 1024):
+                                    # Drop stale TCP-fallback audio frame under heavy congestion so voice doesn't compound video RTT spikes
+                                    continue
                             await ws.send(audio_wire)
                             continue
                         await ws.send(msg)
@@ -2835,7 +2952,7 @@ class HostService:
 
                 elif ev_type == "client_rtt":
                     rtt_val = float(event.get("rtt_ms", 0) or 0)
-                    if 0 < rtt_val < 5000:
+                    if 0 < rtt_val < 30000:
                         self._update_congestion_control(rtt_val)
                     continue
 
@@ -3396,15 +3513,19 @@ class HostService:
                     hw_init, hh_init = self.capture.resolution
                     px_scale_init = max(1.0, min(2.8, (float(hw_init) * float(hh_init)) / (1920.0 * 1080.0)))
                     if hasattr(self.capture, "idle_refinement_max_bytes"):
-                        # Scale 4:4:4 crisp idle cap by pixel count (~380KB @ 1080p, ~680KB @ 2K 1:1 on WAN)
-                        self.capture.idle_refinement_max_bytes = int(((650 * 1024) if self.is_local_or_lan() else (380 * 1024)) * px_scale_init)
+                        if self.is_local_or_lan():
+                            self.capture.idle_refinement_max_bytes = int(650 * 1024 * px_scale_init)
+                        elif bool(getattr(self, "_using_proxy", False)):
+                            self.capture.idle_refinement_max_bytes = int(min(170 * 1024, 130 * 1024 * px_scale_init))
+                        else:
+                            self.capture.idle_refinement_max_bytes = int(min(260 * 1024, 190 * 1024 * px_scale_init))
                     if hasattr(self.capture, "set_video_codec_enabled"):
                         want_h264 = bool(caps.get("webcodecs_h264", False))
                         want_vp8 = bool(caps.get("webcodecs_vp8", False))
                         want_hevc = bool(caps.get("webcodecs_hevc", False))
-                        init_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 5500) * (1.0 + (px_scale_init - 1.0) * 0.75)))
+                        init_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 3400) * (1.0 + (px_scale_init - 1.0) * 0.45)))
                         if bool(getattr(self, "_using_proxy", False)) and not self.is_local_or_lan():
-                            init_kbps = min(init_kbps, int(4500 * min(1.5, px_scale_init)))
+                            init_kbps = min(init_kbps, int(2800 * min(1.4, px_scale_init)))
                         self.capture.set_video_codec_enabled(
                             enabled=bool(want_h264 or want_vp8 or want_hevc),
                             prefer_h264=want_h264,
@@ -3433,6 +3554,13 @@ class HostService:
                         preferred_preset=event.get("preferred_preset"),
                         preserve_cwnd=is_reconn_sync,
                     )
+                    # Keep conservative WAN slow-start bitrate after preset selection so frame #1-10 never saturate WAN/Proxy
+                    if not self.is_local_or_lan() and getattr(self.capture, "video_codec_enabled", False):
+                        wan_start_cap = int(min(3000 * min(1.4, px_scale_init), 4200)) if bool(getattr(self, "_using_proxy", False)) else int(min(5400, 3600 * (1.0 + (px_scale_init - 1.0) * 0.45)))
+                        if self.capture.video_bitrate_kbps > wan_start_cap:
+                            self.capture.video_bitrate_kbps = wan_start_cap
+                            if getattr(self.capture, "video_encoder", None) is not None:
+                                self.capture.video_encoder.set_bitrate_kbps(wan_start_cap)
                     # Negotiate Zero-Knowledge E2EE (ECDH P-256 + PIN-bound HKDF-SHA256 + AES-256-GCM) in 0 extra RTTs!
                     self._e2ee_session = None
                     client_e2ee_pub = event.get("e2ee_client_pub")
@@ -4310,11 +4438,14 @@ class HostService:
                         self.host_config.get("qos_priority_level", "max"),
                         enabled=bool(self.host_config.get("network_qos", True)),
                     )
+                    ws_write_limit = int(qos_prof_conn.get("write_limit", 256 * 1024))
+                    if not self._detect_url_is_lan(self.relay_url):
+                        ws_write_limit = min(ws_write_limit, 128 * 1024 if system_proxy else 256 * 1024)
                     connect_kwargs = {
                         "ping_interval": 15,
                         "ping_timeout": 25,
                         "max_size": 32 * 1024 * 1024,
-                        "write_limit": int(qos_prof_conn.get("write_limit", 256 * 1024)),
+                        "write_limit": ws_write_limit,
                         "compression": None,
                         "user_agent_header": browser_ua,
                         "origin": origin_header,

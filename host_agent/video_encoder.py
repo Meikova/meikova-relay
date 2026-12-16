@@ -205,7 +205,12 @@ class AdaptiveVideoEncoder:
 
     @property
     def codec_name(self) -> str:
-        return self._codec_name
+        if self._codec_name:
+            return self._codec_name
+        if not self.available:
+            return ""
+        specs = self._candidate_specs()
+        return specs[0][1] if specs else ""
 
     @property
     def codec_id(self) -> int:

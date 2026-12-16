@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.14.5';
+let APP_VERSION = '1.14.6';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -3344,7 +3344,7 @@ wss.on('connection', (ws, req) => {
                 if (client.latestPendingFrame || client.ws.bufferedAmount > 128 * 1024) {
                   continue;
                 }
-                if (nowMs - (client._lastMkr0FwdMs || 0) < 15) {
+                if (nowMs - (client._lastMkr0FwdMs || 0) < 8) {
                   continue;
                 }
                 client._lastMkr0FwdMs = nowMs;
@@ -3368,7 +3368,7 @@ wss.on('connection', (ws, req) => {
                 }
                 client._pendingDroppedCount = (client._pendingDroppedCount || 0) + 1;
                 if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN && (needsKeyframeOnDrop || (nowMs - (client._lastDropAckMs || 0) >= 60))) {
-                  const sendKfFlag = needsKeyframeOnDrop && (nowMs - (client._lastKfAlertMs || 0) >= 400);
+                  const sendKfFlag = needsKeyframeOnDrop && (nowMs - (client._lastKfAlertMs || 0) >= 1200);
                   if (sendKfFlag) client._lastKfAlertMs = nowMs;
                   if (sendKfFlag || (nowMs - (client._lastDropAckMs || 0) >= 60)) {
                     const dropBatch = Math.max(1, client._pendingDroppedCount || 1);
@@ -3391,12 +3391,27 @@ wss.on('connection', (ws, req) => {
                   client._drainScheduled = true;
                   const flushPendingOnDrain = () => {
                     const newest = client.latestPendingFrame;
+                    const needsCleanKf = Boolean(client._awaitingFreshKeyframe);
                     clearClientDrain(client);
                     if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
                       return;
                     }
                     if (newest) {
                       try { client.ws.send(newest, { binary: true }, () => { }); } catch (_) { }
+                    } else if (needsCleanKf && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+                      // Pipe drained below lowWaterMark: signal Host with congested=false + need_keyframe=true
+                      const drainedNow = Date.now();
+                      client._lastKfAlertMs = drainedNow;
+                      try {
+                        room.hostWs.send(JSON.stringify({
+                          type: 'frame_ack',
+                          dropped: true,
+                          congested: false,
+                          need_keyframe: true,
+                          buffered: client.ws.bufferedAmount || 0,
+                          ts: drainedNow
+                        }));
+                      } catch (_) { }
                     }
                   };
                   client._onDrainCb = flushPendingOnDrain;

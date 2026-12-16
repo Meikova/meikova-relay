@@ -1070,12 +1070,13 @@ class ScreenCapture:
         else:
             self.video_codec_enabled = True
             self._force_video_keyframe = True
-            if self.video_encoder is not None:
-                self.video_encoder.prefer_h264 = self.prefer_h264
-                self.video_encoder.prefer_vp8 = self.prefer_vp8
-                self.video_encoder.prefer_hevc = self.prefer_hevc
-                self.video_encoder.set_bitrate_kbps(self.video_bitrate_kbps)
-                self.video_encoder.request_keyframe()
+            v_enc = self.video_encoder if self.video_encoder is not None else self._get_video_encoder()
+            if v_enc is not None:
+                v_enc.prefer_h264 = self.prefer_h264
+                v_enc.prefer_vp8 = self.prefer_vp8
+                v_enc.prefer_hevc = self.prefer_hevc
+                v_enc.set_bitrate_kbps(self.video_bitrate_kbps)
+                v_enc.request_keyframe()
 
     def request_video_keyframe(self):
         """Requests an immediate IDR keyframe from the active video encoder and wakes the background producer."""
