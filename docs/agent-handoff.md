@@ -553,3 +553,16 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Verification (Exit Code 0):**
   - Strict `-W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **356 tests PASS in 184.782s (1 skipped, Exit Code 0)**, 0 `ResourceWarning`s, 0 `RuntimeWarning`s, 0 slow-callback warnings from edited test suites, and 0 missing `xinput`/`xrandr` warnings under mocked Linux.
   - Rebuilt `relay-server/agent-package.zip` (`1,033,260 bytes`) and committed with `[build]` for full Windows/Linux/macOS CI verification.
+
+
+---
+
+## 34. Top Corner HUD Pills Proximity Auto-Hide (`#ro-tl` & `#ro-tr`)
+- **Root Cause:**
+  1. `web-client/js/app.js` and `relay-server/public/js/app.js` checked hardcoded corner bounds (`(e.clientX - stageRect.left) < 280`, `(stageRect.right - e.clientX) < 340`, `relY < 54`) only inside `remoteSection` `mousemove`. Wide telemetry badges (`#ro-tr` with `RTT / sparkline / FPS / RES / RELAY | E2EE ...` reaches ~560px wide, and `#ro-tl` ~296px wide) forced the user to move deep past the card's center before triggering fade, and hovering from the topbar edge was missed.
+  2. `.readout--corner-fade` in `web-client/css/style.css` and `relay-server/public/css/style.css` only reduced opacity to `0.14` while leaving `backdrop-filter: blur(4px)` active, still obscuring window bars/tabs underneath.
+- **Fixes:**
+  - `web-client/css/style.css` & `relay-server/public/css/style.css`: Set `.readout--tl.readout--corner-fade, .readout--tr.readout--corner-fade` to `opacity: 0 !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important;` with fast `0.12s` transition.
+  - `web-client/js/app.js` & `relay-server/public/js/app.js`: Added `isCursorNearCornerReadout(el, clientX, clientY)` using live `el.getBoundingClientRect()` expanded by proximity padding (`padX = 44px`, `padTop = 48px`, `padBottom = 32px`), bound via capture-phase `window` `mousemove` (`{ capture: true, passive: true }`) and cleared on `mouseleave` / `blur` / pointer-lock.
+  - `tests/test_all_options_parity.py`: Added `test_corner_hud_pills_proximity_hide_on_edge_approach`.
+- **Verification:** `node --check`, `unittest` (`test_all_options_parity`, `test_20_point_upgrade`, `test_deck_responsive`, `test_i18n`, `test_desktop_client`: **62/62 PASS, 11.522s, Exit Code 0**), plus real Microsoft Edge `--headless=new` CDP verification confirming `opacity: "0"` and `backdropFilter: "none"` within 30px outside `#ro-tr` / `#ro-tl` edges and clean restoration on exit.

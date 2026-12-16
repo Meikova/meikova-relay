@@ -1332,6 +1332,30 @@ class TestAllOptionsParity(unittest.TestCase):
             finally:
                 api.destroy()
 
+    def test_corner_hud_pills_proximity_hide_on_edge_approach(self):
+        """Verifies top corner HUD pills (#ro-tl, #ro-tr) hide completely (opacity 0, no blur)
+        using live getBoundingClientRect() + proximity halo on window mousemove."""
+        web_css = (REPO_ROOT / "web-client/css/style.css").read_text(encoding="utf-8")
+        pub_css = (REPO_ROOT / "relay-server/public/css/style.css").read_text(encoding="utf-8")
+        self.assertEqual(web_css, pub_css)
+        m_fade = re.search(
+            r"\.readout--tl\.readout--corner-fade,\s*\.readout--tr\.readout--corner-fade\s*\{([^}]*)\}",
+            web_css,
+        )
+        self.assertIsNotNone(m_fade, "Missing .readout--corner-fade CSS block")
+        fade_body = m_fade.group(1)
+        self.assertIn("opacity: 0 !important", fade_body)
+        self.assertIn("backdrop-filter: none !important", fade_body)
+
+        web_js = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_js = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        self.assertEqual(web_js, pub_js)
+        self.assertIn("function isCursorNearCornerReadout(", web_js)
+        self.assertIn("el.getBoundingClientRect()", web_js)
+        self.assertIn("window.addEventListener('mousemove'", web_js)
+        self.assertNotIn("(e.clientX - stageRect.left) < 280", web_js)
+        self.assertNotIn("(stageRect.right - e.clientX) < 340", web_js)
+
 
 if __name__ == "__main__":
     unittest.main()

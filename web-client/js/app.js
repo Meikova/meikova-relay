@@ -10709,8 +10709,44 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
     }, { passive: true });
   }
 
+  // Auto-hide corner HUD pills cleanly whenever cursor approaches anywhere near their bounding box
+  function isCursorNearCornerReadout(el, clientX, clientY) {
+    if (!el || el.style.display === 'none') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const padX = 44;
+    const padTop = 48;
+    const padBottom = 32;
+    return (
+      clientX >= rect.left - padX &&
+      clientX <= rect.right + padX &&
+      clientY >= rect.top - padTop &&
+      clientY <= rect.bottom + padBottom
+    );
+  }
+
+  function clearCornerReadoutFade() {
+    document.getElementById('ro-tl')?.classList.remove('readout--corner-fade');
+    document.getElementById('ro-tr')?.classList.remove('readout--corner-fade');
+  }
+
+  function updateCornerReadoutFade(clientX, clientY) {
+    const isRemoteActive = document.body.classList.contains('remote-active');
+    if ((!isRemoteActive && currentView !== 'remote' && currentView !== 'terminal' && currentView !== 'files' && currentView !== 'tasks') || document.pointerLockElement) {
+      clearCornerReadoutFade();
+      return;
+    }
+    const roTlEl = document.getElementById('ro-tl');
+    const roTrEl = document.getElementById('ro-tr');
+    if (roTlEl) {
+      roTlEl.classList.toggle('readout--corner-fade', isCursorNearCornerReadout(roTlEl, clientX, clientY));
+    }
+    if (roTrEl) {
+      roTrEl.classList.toggle('readout--corner-fade', isCursorNearCornerReadout(roTrEl, clientX, clientY));
+    }
+  }
+
   // Reveal deck only when cursor touches the center top notch (never block top window bars!)
-  // Also gently fade corner HUD pills when cursor approaches top-left or top-right corners
   remoteSection.addEventListener('mousemove', (e) => {
     if (currentView !== 'remote') return;
     const stageRect = remoteSection.getBoundingClientRect();
@@ -10721,15 +10757,13 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
         triggerDeckPeek();
       }
     }
-    const roTlEl = document.getElementById('ro-tl');
-    const roTrEl = document.getElementById('ro-tr');
-    if (roTlEl) {
-      roTlEl.classList.toggle('readout--corner-fade', relY < 54 && (e.clientX - stageRect.left) < 280);
-    }
-    if (roTrEl) {
-      roTrEl.classList.toggle('readout--corner-fade', relY < 54 && (stageRect.right - e.clientX) < 340);
-    }
   });
+
+  window.addEventListener('mousemove', (e) => {
+    updateCornerReadoutFade(e.clientX, e.clientY);
+  }, { capture: true, passive: true });
+  document.addEventListener('mouseleave', clearCornerReadoutFade);
+  window.addEventListener('blur', clearCornerReadoutFade);
 
   floatingDeck.addEventListener('mouseenter', () => {
     if (currentDeckMode === 'top-unpinned') {

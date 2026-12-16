@@ -9974,12 +9974,14 @@ main.hidden {
   opacity: 0.68;
   pointer-events: none !important;
   user-select: none;
-  transition: opacity 0.2s ease, background 0.2s ease;
+  transition: opacity 0.12s ease, background 0.12s ease;
 }
 
 .readout--tl.readout--corner-fade,
 .readout--tr.readout--corner-fade {
-  opacity: 0.14 !important;
+  opacity: 0 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 #btnDeckPinQuick {
