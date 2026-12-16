@@ -240,6 +240,16 @@ class InputInjector:
 
         clamped_x = max(0.0, min(1.0, float(norm_x)))
         clamped_y = max(0.0, min(1.0, float(norm_y)))
+        # Snap boundary coordinates within 0.001 to exact 0.0 / 1.0 so Windows Auto-Hide Taskbar
+        # reliably receives exact bottom/edge pixel (height - 1 / dy = 65535).
+        if clamped_x <= 0.001:
+            clamped_x = 0.0
+        elif clamped_x >= 0.999:
+            clamped_x = 1.0
+        if clamped_y <= 0.001:
+            clamped_y = 0.0
+        elif clamped_y >= 0.999:
+            clamped_y = 1.0
 
         if monitor_rect:
             m_left, m_top, m_right, m_bottom = monitor_rect
@@ -250,8 +260,8 @@ class InputInjector:
             py = vy + clamped_y * max(1, vh - 1)
 
         if SendInput is not None and INPUT is not None:
-            dx = int((px - vx) * 65535.0 / max(1, vw - 1))
-            dy = int((py - vy) * 65535.0 / max(1, vh - 1))
+            dx = max(0, min(65535, int(round((px - vx) * 65535.0 / max(1, vw - 1)))))
+            dy = max(0, min(65535, int(round((py - vy) * 65535.0 / max(1, vh - 1)))))
 
             inp = INPUT()
             inp.type = INPUT_MOUSE

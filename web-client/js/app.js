@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.13.10';
+    const PWA_VER = '1.13.11';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -7719,8 +7719,16 @@
     const rect = remoteCanvas.getBoundingClientRect();
     const clientX = e.clientX ?? (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
     const clientY = e.clientY ?? (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
-    const normX = Math.max(0.0, Math.min(1.0, (clientX - rect.left) / rect.width));
-    const normY = Math.max(0.0, Math.min(1.0, (clientY - rect.top) / rect.height));
+    const spanW = Math.max(1, rect.width - 1);
+    const spanH = Math.max(1, rect.height - 1);
+    let normX = Math.max(0.0, Math.min(1.0, (clientX - rect.left) / spanW));
+    let normY = Math.max(0.0, Math.min(1.0, (clientY - rect.top) / spanH));
+    // Snap within 2 CSS px of canvas edges to exact 0.0 / 1.0 (handles fractional 125%/150% DPI &
+    // guarantees reaching Host y = height - 1 so Windows Auto-Hide Taskbar reliably triggers!)
+    if (clientX <= rect.left + 1.5) normX = 0.0;
+    else if (clientX >= rect.right - 2.0) normX = 1.0;
+    if (clientY <= rect.top + 1.5) normY = 0.0;
+    else if (clientY >= rect.bottom - 2.0) normY = 1.0;
     return {
       x: normX,
       y: normY,
@@ -8032,7 +8040,9 @@
 
   function flushMouseMove(coords) {
     if (!isConnected || !coords) return;
-    if (Math.abs(coords.x - lastSentMouseX) < 0.0004 && Math.abs(coords.y - lastSentMouseY) < 0.0004) return;
+    const isEdge = (coords.x === 0 || coords.x === 1 || coords.y === 0 || coords.y === 1);
+    const isExactSame = (coords.x === lastSentMouseX && coords.y === lastSentMouseY);
+    if (isExactSame || (!isEdge && Math.abs(coords.x - lastSentMouseX) < 0.0004 && Math.abs(coords.y - lastSentMouseY) < 0.0004)) return;
     lastSentMouseX = coords.x;
     lastSentMouseY = coords.y;
     lastMove = performance.now();
@@ -8040,7 +8050,7 @@
     sendBinaryInput(1, 0, coords.x, coords.y, 0, 0);
   }
 
-  remoteCanvas.addEventListener('mousemove', (e) => {
+  function dispatchRemotePointerMove(e, forceImmediate = false) {
     if (!isConnected || isCanvasPanning) return;
     const coords = getNormalizedCoords(e);
 
@@ -8049,10 +8059,11 @@
       laserPos.y = coords.pixelY;
     }
 
+    const isEdge = (coords.x === 0 || coords.x === 1 || coords.y === 0 || coords.y === 1);
     const now = performance.now();
     const isP2POpen = isP2PCtrlUsable();
     const minInterval = isP2POpen ? 8 : ((ws && ws.bufferedAmount > 64 * 1024) ? 28 : 12); // 120Hz P2P, ~83Hz clean WS, ~35Hz congested
-    if (now - lastMove >= minInterval) {
+    if (forceImmediate || isEdge || now - lastMove >= minInterval) {
       pendingMouseMoveCoords = null;
       if (mouseMoveTrailingTimer) {
         clearTimeout(mouseMoveTrailingTimer);
@@ -8071,6 +8082,28 @@
           }
         }, minInterval);
       }
+    }
+  }
+
+  remoteCanvas.addEventListener('mousemove', (e) => {
+    dispatchRemotePointerMove(e, false);
+  });
+
+  // Track edge overshoot into fullscreen/fit-mode black letterbox bars so moving to bottom/top/left/right
+  // screen borders always drives the remote cursor to the exact edge pixel (un-hides Windows Auto-Hide Taskbar).
+  remoteSection.addEventListener('mousemove', (e) => {
+    if (!isConnected || currentView !== 'remote' || isCanvasPanning) return;
+    if (e.target === remoteSection || e.target === remoteCanvas.parentElement) {
+      dispatchRemotePointerMove(e, false);
+    }
+  });
+
+  remoteCanvas.addEventListener('mouseleave', (e) => {
+    if (!isConnected || currentView !== 'remote' || isCanvasPanning) return;
+    const rel = e.relatedTarget;
+    // If cursor exited off the canvas into letterbox/viewport edge (not onto a UI control), snap final edge coord
+    if (!rel || rel === remoteSection || rel === remoteCanvas.parentElement) {
+      dispatchRemotePointerMove(e, true);
     }
   });
 

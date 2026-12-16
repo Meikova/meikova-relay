@@ -717,6 +717,37 @@ class TestAllOptionsParity(unittest.TestCase):
                     except Exception:
                         pass
 
+    def test_fullscreen_edge_mouse_reachability_for_autohide_taskbar(self):
+        """Verifies mouse coordinates reach exact screen edges (0.0 / 1.0 -> Win32 dy=65535 / height-1)
+        so Windows Auto-Hide Taskbar reliably reveals when moving cursor to bottom of fullscreen remote."""
+        from unittest.mock import patch
+        from host_agent.input_injector import InputInjector, user32
+
+        vx = user32.GetSystemMetrics(76) if user32 else 0
+        vy = user32.GetSystemMetrics(77) if user32 else 0
+        vw = (user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0) or 1920) if user32 else 1920
+        vh = (user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1) or 1080) if user32 else 1080
+        full_rect = (vx, vy, vx + vw, vy + vh)
+
+        sent = []
+        with patch.object(InputInjector, "_send", side_effect=lambda inp: (sent.append((inp.u.mi.dx, inp.u.mi.dy)), True)[1]):
+            InputInjector.mouse_move(0.5, 0.9992, monitor_rect=full_rect)
+            InputInjector.mouse_move(0.0005, 0.0005, monitor_rect=full_rect)
+            InputInjector.mouse_move(1.0, 1.0, monitor_rect=None)
+
+        if sent:  # Windows SendInput path
+            self.assertEqual(sent[0][1], 65535, "norm_y >= 0.999 must snap to exact bottom pixel dy=65535")
+            self.assertEqual(sent[1], (0, 0), "norm <= 0.001 must snap to exact top-left (0, 0)")
+            self.assertEqual(sent[2], (65535, 65535), "norm (1.0, 1.0) must reach exact (65535, 65535)")
+
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        self.assertIn("const spanH = Math.max(1, rect.height - 1);", web_app)
+        self.assertIn("if (clientY >= rect.bottom - 2.0) normY = 1.0;", web_app)
+        self.assertIn("dispatchRemotePointerMove", web_app)
+        self.assertIn("remoteCanvas.addEventListener('mouseleave'", web_app)
+        self.assertEqual(web_app, pub_app)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,3 +397,17 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `web-client/js/app.js` (synced to `relay-server/public/js/app.js`): Declared & updated `lastMeasuredRttMs = rtt` on every `pong` so `syncAudioWorkletJitterConfig` dynamically expands `MeikovaAudioRingProcessor` priming up to `165ms` (`maxMs = 480ms`) on high-RTT corporate proxies (`rtt >= 160ms`).
   - **Verification & Release (`v1.13.9`):** `node --check`, `py_compile`, rebuilt `relay-server/agent-package.zip`, `29/29` unit tests PASS (1.305s, Exit Code 0). Bumped to `v1.13.9`, tagged `v1.13.9`, pushed `origin main` and `origin v1.13.9` with `[build] [release]`.
   - **CI Fix & Release (`v1.13.10`):** Fixed Windows CI runner race condition in `tests/test_download_endpoints.py` (`stub.cs` now writes atomically via `File.Move(tmp, dst)` + `_wait_for_marker()` waits for stub exit + `ignore_cleanup_errors=True` + unlink retry). Verified `13/13` `test_download_endpoints` (105.591s) + `20/20` `test_all_options_parity` (1.290s) PASS (Exit Code 0). Bumped to `v1.13.10`, rebuilt `agent-package.zip`, tagged `v1.13.10`, pushed `origin main` and `origin v1.13.10` with `[build] [release]`.
+
+
+---
+
+## 24. Exact Screen-Edge Mouse Reachability (Windows Auto-Hide Taskbar Fix)
+- **Root Causes:**
+  1. `web-client/js/app.js` `getNormalizedCoords()` divided by `rect.width` / `rect.height` instead of `rect.width - 1` / `rect.height - 1` (plus fractional 125%/150% DPI scaling), so `clientY = rect.bottom - 1` yielded `normY ≈ 0.9989` (never `1.0`).
+  2. `flushMouseMove()` deadzone (`< 0.0004`) and 12ms throttle could drop the final pixel move to `1.0`, and `mousemove` only listened on `#remoteCanvas` (stopping short on fullscreen letterbox bars or fast downward flicks).
+  3. `host_agent/input_injector.py` used floor `int(...)` instead of `int(round(...))` on `dx`/`dy`, leaving the Win32 cursor at `y = height - 2` (`dy = 65466`..`65534`) — 1–2 pixels short of the exact bottom row `height - 1` (`dy = 65535`) required to un-hide Windows Auto-Hide Taskbar.
+- **Fixes Applied:**
+  - `web-client/js/app.js` (synced to `relay-server/public/js/app.js`): Divide by `Math.max(1, rect.width - 1)` / `Math.max(1, rect.height - 1)` with 2 CSS px edge snap to exact `0.0` / `1.0`, bypass deadzone & throttle for boundary coordinates, and forward `remoteSection` letterbox `mousemove` + `remoteCanvas` `mouseleave` edge moves.
+  - `host_agent/input_injector.py`: Snap `<= 0.001` -> `0.0` and `>= 0.999` -> `1.0` and use `int(round(...))` clamped `0..65535` so bottom-edge moves always deliver exact `dy = 65535` (`y = height - 1`).
+- **Verification:** Synced `app.js`, rebuilt `relay-server/agent-package.zip`, `node --check`, `py_compile`, and `unittest tests.test_all_options_parity tests.test_extended_features` (**34/34 PASS, Exit Code 0**; post-bump `21/21 PASS, 1.376s`).
+- **Release:** Bumped to `v1.13.11`, rebuilt `relay-server/agent-package.zip`, tagged `v1.13.11`, pushed `origin main` and `origin v1.13.11` with `[build] [release]`.
