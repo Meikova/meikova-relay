@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.13.12';
+    const PWA_VER = '1.14.0';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -817,6 +817,449 @@
   let initialSyncUnlockTimer = null;
   let postReconnectGraceUntil = 0;
 
+  // --- ZERO-KNOWLEDGE END-TO-END ENCRYPTION (ECDH P-256 + PIN-BOUND HKDF-SHA256 + AES-256-GCM) ---
+  let pendingE2eeHandshake = null; // { keyPair, clientPubB64, clientSalt, clientSaltB64 }
+  let activeE2eeSession = null;    // { keyH2C, keyC2H, hmacH2C, hmacC2H, sas, txSeq, rxBinHigh, rxBinSeen, rxJsonHigh, rxJsonSeen }
+  let e2eeFinalizePromise = null;
+  let e2eeTxChain = Promise.resolve();
+  let e2eeRxChain = Promise.resolve();
+
+  const E2EE_SENSITIVE_C2H_TYPES = new Set([
+    'unlock_workstation', 'text_input', 'key_down', 'key_up', 'system_hotkey',
+    'clipboard_sync', 'clipboard_image', 'terminal_input',
+    'file_upload_start', 'file_upload_chunk', 'file_upload_end',
+    'file_list', 'file_download', 'chat_message',
+    'mouse_down', 'mouse_up', 'mouse_wheel', 'mouse_move',
+    'set_host_config', 'open_remote_url'
+  ]);
+
+  function isWebCryptoE2eeSupported() {
+    return Boolean(typeof window !== 'undefined' && window.crypto && window.crypto.subtle && typeof TextEncoder === 'function');
+  }
+
+  function bytesToBase64(u8) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function base64ToBytes(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function resetClientE2eeSession() {
+    pendingE2eeHandshake = null;
+    activeE2eeSession = null;
+    e2eeFinalizePromise = null;
+    e2eeTxChain = Promise.resolve();
+    e2eeRxChain = Promise.resolve();
+  }
+
+  async function prepareClientE2eeHandshake() {
+    if (!isWebCryptoE2eeSupported()) {
+      pendingE2eeHandshake = null;
+      return null;
+    }
+    try {
+      const keyPair = await window.crypto.subtle.generateKey(
+        { name: 'ECDH', namedCurve: 'P-256' },
+        true,
+        ['deriveBits']
+      );
+      const pubRaw = new Uint8Array(await window.crypto.subtle.exportKey('raw', keyPair.publicKey));
+      const clientSalt = new Uint8Array(16);
+      window.crypto.getRandomValues(clientSalt);
+      const hs = {
+        keyPair,
+        clientPubB64: bytesToBase64(pubRaw),
+        clientSalt,
+        clientSaltB64: bytesToBase64(clientSalt)
+      };
+      pendingE2eeHandshake = hs;
+      return hs;
+    } catch (err) {
+      console.warn('[E2EE] WebCrypto keygen unavailable:', err);
+      pendingE2eeHandshake = null;
+      return null;
+    }
+  }
+
+  function buildE2eeNonce(dirPrefixBytes, seqNum) {
+    const nonce = new Uint8Array(12);
+    nonce.set(dirPrefixBytes, 0);
+    const dv = new DataView(nonce.buffer);
+    const hi = Math.floor(seqNum / 4294967296);
+    const lo = seqNum >>> 0;
+    dv.setUint32(4, hi, false);
+    dv.setUint32(8, lo, false);
+    return nonce;
+  }
+
+  function acceptReplaySeq(sess, kind, seq) {
+    if (!Number.isSafeInteger(seq) || seq <= 0) return false;
+    const highKey = kind === 'bin' ? 'rxBinHigh' : 'rxJsonHigh';
+    const seenKey = kind === 'bin' ? 'rxBinSeen' : 'rxJsonSeen';
+    const high = sess[highKey];
+    const seen = sess[seenKey];
+    if (seq > high) {
+      sess[highKey] = seq;
+      seen.add(seq);
+      if (seen.size > 128) {
+        const cutoff = seq - 64;
+        for (const s of seen) {
+          if (s <= cutoff) seen.delete(s);
+        }
+      }
+      return true;
+    }
+    if (high - seq >= 64 || seen.has(seq)) return false;
+    seen.add(seq);
+    return true;
+  }
+
+  function extractSdpFingerprint(sdp) {
+    if (!sdp) return '';
+    const m = String(sdp).match(/^a=fingerprint:(\S+\s+\S+)/im);
+    return m ? m[1].trim().toLowerCase() : '';
+  }
+
+  async function signE2eeSdpFingerprint(sdp, direction = 'c2h') {
+    const sess = activeE2eeSession;
+    if (!sess || !isWebCryptoE2eeSupported()) return '';
+    const fp = extractSdpFingerprint(sdp);
+    if (!fp) return '';
+    const hmacKey = direction === 'h2c' ? sess.hmacH2C : sess.hmacC2H;
+    const sig = new Uint8Array(
+      await window.crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(`meikova-webrtc-fp-v1:${fp}`))
+    );
+    return Array.from(sig, b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function verifyE2eeSdpFingerprint(sdp, tagHex, direction = 'h2c') {
+    if (!tagHex || typeof tagHex !== 'string') return false;
+    const expected = await signE2eeSdpFingerprint(sdp, direction);
+    if (!expected || expected.length !== tagHex.trim().length) return false;
+    const a = expected;
+    const b = tagHex.trim().toLowerCase();
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) diff |= (a.charCodeAt(i) ^ b.charCodeAt(i));
+    return diff === 0;
+  }
+
+  async function finalizeClientE2eeSession(e2eeInfo, roomId, pin) {
+    const hs = pendingE2eeHandshake;
+    if (!hs || !e2eeInfo || !e2eeInfo.host_pub || !e2eeInfo.host_salt || !isWebCryptoE2eeSupported()) {
+      activeE2eeSession = null;
+      return null;
+    }
+    try {
+      const hostPubRaw = base64ToBytes(e2eeInfo.host_pub);
+      const hostSalt = base64ToBytes(e2eeInfo.host_salt);
+      const hostPubKey = await window.crypto.subtle.importKey(
+        'raw',
+        hostPubRaw,
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        []
+      );
+      const sharedBits = new Uint8Array(
+        await window.crypto.subtle.deriveBits({ name: 'ECDH', public: hostPubKey }, hs.keyPair.privateKey, 256)
+      );
+      const enc = new TextEncoder();
+      const pinDigest = new Uint8Array(
+        await window.crypto.subtle.digest('SHA-256', enc.encode(`meikova-e2ee-pin-v1:${roomId || ''}:${pin || ''}`))
+      );
+      const ikm = new Uint8Array(sharedBits.length + pinDigest.length);
+      ikm.set(sharedBits, 0);
+      ikm.set(pinDigest, sharedBits.length);
+
+      const combinedSalt = new Uint8Array(hostSalt.length + hs.clientSalt.length);
+      combinedSalt.set(hostSalt, 0);
+      combinedSalt.set(hs.clientSalt, hostSalt.length);
+
+      const hkdfKey = await window.crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+      const deriveRaw = async (infoStr, byteLen) => new Uint8Array(
+        await window.crypto.subtle.deriveBits(
+          { name: 'HKDF', hash: 'SHA-256', salt: combinedSalt, info: enc.encode(infoStr) },
+          hkdfKey,
+          byteLen * 8
+        )
+      );
+      const [h2cRaw, c2hRaw, sasRaw] = await Promise.all([
+        deriveRaw('meikova-e2ee-v1-h2c', 32),
+        deriveRaw('meikova-e2ee-v1-c2h', 32),
+        deriveRaw('meikova-e2ee-v1-sas', 4),
+      ]);
+      const sasHex = Array.from(sasRaw, b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+      const sasCode = `${sasHex.slice(0, 4)}-${sasHex.slice(4, 8)}`;
+      if (e2eeInfo.sas && String(e2eeInfo.sas).toUpperCase() !== sasCode) {
+        console.error('[SECURITY][E2EE] SAS mismatch! Possible MITM or PIN mismatch:', sasCode, '!=', e2eeInfo.sas);
+        activeE2eeSession = null;
+        return null;
+      }
+      const [keyH2C, keyC2H, hmacH2C, hmacC2H] = await Promise.all([
+        window.crypto.subtle.importKey('raw', h2cRaw, { name: 'AES-GCM' }, false, ['decrypt']),
+        window.crypto.subtle.importKey('raw', c2hRaw, { name: 'AES-GCM' }, false, ['encrypt']),
+        window.crypto.subtle.importKey('raw', h2cRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']),
+        window.crypto.subtle.importKey('raw', c2hRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']),
+      ]);
+      activeE2eeSession = {
+        keyH2C,
+        keyC2H,
+        hmacH2C,
+        hmacC2H,
+        sas: sasCode,
+        txSeq: 0,
+        rxBinHigh: 0,
+        rxBinSeen: new Set(),
+        rxJsonHigh: 0,
+        rxJsonSeen: new Set(),
+        dirH2C: new Uint8Array([0x48, 0x32, 0x43, 0x00]),
+        dirC2H: new Uint8Array([0x43, 0x32, 0x48, 0x00]),
+      };
+      pendingE2eeHandshake = null;
+      return activeE2eeSession;
+    } catch (err) {
+      console.warn('[E2EE] Session key derivation failed:', err);
+      activeE2eeSession = null;
+      return null;
+    }
+  }
+
+  async function decryptHostBinaryMke1(arrayBuf) {
+    if (!activeE2eeSession && e2eeFinalizePromise) {
+      try { await e2eeFinalizePromise; } catch (_) {}
+    }
+    const sess = activeE2eeSession;
+    if (!sess || !(arrayBuf instanceof ArrayBuffer) || arrayBuf.byteLength < 32) return null;
+    const dv = new DataView(arrayBuf);
+    if (dv.getUint8(0) !== 0x4D || dv.getUint8(1) !== 0x4B || dv.getUint8(2) !== 0x45 || dv.getUint8(3) !== 0x31) {
+      return null;
+    }
+    const ver = dv.getUint16(6, false);
+    if (ver !== 1) return null;
+    const seq = dv.getUint32(8, false) * 4294967296 + dv.getUint32(12, false);
+    const header = new Uint8Array(arrayBuf, 0, 16);
+    const ct = new Uint8Array(arrayBuf, 16);
+    const nonce = buildE2eeNonce(sess.dirH2C, seq);
+    try {
+      const pt = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: header },
+        sess.keyH2C,
+        ct
+      );
+      if (!acceptReplaySeq(sess, 'bin', seq)) return null;
+      return pt;
+    } catch (err) {
+      console.warn('[E2EE] Dropped tampered/invalid MKE1 binary packet:', err && err.name ? err.name : err);
+      return null;
+    }
+  }
+
+  async function encryptClientBinaryMke1(plainBuf, flags = 0x08) {
+    const sess = activeE2eeSession;
+    if (!sess) return null;
+    const seq = ++sess.txSeq;
+    const header = new Uint8Array(16);
+    const dv = new DataView(header.buffer);
+    header[0] = 0x4D; header[1] = 0x4B; header[2] = 0x45; header[3] = 0x31; // MKE1
+    dv.setUint16(4, flags & 0xFFFF, false);
+    dv.setUint16(6, 1, false);
+    dv.setUint32(8, Math.floor(seq / 4294967296), false);
+    dv.setUint32(12, seq >>> 0, false);
+    const nonce = buildE2eeNonce(sess.dirC2H, seq);
+    const ct = new Uint8Array(
+      await window.crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: header },
+        sess.keyC2H,
+        plainBuf
+      )
+    );
+    const out = new Uint8Array(16 + ct.length);
+    out.set(header, 0);
+    out.set(ct, 16);
+    return out.buffer;
+  }
+
+  async function encryptClientJsonE2ee(obj) {
+    const sess = activeE2eeSession;
+    if (!sess) return null;
+    const seq = ++sess.txSeq;
+    const enc = new TextEncoder();
+    const nonce = buildE2eeNonce(sess.dirC2H, seq);
+    const aad = enc.encode(`meikova-e2ee-json-v1:${seq}`);
+    const plainBytes = enc.encode(JSON.stringify(obj));
+    const ct = new Uint8Array(
+      await window.crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: aad },
+        sess.keyC2H,
+        plainBytes
+      )
+    );
+    return JSON.stringify({ type: 'e2ee_msg', seq, ct: bytesToBase64(ct) });
+  }
+
+  async function decryptHostJsonE2ee(envelope) {
+    if (!activeE2eeSession && e2eeFinalizePromise) {
+      try { await e2eeFinalizePromise; } catch (_) {}
+    }
+    const sess = activeE2eeSession;
+    if (!sess || !envelope || typeof envelope.ct !== 'string') return null;
+    const seq = Number(envelope.seq || 0);
+    if (!Number.isSafeInteger(seq) || seq <= 0) return null;
+    const enc = new TextEncoder();
+    const nonce = buildE2eeNonce(sess.dirH2C, seq);
+    const aad = enc.encode(`meikova-e2ee-json-v1:${seq}`);
+    try {
+      const pt = await window.crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: nonce, additionalData: aad },
+        sess.keyH2C,
+        base64ToBytes(envelope.ct)
+      );
+      if (!acceptReplaySeq(sess, 'json', seq)) return null;
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch (err) {
+      console.warn('[E2EE] Dropped tampered/invalid e2ee_msg:', err && err.name ? err.name : err);
+      return null;
+    }
+  }
+
+  // --- PER-(USER, DEVICE) REMEMBERED REMOTE SETTINGS ---
+  let activeHostMachineId = '';
+  let activePairSettings = {};
+  let activePairSettingsLoadedForKey = '';
+  let savedPairFitMode = null;
+  let isApplyingSavedPairSettings = false;
+  let pairSettingsSaveTimer = null;
+
+  function getActiveUserScopeId() {
+    if (currentUser && currentUser.id) return String(currentUser.id).trim();
+    if (currentUser && currentUser.username) return String(currentUser.username).trim().toLowerCase();
+    return 'guest';
+  }
+
+  function getCanonicalDeviceKey(roomId, machineId) {
+    const cleanM = (machineId && String(machineId).trim() && String(machineId).trim() !== 'unknown')
+      ? String(machineId).trim()
+      : '';
+    const cleanR = roomId ? String(roomId).trim() : '';
+    return cleanM || cleanR;
+  }
+
+  function readLocalPairSettings(roomId, machineId) {
+    const uid = getActiveUserScopeId();
+    const keys = [];
+    const cleanM = (machineId && String(machineId).trim() && String(machineId).trim() !== 'unknown') ? String(machineId).trim() : '';
+    const cleanR = roomId ? String(roomId).trim() : '';
+    if (cleanM) keys.push(`meikova_pair_cfg::${uid}::${cleanM}`);
+    if (cleanR) keys.push(`meikova_pair_cfg::${uid}::${cleanR}`);
+    for (const k of keys) {
+      try {
+        const raw = localStorage.getItem(k);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+            return parsed;
+          }
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function writeLocalPairSettings(roomId, machineId, settingsObj) {
+    const uid = getActiveUserScopeId();
+    const devKey = getCanonicalDeviceKey(roomId, machineId);
+    if (!devKey || !settingsObj || typeof settingsObj !== 'object') return;
+    try {
+      localStorage.setItem(`meikova_pair_cfg::${uid}::${devKey}`, JSON.stringify(settingsObj));
+      const cleanR = roomId ? String(roomId).trim() : '';
+      if (cleanR && cleanR !== devKey) {
+        localStorage.setItem(`meikova_pair_cfg::${uid}::${cleanR}`, JSON.stringify(settingsObj));
+      }
+    } catch (_) {}
+  }
+
+  async function fetchPairSettingsForDevice(roomId, machineId) {
+    const localSaved = readLocalPairSettings(roomId, machineId);
+    let remoteSaved = null;
+    if (authToken && (roomId || machineId)) {
+      try {
+        const qs = new URLSearchParams();
+        if (roomId) qs.set('roomId', roomId);
+        if (machineId && machineId !== 'unknown') qs.set('machineId', machineId);
+        const resp = await fetch(`/api/user/device-settings?${qs.toString()}`, {
+          headers: { 'Authorization': `Bearer ${authToken}` },
+          credentials: 'same-origin'
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (data && data.success && data.found && data.settings && Object.keys(data.settings).length > 0) {
+            remoteSaved = data.settings;
+          }
+        }
+      } catch (_) {}
+    }
+    const merged = remoteSaved ? { ...(localSaved || {}), ...remoteSaved } : (localSaved || null);
+    if (merged && Object.keys(merged).length > 0) {
+      writeLocalPairSettings(roomId, machineId, merged);
+      return { found: true, settings: merged };
+    }
+    return { found: false, settings: {} };
+  }
+
+  function saveActivePairSettingsPatch(patch) {
+    if (isApplyingSavedPairSettings || !patch || typeof patch !== 'object') return;
+    const roomId = currentRoom || currentRoomId || lastSessionRoom || '';
+    const machineId = activeHostMachineId || '';
+    if (!roomId && !machineId) return;
+    activePairSettings = { ...activePairSettings, ...patch };
+    writeLocalPairSettings(roomId, machineId, activePairSettings);
+    if (!authToken) return;
+    if (pairSettingsSaveTimer) clearTimeout(pairSettingsSaveTimer);
+    const snapshot = { ...activePairSettings };
+    const snapRoom = roomId;
+    const snapMachine = machineId;
+    pairSettingsSaveTimer = setTimeout(() => {
+      pairSettingsSaveTimer = null;
+      if (!authToken) return;
+      fetch('/api/user/device-settings', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${authToken}`
+        },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          roomId: snapRoom || undefined,
+          machineId: (snapMachine && snapMachine !== 'unknown') ? snapMachine : undefined,
+          settings: snapshot
+        })
+      }).catch(() => {});
+    }, 350);
+  }
+
+  function resetPerDeviceSessionState() {
+    if (pairSettingsSaveTimer) {
+      clearTimeout(pairSettingsSaveTimer);
+      pairSettingsSaveTimer = null;
+    }
+    activeHostMachineId = '';
+    activePairSettings = {};
+    activePairSettingsLoadedForKey = '';
+    savedPairFitMode = null;
+    hasUserManuallySelectedQuality = false;
+    hasExplicitFpsOverride = false;
+    userSelectedResolutionLabel = '';
+    isNativeResolutionSelected = false;
+  }
+
   function clearInitialSyncUnlockTimer() {
     if (initialSyncUnlockTimer) {
       clearTimeout(initialSyncUnlockTimer);
@@ -1102,6 +1545,16 @@
 
     if (langParam && window.MeikovaI18n) {
       window.MeikovaI18n.setLang(langParam, false);
+    }
+
+    if (pinParam && window.history && window.history.replaceState) {
+      try {
+        if (roomParam) sessionStorage.setItem('meikova_relay_pin_' + roomParam, pinParam);
+        const cleanUrl = new URL(window.location.href);
+        cleanUrl.searchParams.delete('pin');
+        cleanUrl.hash = '';
+        window.history.replaceState(window.history.state, '', cleanUrl.pathname + cleanUrl.search);
+      } catch (_) {}
     }
 
     return {
@@ -3952,7 +4405,7 @@
         e.stopPropagation();
         const room = btn.dataset.room;
         const pin = btn.dataset.pin || '';
-        const popoutUrl = `/?room=${encodeURIComponent(room)}${pin ? `&pin=${encodeURIComponent(pin)}` : ''}&direct=1`;
+        const popoutUrl = `/?room=${encodeURIComponent(room)}&direct=1${pin ? `#pin=${encodeURIComponent(pin)}` : ''}`;
         window.open(popoutUrl, '_blank', 'noopener,noreferrer');
       });
     });
@@ -4100,6 +4553,7 @@
       setDisplayScaleMode(true);
     }
     if (!isAutoReconnect) {
+      resetPerDeviceSessionState();
       roStatus.textContent = `${roomId} // ${t('ro.connecting')}`;
     }
     const connOverlay = document.getElementById('canvasConnectingOverlay');
@@ -4131,6 +4585,7 @@
       if (socket !== ws) return;
       remoteOverlaysHiddenAfterFrame = false;
       hasCompletedInitialSync = false;
+      resetClientE2eeSession();
       flushClientMediaPipeline();
       updateTransportBadge('relay', activeVideoCodecLabel);
       roStatus.textContent = `${roomId} // ${t('ro.authenticating')}`;
@@ -4165,7 +4620,11 @@
 
       // 2. Control Messages
       try {
-        const msg = JSON.parse(event.data);
+        let msg = JSON.parse(event.data);
+        if (msg && msg.type === 'e2ee_msg') {
+          msg = await decryptHostJsonE2ee(msg);
+          if (!msg || typeof msg !== 'object') return;
+        }
 
         if (msg.type === 'protocol_matrix') {
           currentProtocolMatrix = msg.matrix;
@@ -4305,6 +4764,9 @@
           }
           updateTerminalStatusBadge();
           if (msg.hostMeta) {
+            if (msg.hostMeta.machineId && msg.hostMeta.machineId !== 'unknown') {
+              activeHostMachineId = String(msg.hostMeta.machineId).trim();
+            }
             updateHostResolution(msg.hostMeta.width, msg.hostMeta.height);
             if (msg.hostMeta.monitors) populateMonitors(msg.hostMeta.monitors);
             if (msg.hostMeta.deviceName) {
@@ -4392,7 +4854,8 @@
           }
           if (msg.host_reconnected) {
             // Host reconnected with fresh default encoder state (MKV1/MKD1/Opus/WebRTC off):
-            // always flush client pipeline, hold reveal until sync completes, and re-negotiate full capabilities.
+            // always flush client pipeline, hold reveal until sync completes, and re-negotiate full capabilities + fresh E2EE.
+            resetClientE2eeSession();
             flushClientMediaPipeline();
             remoteOverlaysHiddenAfterFrame = false;
             isAwaitingInitialDisplaySync = true;
@@ -4469,7 +4932,7 @@
             showToast(t('toast.preset_activated', { preset: fName }), 'success');
           }
         } else if (msg.type === 'display_profile_matched') {
-          handleDisplayProfileMatched(msg);
+          await handleDisplayProfileMatched(msg);
         } else if (msg.type === 'webrtc_offer') {
           handleWebRTCOffer(msg);
         } else if (msg.type === 'webrtc_ice') {
@@ -5162,6 +5625,7 @@
     isAwaitingInitialDisplaySync = false;
     isAwaitingSyncedLiveFrame = false;
     clearInitialSyncUnlockTimer();
+    resetClientE2eeSession();
     isConnected = false;
 
     closeActiveWebSocket();
@@ -5269,6 +5733,7 @@
     isAwaitingInitialDisplaySync = false;
     isAwaitingSyncedLiveFrame = false;
     clearInitialSyncUnlockTimer();
+    resetClientE2eeSession();
     isConnected = false;
 
     // Purge saved active session & local session pointers so disconnected sessions never resurrect
@@ -5304,6 +5769,7 @@
     }
 
     resetSessionMetrics();
+    resetPerDeviceSessionState();
     updateTerminalStatusBadge();
     currentRoom = null;
     currentRoomId = null;
@@ -5686,7 +6152,14 @@
     el.classList.remove('hidden', 'transport-badge--p2p', 'transport-badge--relay');
     el.classList.add(mode === 'p2p' ? 'transport-badge--p2p' : 'transport-badge--relay');
     const baseTxt = mode === 'p2p' ? 'P2P DIRECT' : 'RELAY';
-    el.textContent = activeVideoCodecLabel ? `${baseTxt} · ${activeVideoCodecLabel}` : baseTxt;
+    const e2eeTag = (activeE2eeSession && activeE2eeSession.sas) ? `E2EE ${activeE2eeSession.sas}` : '';
+    const parts = [baseTxt];
+    if (e2eeTag) parts.push(e2eeTag);
+    if (activeVideoCodecLabel) parts.push(activeVideoCodecLabel);
+    el.textContent = parts.join(' · ');
+    if (e2eeTag) {
+      el.title = `Zero-Knowledge E2EE AES-256-GCM (SAS: ${activeE2eeSession.sas})`;
+    }
   }
 
   async function syncDisplayProfileWithHost(silent = false, opts = {}) {
@@ -5697,14 +6170,98 @@
     const targetWs = ws;
     const syncEpoch = streamSessionEpoch;
     const isReconnSync = Boolean((opts && opts.isReconnect) || isAutoReconnecting);
-    const [cap, wcCaps, serverIce] = await Promise.all([
+    const pairKey = `${getActiveUserScopeId()}::${getCanonicalDeviceKey(currentRoom || currentRoomId, activeHostMachineId)}`;
+    const shouldFetchPair = Boolean(silent && pairKey && activePairSettingsLoadedForKey !== pairKey);
+    const [cap, wcCaps, serverIce, pairRes, e2eeHs] = await Promise.all([
       detectClientDisplayCapabilities(),
       detectWebCodecsCapabilities(),
       fetchServerIceServers(),
+      shouldFetchPair
+        ? fetchPairSettingsForDevice(currentRoom || currentRoomId, activeHostMachineId)
+        : Promise.resolve(null),
+      prepareClientE2eeHandshake(),
     ]);
     if (targetWs !== ws || syncEpoch !== streamSessionEpoch || !ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
+
+    // Apply per-(User, Device) remembered settings BEFORE sending sync_display_profile so Host negotiates
+    // directly into this user's saved profile for THIS specific device without leaking settings across devices.
+    let restoreAudioFromSaved = false;
+    let restoreMonitorId = null;
+    let restoreResolution = null;
+    if (shouldFetchPair) {
+      activePairSettingsLoadedForKey = pairKey;
+      isApplyingSavedPairSettings = true;
+      try {
+        if (pairRes && pairRes.found && pairRes.settings) {
+          const s = pairRes.settings;
+          activePairSettings = { ...s };
+          if (s.hasManualQuality && s.qualityPreset && s.qualityPreset !== 'auto_sync') {
+            hasUserManuallySelectedQuality = true;
+            if (qualitySelector) qualitySelector.value = s.qualityPreset;
+            updateQualityMenuUI(s.qualityPreset);
+          } else {
+            hasUserManuallySelectedQuality = false;
+            if (qualitySelector) qualitySelector.value = 'auto_sync';
+            updateQualityMenuUI('auto_sync');
+          }
+          if (s.hasExplicitFps && typeof s.fpsLimit === 'number') {
+            hasExplicitFpsOverride = true;
+            syncFpsLimitUI(s.fpsLimit);
+          } else {
+            hasExplicitFpsOverride = false;
+            syncFpsLimitUI(0);
+          }
+          if (s.streamMode) {
+            updateStreamModeUI(s.streamMode);
+          } else {
+            updateStreamModeUI('adaptive_vfr');
+          }
+          if (s.colorFilter) {
+            updateColorFilterUI(s.colorFilter);
+            try { targetWs.send(JSON.stringify({ type: 'set_color_filter', color_filter: s.colorFilter })); } catch (_) {}
+          } else {
+            updateColorFilterUI('normal');
+          }
+          if (typeof s.fitMode === 'boolean') {
+            savedPairFitMode = s.fitMode;
+          } else {
+            savedPairFitMode = null;
+          }
+          if (typeof s.autoLockOnDisconnect === 'boolean') {
+            isAutoLockDisconnectEnabled = s.autoLockOnDisconnect;
+            document.getElementById('badgeAutoLockActive')?.classList.toggle('hidden', !isAutoLockDisconnectEnabled);
+            const chkAl = document.getElementById('chkHostAutoLock');
+            if (chkAl) chkAl.checked = isAutoLockDisconnectEnabled;
+            try { targetWs.send(JSON.stringify({ type: 'set_auto_lock_disconnect', enabled: isAutoLockDisconnectEnabled })); } catch (_) {}
+          }
+          if (typeof s.monitorId === 'number' && s.monitorId >= 0) {
+            restoreMonitorId = s.monitorId;
+          }
+          if (typeof s.resolutionWidth === 'number' && typeof s.resolutionHeight === 'number' && s.resolutionWidth > 0 && s.resolutionHeight > 0) {
+            restoreResolution = { w: s.resolutionWidth, h: s.resolutionHeight, label: s.resolutionLabel || '' };
+          }
+          if (s.audioEnabled === true) {
+            restoreAudioFromSaved = true;
+          }
+        } else {
+          // Brand-new (User, Device) pair: start from clean Auto-Sync defaults so other devices' settings never bleed over
+          activePairSettings = {};
+          savedPairFitMode = null;
+          hasUserManuallySelectedQuality = false;
+          hasExplicitFpsOverride = false;
+          if (qualitySelector) qualitySelector.value = 'auto_sync';
+          updateQualityMenuUI('auto_sync');
+          syncFpsLimitUI(0);
+          updateStreamModeUI('adaptive_vfr');
+          updateColorFilterUI('normal');
+        }
+      } finally {
+        isApplyingSavedPairSettings = false;
+      }
+    }
+
     if (!silent) {
       showToast(t('toast.screen_analyzing', { info: `${cap.screenW}x${cap.screenH} @ ${cap.estHz}Hz` }), 'info');
     }
@@ -5718,7 +6275,10 @@
       viewport_h: cap.viewH,
       is_mobile: cap.isMobileDevice,
       is_reconnect: isReconnSync,
+      stream_mode: currentStreamMode,
       ice_servers: serverIce || undefined,
+      e2ee_client_pub: e2eeHs ? e2eeHs.clientPubB64 : undefined,
+      e2ee_client_salt: e2eeHs ? e2eeHs.clientSaltB64 : undefined,
       capabilities: {
         delta_rects: true,
         native_cursor: !cap.isMobileDevice,
@@ -5728,7 +6288,8 @@
         webrtc_p2p: typeof RTCPeerConnection === 'function',
         webrtc_rtp: false,
         audio_opus: Boolean(wcCaps.audioOpus),
-        binary_input: true
+        binary_input: true,
+        e2ee_p256_gcm: Boolean(e2eeHs)
       }
     };
     if (hasUserManuallySelectedQuality && qualitySelector && qualitySelector.value && qualitySelector.value !== 'auto_sync') {
@@ -5740,15 +6301,37 @@
       payload.uncapped = isUncapped;
     }
     targetWs.send(JSON.stringify(payload));
-    // Re-enable Host audio stream cleanly after reconnect if audio was active before the drop
-    if (isReconnSync && isAudioStreaming) {
+    if (restoreMonitorId !== null && Array.isArray(hostMonitors) && hostMonitors.length > 1) {
+      const validMon = restoreMonitorId === 0 || hostMonitors.some(m => Number(m.id) === restoreMonitorId);
+      if (validMon) {
+        updateMonitorMenuUI(restoreMonitorId);
+        try { targetWs.send(JSON.stringify({ type: 'switch_monitor', monitor_id: restoreMonitorId })); } catch (_) {}
+      }
+    }
+    if (restoreResolution && (restoreResolution.w !== hostResolution.width || restoreResolution.h !== hostResolution.height)) {
+      userSelectedResolutionLabel = restoreResolution.label || mapResolutionToTierTag(restoreResolution.w, restoreResolution.h, '');
+      updateResolutionUi(restoreResolution.w, restoreResolution.h, userSelectedResolutionLabel);
       try {
+        targetWs.send(JSON.stringify({ type: 'set_screen_resolution', width: restoreResolution.w, height: restoreResolution.h }));
+      } catch (_) {}
+    }
+    // Re-enable Host audio stream cleanly after reconnect or when saved ON for this (User, Device) pair
+    if ((isReconnSync && isAudioStreaming) || (restoreAudioFromSaved && hostHasAudioOutput)) {
+      try {
+        if (restoreAudioFromSaved && !isAudioStreaming) {
+          initAudioContext();
+          updateAudioStreamUi(true);
+        }
         targetWs.send(JSON.stringify({ type: 'audio_stream_toggle', enabled: true }));
       } catch (_) {}
     }
   }
 
-  function handleDisplayProfileMatched(msg) {
+  async function handleDisplayProfileMatched(msg) {
+    if (msg && msg.e2ee && msg.e2ee.host_pub && msg.e2ee.host_salt) {
+      e2eeFinalizePromise = finalizeClientE2eeSession(msg.e2ee, currentRoom || currentRoomId, currentPin || lastSessionPin);
+      await e2eeFinalizePromise;
+    }
     const recommended = msg.recommended_preset || 'crisp_hd';
     if (!hasUserManuallySelectedQuality || (qualitySelector && qualitySelector.value === 'auto_sync')) {
       if (qualitySelector) qualitySelector.value = recommended;
@@ -5767,6 +6350,8 @@
     if (isMobileDevice) {
       // Mobile touch screens must ALWAYS stay fitted to the viewport
       setDisplayScaleMode(true);
+    } else if (typeof savedPairFitMode === 'boolean') {
+      setDisplayScaleMode(savedPairFitMode);
     } else if (recommended === 'native_1to1' && msg.suggested_scale === '1to1' && fitsViewportExactly && dpr <= 1.05) {
       setDisplayScaleMode(false);
     } else {
@@ -5884,19 +6469,28 @@
     _mki1View.setInt16(10, Math.max(-32768, Math.min(32767, Math.round(dx))), false);
     _mki1View.setInt16(12, Math.max(-32768, Math.min(32767, Math.round(dy))), false);
     const packet = _mki1Scratch.slice(0);
-    if (isP2PCtrlUsable()) {
-      try {
-        webrtcCtrlChannel.send(packet);
-        return true;
-      } catch (_) {}
+    const deliverBin = (wirePkt) => {
+      if (!wirePkt) return;
+      if (isP2PCtrlUsable()) {
+        try {
+          webrtcCtrlChannel.send(wirePkt);
+          return;
+        } catch (_) {}
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(wirePkt); } catch (_) {}
+      }
+    };
+    if (activeE2eeSession) {
+      const sendEpoch = streamSessionEpoch;
+      e2eeTxChain = e2eeTxChain
+        .then(() => (sendEpoch === streamSessionEpoch && activeE2eeSession ? encryptClientBinaryMke1(packet, 0x08) : null))
+        .then((encPkt) => { if (encPkt && sendEpoch === streamSessionEpoch) deliverBin(encPkt); })
+        .catch(() => {});
+      return true;
     }
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(packet);
-        return true;
-      } catch (_) {}
-    }
-    return false;
+    deliverBin(packet);
+    return true;
   }
 
   function sendFastControl(payloadObj) {
@@ -5904,20 +6498,29 @@
     if (typeof payloadObj === 'object' && REMOTE_USER_INPUT_TYPES.has(payloadObj.type) && !isRemoteInputReady()) {
       return false;
     }
+    const deliverText = (wireStr) => {
+      if (!wireStr) return;
+      if (isP2PCtrlUsable()) {
+        try {
+          webrtcCtrlChannel.send(wireStr);
+          return;
+        } catch (_) {}
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try { ws.send(wireStr); } catch (_) {}
+      }
+    };
+    if (activeE2eeSession && typeof payloadObj === 'object' && E2EE_SENSITIVE_C2H_TYPES.has(payloadObj.type)) {
+      const sendEpoch = streamSessionEpoch;
+      e2eeTxChain = e2eeTxChain
+        .then(() => (sendEpoch === streamSessionEpoch && activeE2eeSession ? encryptClientJsonE2ee(payloadObj) : null))
+        .then((encStr) => { if (encStr && sendEpoch === streamSessionEpoch) deliverText(encStr); })
+        .catch(() => {});
+      return true;
+    }
     const raw = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
-    if (isP2PCtrlUsable()) {
-      try {
-        webrtcCtrlChannel.send(raw);
-        return true;
-      } catch (_) {}
-    }
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(raw);
-        return true;
-      } catch (_) {}
-    }
-    return false;
+    deliverText(raw);
+    return true;
   }
 
   function closeSurfaceObject(surface) {
@@ -6503,6 +7106,15 @@
         }
       };
 
+      // Authenticate WebRTC SDP DTLS fingerprint against active E2EE session to defeat Relay SDP-substitution MITM
+      if (activeE2eeSession && msg.e2ee_fp_tag) {
+        const fpOk = await verifyE2eeSdpFingerprint(msg.sdp, msg.e2ee_fp_tag, 'h2c');
+        if (!fpOk) {
+          console.error('[SECURITY][E2EE] Rejected WebRTC offer with mismatched DTLS fingerprint (possible MITM)!');
+          try { pc.close(); } catch (_) {}
+          return;
+        }
+      }
       await pc.setRemoteDescription({ type: msg.sdpType || 'offer', sdp: msg.sdp });
       if (pc !== p2pPeerConnection || offerEpoch !== streamSessionEpoch) {
         try { pc.close(); } catch (_) {}
@@ -6524,12 +7136,17 @@
         return;
       }
       if (ws && ws === offerWs && ws.readyState === WebSocket.OPEN && pc.localDescription) {
-        ws.send(JSON.stringify({
+        const ansPayload = {
           type: 'webrtc_answer',
           session_id: mySessionId || 'default',
           sdp: pc.localDescription.sdp,
           sdpType: pc.localDescription.type
-        }));
+        };
+        if (activeE2eeSession) {
+          const fpTag = await signE2eeSdpFingerprint(pc.localDescription.sdp, 'c2h');
+          if (fpTag) ansPayload.e2ee_fp_tag = fpTag;
+        }
+        ws.send(JSON.stringify(ansPayload));
       }
     } catch (err) {
       console.warn('[MeikovaRelay] WebRTC handshake fallback to WS Relay:', err);
@@ -6654,6 +7271,22 @@
   }
 
   function handleIncomingFrame(data) {
+    // Fast-Path for Zero-Knowledge E2EE MKE1 Binary Packets (strict FIFO promise chain preserves MKV1 GOP order!)
+    if (data instanceof ArrayBuffer && data.byteLength >= 32) {
+      const hdrE = new Uint8Array(data, 0, 4);
+      if (hdrE[0] === 0x4D && hdrE[1] === 0x4B && hdrE[2] === 0x45 && hdrE[3] === 0x31) {
+        const rxEpoch = streamSessionEpoch;
+        e2eeRxChain = e2eeRxChain
+          .then(() => (rxEpoch === streamSessionEpoch ? decryptHostBinaryMke1(data) : null))
+          .then((plainBuf) => {
+            if (plainBuf && rxEpoch === streamSessionEpoch) {
+              handleIncomingFrame(plainBuf);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+    }
     const now = performance.now();
     const frameSize = data instanceof ArrayBuffer ? data.byteLength : (data && data.size ? data.size : 0);
 
@@ -6983,6 +7616,7 @@
             type: 'switch_monitor',
             monitor_id: monId
           }));
+          saveActivePairSettingsPatch({ monitorId: monId });
         });
       });
     }
@@ -7064,6 +7698,7 @@
         setGridMode(false);
         updateMonitorMenuUI(mon.id);
         ws.send(JSON.stringify({ type: 'switch_monitor', monitor_id: mon.id }));
+        saveActivePairSettingsPatch({ monitorId: mon.id });
       });
 
       // Mouse & touch events forwarding for this monitor
@@ -7255,6 +7890,7 @@
       type: 'switch_monitor',
       monitor_id: monId
     }));
+    saveActivePairSettingsPatch({ monitorId: monId });
   });
 
   let currentFpsLimit = Math.max(0, Math.min(1000, parseInt(localStorage.getItem('meikova_fps_limit') || '0', 10) || 0));
@@ -7526,6 +8162,7 @@
           uncapped: currentFpsLimit <= 0
         }));
       }
+      saveActivePairSettingsPatch({ streamMode: mode });
       const modeNameMap = {
         adaptive_vfr: 'Adaptive VFR',
         continuous_cfr: 'Continuous CFR',
@@ -7586,6 +8223,7 @@
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'set_color_filter', color_filter: cf }));
       }
+      saveActivePairSettingsPatch({ colorFilter: cf });
       showToast(t('toast.color_filter_applied', { filter: pill.textContent.trim() || cf }), 'info');
     });
   });
@@ -7673,6 +8311,7 @@
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'set_auto_lock_disconnect', enabled: isAutoLockDisconnectEnabled }));
     }
+    saveActivePairSettingsPatch({ autoLockOnDisconnect: isAutoLockDisconnectEnabled });
     showToast(isAutoLockDisconnectEnabled ? t('toast.auto_lock_enabled') : t('toast.auto_lock_disabled'), 'info');
   });
 
@@ -7739,6 +8378,13 @@
         stream_mode: currentStreamMode
       }));
     }
+    saveActivePairSettingsPatch({
+      fpsLimit: isUncapped ? 0 : currentFpsLimit,
+      hasExplicitFps: true,
+      encoderMode: currentEncoderMode,
+      staticCache: isStaticCacheEnabled,
+      streamMode: currentStreamMode
+    });
   }
 
   // Initialize FPS Limit UI state from persisted session setting
@@ -7800,6 +8446,11 @@
     const activePreset = qualitySelector.value;
     hasUserManuallySelectedQuality = (activePreset !== 'auto_sync');
     updateQualityMenuUI(activePreset);
+    saveActivePairSettingsPatch({
+      qualityPreset: activePreset,
+      hasManualQuality: hasUserManuallySelectedQuality,
+      ...(activePreset === 'native_1to1' || activePreset === 'native_120_1to1' ? { fitMode: false } : {})
+    });
     if (!isConnected) return;
     const preset = qualitySelector.value;
     if (preset === 'auto_sync') {
@@ -7873,6 +8524,8 @@
   // --- SCALE & FULLSCREEN ---
   btnScaleToggle.addEventListener('click', () => {
     setDisplayScaleMode(!isFitMode);
+    savedPairFitMode = isFitMode;
+    saveActivePairSettingsPatch({ fitMode: isFitMode });
     showToast(isFitMode ? t('toast.fit_mode') : t('toast.pixel_perfect_mode'), 'info');
   });
 
@@ -9205,6 +9858,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       type: 'audio_stream_toggle',
       enabled: targetState
     }));
+    saveActivePairSettingsPatch({ audioEnabled: Boolean(targetState) });
   }
 
   function updateAudioStreamUi(enabled) {
@@ -10472,6 +11126,11 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
         width: w,
         height: h
       }));
+      saveActivePairSettingsPatch({
+        resolutionWidth: w,
+        resolutionHeight: h,
+        resolutionLabel: userSelectedResolutionLabel
+      });
       isResolutionSwitching = true;
       if (resolutionSwitchTimeout) clearTimeout(resolutionSwitchTimeout);
       resolutionSwitchTimeout = setTimeout(() => { isResolutionSwitching = false; resolutionSwitchTimeout = null; }, 1800);
@@ -11575,7 +12234,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       return;
     }
     if (sendPasswordMode === 'unlock_workstation') {
-      ws.send(JSON.stringify({ type: 'unlock_workstation', password: pwd }));
+      sendFastControl({ type: 'unlock_workstation', password: pwd });
       closePasswordModal();
       showToast(t('toast.unlock_sent') || 'Đang gửi lệnh mở khóa Winlogon...', 'info');
     } else {
@@ -14007,7 +14666,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       showToast(t('toast.not_connected'), 'info');
       return;
     }
-    ws.send(JSON.stringify({ type: 'unlock_workstation', password: pwd }));
+    sendFastControl({ type: 'unlock_workstation', password: pwd });
     showToast(t('toast.unlock_sent') || 'Đang gửi phím mở khóa Winlogon...', 'info');
   });
 
@@ -14533,7 +15192,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
         e.stopPropagation();
         const room = btn.dataset.room;
         const pin = btn.dataset.pin || '';
-        const popUrl = `/?room=${encodeURIComponent(room)}${pin ? `&pin=${encodeURIComponent(pin)}` : ''}&direct=1`;
+        const popUrl = `/?room=${encodeURIComponent(room)}&direct=1${pin ? `#pin=${encodeURIComponent(pin)}` : ''}`;
         window.open(popUrl, '_blank', 'noopener,noreferrer');
       });
     });
@@ -14557,7 +15216,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
   document.getElementById('btnPopoutSession')?.addEventListener('click', () => {
     if (!currentRoom) return;
-    const popUrl = `/?room=${encodeURIComponent(currentRoom)}${currentPin ? `&pin=${encodeURIComponent(currentPin)}` : ''}&direct=1`;
+    const popUrl = `/?room=${encodeURIComponent(currentRoom)}&direct=1${currentPin ? `#pin=${encodeURIComponent(currentPin)}` : ''}`;
     window.open(popUrl, '_blank', 'noopener,noreferrer');
   });
 
@@ -14569,7 +15228,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
       return;
     }
     quickConnectModal.classList.add('hidden');
-    const popUrl = `/?room=${encodeURIComponent(room)}${pin ? `&pin=${encodeURIComponent(pin)}` : ''}&direct=1`;
+    const popUrl = `/?room=${encodeURIComponent(room)}&direct=1${pin ? `#pin=${encodeURIComponent(pin)}` : ''}`;
     window.open(popUrl, '_blank', 'noopener,noreferrer');
   });
 

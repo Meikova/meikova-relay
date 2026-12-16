@@ -191,7 +191,7 @@ class TestDeploymentManager(unittest.TestCase):
                  patch("os._exit", side_effect=SystemExit(0)) as mock_os_exit:
                 with self.assertRaises(SystemExit):
                     apply_update(
-                        "https://example.com/MeikovaRelayHost.exe",
+                        "https://github.com/Meikova/meikova-relay/releases/latest/download/MeikovaRelayHost.exe",
                         target_exe=exe_path,
                         restart_args=["--gui"],
                         on_before_exit=lambda: released.append(True),

@@ -445,3 +445,33 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Live Provisioning & Verification:**
   - Provisioned `superuser` (`role='superuser'`) directly in both Turso Cloud SQLite and local `relay-server/meikova_relay.db` via ephemeral env var (`LIVE VERIFY: role='superuser', isSuper=true, totalDevicesVisible=3`).
   - Verified `node --check`, `unittest tests.test_all_options_parity` (**24/24 PASS, 1.605s, Exit Code 0**), and zero plaintext password leaks in tracked files.
+
+
+---
+
+## 27. Per-(User, Device) Remembered Remote Session Settings (Cloud + Offline-First)
+- **Implemented:**
+  - `relay-server/db.js`: Added `user_device_settings` table keyed by `(user_id, device_key)` (`machine_id || room_id` with indices on `(user_id, machine_id)` and `(user_id, room_id)`), plus `DB.getUserDeviceSettings()` (resolves by `machine_id` even if `room_id` rotates), `DB.saveUserDeviceSettings()` (atomic merge & whitelist sanitization), and automatic key migration from `room_id` -> `machine_id`.
+  - `relay-server/server.js`: Added authenticated REST endpoints `GET /api/user/device-settings` and `PUT/POST /api/user/device-settings`.
+  - `host_agent/host_service.py`: Honored `stream_mode` directly inside `sync_display_profile` so restored per-device stream modes apply atomically in one handshake packet.
+  - `web-client/js/app.js` (synced to `relay-server/public/js/app.js`): Added `fetchPairSettingsForDevice()`, `saveActivePairSettingsPatch()` (instant `localStorage` offline cache scoped by `userId::deviceKey` + 350ms debounced server sync), and `resetPerDeviceSessionState()` (prevents Machine B's settings from bleeding into Machine C). Auto-saves & restores Quality Preset, FPS Limit, Stream Mode, Color Filter, Scale Mode (Fit vs 1:1), Monitor ID, Resolution, Audio Toggle, and Auto-Lock on Disconnect before the initial display sync reveals the screen.
+- **Verification:** Synced `app.js`, rebuilt `relay-server/agent-package.zip`, `node --check`, `py_compile`, and `unittest tests.test_all_options_parity tests.test_realtime_streaming_perf tests.test_zero_bufferbloat_flow_control` (**42/42 PASS, 3.113s, Exit Code 0**).
+
+
+---
+
+## 28. Full MITM Defense & Zero-Knowledge End-to-End Encryption (P0 + P1 + P2) — Release `v1.14.0`
+- **P0 — Direct MITM & Transport Downgrade Elimination:**
+  - `host_agent/host_service.py`: Removed automatic `self._allow_insecure_ssl = True` (`CERT_NONE`) fallback on SSL errors; upgraded `create_relay_ssl_context()` to enforce TLS >= 1.2 + load Windows System `ROOT` & `CA` certificate stores (`ssl.enum_certificates`) so legitimate enterprise proxy CAs work WITH full `CERT_REQUIRED` + hostname verification while blocking rogue MITM certs. Added automatic `ws://` -> `wss://` WAN upgrade guard and persistent `self.host_secret` retention from `init_host` ACK.
+  - `host_agent/auto_updater.py`: Added `is_trusted_update_url()` (HTTPS-only whitelist for GitHub Releases / configured relay host) and constant-time cryptographic `expected_sha256` verification in `verify_binary_integrity()` + GitHub Release asset `digest` extraction.
+  - `web-client/js/app.js` & `relay-server/server.js`: Moved popout PINs from URL query strings (`&pin=`) to RFC 3986 `#pin=` fragments (never sent to proxies/servers) with immediate `history.replaceState` stripping; replaced weak `%RANDOM%%RANDOM%` PIN fallback in `setup.bat` with PowerShell CSPRNG (`RandomNumberGenerator`).
+- **P1 — Zero-Knowledge End-to-End Encryption (`host_agent/e2ee.py` + WebCrypto `app.js` + `MKE1` Relay Routing):**
+  - Ephemeral **ECDH P-256 + Room-PIN-bound HKDF-SHA256 + directional AES-256-GCM** negotiated in **0 extra RTTs** inside `sync_display_profile` / `display_profile_matched`, with 64-packet sliding anti-replay windows, Short Authentication String (`SAS: XXXX-XXXX`) displayed in `#transportBadge`, `MKE1` encrypted binary frames/audio/inputs (preserving 6-byte unencrypted routing flags for Relay audio/keyframe fast-paths without exposing plaintext), `e2ee_msg` encrypted JSON envelopes (`unlock_workstation`, `terminal_input`/`output`, `clipboard_sync`, `key_down`/`text_input`, file chunks), and HMAC-SHA256 WebRTC SDP DTLS fingerprint authentication.
+  - Added `cryptography>=41.0.0` to `requirements.txt` & `host_agent/requirements.txt` and `host_agent.e2ee` / `e2ee` hidden imports in `scripts/build.py`.
+- **P2 — Defense-in-Depth (`relay-server/server.js`):**
+  - Added `Content-Security-Policy` header in `buildSecurityHeaders()`, tightened CORS via `resolveCorsOrigin()` / `isTrustedOrigin()`, and enforced WebSocket `Origin` validation to block cross-site WebSocket hijacking (CSWSH).
+- **Verification (101/101 PASS, Exit Code 0):**
+  - Cross-language real Python `E2EESession` <-> Node.js `crypto.webcrypto.subtle` E2EE interop + tamper/replay/SDP-MITM/TLS/Auto-Updater test (`test_mitm_hardening_and_e2ee_python_webcrypto_interop`).
+  - `test_all_options_parity`, `test_realtime_streaming_perf`, `test_zero_bufferbloat_flow_control`, `test_deployment_manager`, `test_i18n` (**63/63 PASS**), `test_download_endpoints` (**13/13 PASS**, real `cmd.exe` E2E), `test_crisp_smooth_pipeline` (**9/9 PASS**), `test_security_penetration` (**6/6 PASS**), `test_turso_relay` (**4/4 PASS**), `test_multi_client_sessions` + `test_connection_stability` (**4/4 PASS**), `test_integration_relay` (**2/2 PASS**).
+  - Post-bump `v1.14.0`: rebuilt `relay-server/agent-package.zip` (with `e2ee.py`), verified `46/46 PASS (2.450s, Exit Code 0)`.
+- **Release:** Bumped to `v1.14.0`, tagged `v1.14.0`, pushed `origin main` and `origin v1.14.0` with `[build] [release]`.

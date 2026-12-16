@@ -582,7 +582,7 @@ class TestAllOptionsParity(unittest.TestCase):
         pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
 
         self.assertIn("asyncio.Queue(maxsize=32)", host_src)
-        self.assertIn("mgr.send_frame_to_peers(bytes(msg), reliable=True)", host_src)
+        self.assertIn("mgr.send_frame_to_peers(audio_wire, reliable=True)", host_src)
         self.assertIn("client.ws.bufferedAmount < 2 * 1024 * 1024", server_src)
         self.assertIn("this.targetPrimeFrames", web_app)
         self.assertIn("this.underrunBoostMs", web_app)
@@ -801,7 +801,7 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("let postReconnectGraceUntil = 0;", web_app)
         self.assertIn("if (msg.host_reconnected)", web_app)
         self.assertIn("payload.preferred_preset = qualitySelector.value;", web_app)
-        self.assertIn("if (isReconnSync && isAudioStreaming)", web_app)
+        self.assertIn("(isReconnSync && isAudioStreaming)", web_app)
         self.assertIn("startPingLoop(850);", web_app)
         self.assertIn("if (inReconnectGrace && rtt > 350)", web_app)
         self.assertEqual(web_app, pub_app)
@@ -905,6 +905,326 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("const isSuper = DB.isSuperuser(session);", server_src)
         self.assertIn("is_superuser: isSuper", server_src)
         self.assertIn("const isSuperuserView =", web_app)
+        self.assertEqual(web_app, pub_app)
+
+    def test_per_user_device_pair_settings_isolation_and_persistence(self):
+        """Verifies settings are remembered independently per (User, Device) pair (e.g. User A <-> B vs User A <-> C,
+        and User A <-> B vs User D <-> B) with zero cross-device or cross-user leakage."""
+        import json
+        import os
+        import subprocess
+        import tempfile
+
+        script = r"""
+        const DB = require('./relay-server/db');
+        (async () => {
+          await DB.init({ dbPath: process.env.DB_PATH });
+          const userA = await DB.registerUser('user_a_pair', 'PassAlpha123!', 'a@example.com');
+          const userD = await DB.registerUser('user_d_pair', 'PassDelta123!', 'd@example.com');
+
+          // User A adjusts Machine B
+          await DB.saveUserDeviceSettings(userA.id, {
+            roomId: 'RD-HOST-B',
+            machineId: 'mach-B-guid',
+            settings: {
+              qualityPreset: 'native_1to1',
+              hasManualQuality: true,
+              fpsLimit: 60,
+              hasExplicitFps: true,
+              streamMode: 'continuous_cfr',
+              colorFilter: 'crisp_text',
+              fitMode: false,
+              monitorId: 2,
+              audioEnabled: true
+            }
+          });
+
+          // User A adjusts Machine C differently
+          await DB.saveUserDeviceSettings(userA.id, {
+            roomId: 'RD-HOST-C',
+            machineId: 'mach-C-guid',
+            settings: {
+              qualityPreset: 'eco',
+              hasManualQuality: true,
+              fpsLimit: 30,
+              hasExplicitFps: true,
+              streamMode: 'low_latency_drop',
+              colorFilter: 'night_shield',
+              fitMode: true,
+              audioEnabled: false
+            }
+          });
+
+          // Partial patch update on (A, B) preserves untouched fields
+          await DB.saveUserDeviceSettings(userA.id, {
+            roomId: 'RD-HOST-B',
+            machineId: 'mach-B-guid',
+            settings: { autoLockOnDisconnect: true }
+          });
+
+          const aOnB = await DB.getUserDeviceSettings(userA.id, { roomId: 'RD-NEW-ROTATED', machineId: 'mach-B-guid' });
+          const aOnC = await DB.getUserDeviceSettings(userA.id, { roomId: 'RD-HOST-C', machineId: 'mach-C-guid' });
+          const dOnB = await DB.getUserDeviceSettings(userD.id, { roomId: 'RD-HOST-B', machineId: 'mach-B-guid' });
+
+          console.log(JSON.stringify({
+            aOnB: aOnB ? aOnB.settings : null,
+            aOnC: aOnC ? aOnC.settings : null,
+            dOnB: dOnB ? dOnB.settings : null
+          }));
+          await DB.close();
+        })().catch(e => { console.error(e); process.exit(1); });
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db_path = os.path.join(td, "test_pair_settings.db")
+            env = dict(os.environ)
+            env["NODE_ENV"] = "test"
+            env["DB_PATH"] = db_path
+            proc = subprocess.run(
+                ["node", "-e", script],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node pair settings test failed:\n{proc.stderr}\n{proc.stdout}")
+            json_line = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")][-1]
+            res = json.loads(json_line)
+
+            self.assertEqual(res["aOnB"]["qualityPreset"], "native_1to1")
+            self.assertEqual(res["aOnB"]["fpsLimit"], 60)
+            self.assertEqual(res["aOnB"]["streamMode"], "continuous_cfr")
+            self.assertEqual(res["aOnB"]["colorFilter"], "crisp_text")
+            self.assertFalse(res["aOnB"]["fitMode"])
+            self.assertEqual(res["aOnB"]["monitorId"], 2)
+            self.assertTrue(res["aOnB"]["audioEnabled"])
+            self.assertTrue(res["aOnB"]["autoLockOnDisconnect"])
+
+            self.assertEqual(res["aOnC"]["qualityPreset"], "eco")
+            self.assertEqual(res["aOnC"]["fpsLimit"], 30)
+            self.assertEqual(res["aOnC"]["streamMode"], "low_latency_drop")
+            self.assertTrue(res["aOnC"]["fitMode"])
+            self.assertFalse(res["aOnC"]["audioEnabled"])
+
+            self.assertIsNone(res["dOnB"], "User D must NOT inherit User A's settings for Machine B")
+
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        self.assertIn("fetchPairSettingsForDevice", web_app)
+        self.assertIn("saveActivePairSettingsPatch", web_app)
+        self.assertIn("resetPerDeviceSessionState", web_app)
+        self.assertIn("/api/user/device-settings", server_src)
+        self.assertEqual(web_app, pub_app)
+
+    def test_mitm_hardening_and_e2ee_python_webcrypto_interop(self):
+        """Verifies full P0 + P1 + P2 MITM defense & Zero-Knowledge E2EE cross-language interop:
+        1. Real Python host_agent.e2ee.E2EESession <-> Node.js WebCrypto SubtleCrypto ECDH P-256 + PIN-bound HKDF + AES-256-GCM.
+        2. Tamper detection (1-bit flip rejected), replay rejection (duplicate seq rejected), wrong-PIN MITM failure,
+           and WebRTC SDP DTLS fingerprint HMAC binding.
+        3. P0: No automatic CERT_NONE SSL downgrade, strict TLS >= 1.2, Auto-Updater trusted HTTPS whitelist + SHA-256 check,
+           and zero &pin= query leaks in popout URLs.
+        4. P2: Content-Security-Policy, CORS origin validation, and WebSocket CSWSH origin guard."""
+        import base64
+        import hashlib
+        import json
+        import os
+        import ssl
+        import subprocess
+        import tempfile
+        from host_agent.e2ee import E2EESession, FLAG_KEYFRAME, FLAG_AUDIO, FLAG_INPUT
+        from host_agent.host_service import create_relay_ssl_context
+        from host_agent.auto_updater import is_trusted_update_url, verify_binary_integrity
+
+        # --- 1. Real Node.js WebCrypto Client <-> Python Host E2EE Interop ---
+        # Step A: Node WebCrypto generates ephemeral ECDH P-256 keypair + 16-byte salt
+        gen_script = r"""
+        const { webcrypto } = require('crypto');
+        (async () => {
+          const kp = await webcrypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+          const pubRaw = Buffer.from(await webcrypto.subtle.exportKey('raw', kp.publicKey));
+          const privJwk = await webcrypto.subtle.exportKey('jwk', kp.privateKey);
+          const salt = Buffer.alloc(16);
+          webcrypto.getRandomValues(salt);
+          console.log(JSON.stringify({
+            pubB64: pubRaw.toString('base64'),
+            saltB64: salt.toString('base64'),
+            privJwk
+          }));
+        })();
+        """
+        p1 = subprocess.run(["node", "-e", gen_script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(p1.returncode, 0, p1.stderr)
+        client_hs = json.loads(p1.stdout.strip().splitlines()[-1])
+
+        # Step B: Python Host negotiates E2EESession, encrypts binary MKE1 frame + JSON e2ee_msg + signs WebRTC SDP
+        room_id = "RD-E2EE-99"
+        pin = "84920173"
+        host_sess = E2EESession.negotiate_from_client(
+            client_pub_b64=client_hs["pubB64"],
+            client_salt_b64=client_hs["saltB64"],
+            room_id=room_id,
+            pin=pin,
+        )
+        sample_frame = b"MKV1\x01\x01\x07\x80\x04\x38\x00\x00\x00\x01" + b"SECRET_H264_IDR_PIXELS_1234567890"
+        enc_frame = host_sess.encrypt_binary(sample_frame, flags=FLAG_KEYFRAME)
+        self.assertEqual(enc_frame[:4], b"MKE1")
+        self.assertNotIn(b"SECRET_H264_IDR_PIXELS", enc_frame, "Ciphertext must never leak plaintext")
+
+        sample_json = {"type": "terminal_output", "data": "CONFIDENTIAL_SHELL_OUTPUT"}
+        enc_json = host_sess.encrypt_json(sample_json)
+        self.assertEqual(enc_json["type"], "e2ee_msg")
+        self.assertNotIn("CONFIDENTIAL_SHELL_OUTPUT", json.dumps(enc_json))
+
+        sample_sdp = "v=0\r\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:11:22:33:44:55:66:77:88:99:00\r\n"
+        host_fp_tag = host_sess.sign_sdp_fingerprint(sample_sdp, direction="h2c")
+
+        # Step C: Node WebCrypto derives exact same keys, decrypts Host frame & JSON, verifies SAS & SDP HMAC,
+        # and encrypts Client -> Host MKE1 binary input + unlock_workstation JSON back to Python!
+        verify_script = r"""
+        const { webcrypto } = require('crypto');
+        const inp = JSON.parse(process.env.E2EE_IN);
+        (async () => {
+          const privKey = await webcrypto.subtle.importKey('jwk', inp.privJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+          const hostPub = await webcrypto.subtle.importKey('raw', Buffer.from(inp.hostPubB64, 'base64'), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+          const shared = new Uint8Array(await webcrypto.subtle.deriveBits({ name: 'ECDH', public: hostPub }, privKey, 256));
+          const enc = new TextEncoder();
+          const pinDigest = new Uint8Array(await webcrypto.subtle.digest('SHA-256', enc.encode(`meikova-e2ee-pin-v1:${inp.roomId}:${inp.pin}`)));
+          const ikm = new Uint8Array(shared.length + pinDigest.length);
+          ikm.set(shared, 0); ikm.set(pinDigest, shared.length);
+          const hostSalt = Buffer.from(inp.hostSaltB64, 'base64');
+          const clientSalt = Buffer.from(inp.clientSaltB64, 'base64');
+          const salt = Buffer.concat([hostSalt, clientSalt]);
+          const hkdf = await webcrypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+          const der = async (info, len) => new Uint8Array(await webcrypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode(info) }, hkdf, len * 8));
+          const h2cRaw = await der('meikova-e2ee-v1-h2c', 32);
+          const c2hRaw = await der('meikova-e2ee-v1-c2h', 32);
+          const sasRaw = await der('meikova-e2ee-v1-sas', 4);
+          const sasHex = Buffer.from(sasRaw).toString('hex').toUpperCase();
+          const sas = `${sasHex.slice(0, 4)}-${sasHex.slice(4, 8)}`;
+
+          const kH2C = await webcrypto.subtle.importKey('raw', h2cRaw, { name: 'AES-GCM' }, false, ['decrypt']);
+          const kC2H = await webcrypto.subtle.importKey('raw', c2hRaw, { name: 'AES-GCM' }, false, ['encrypt']);
+          const hmacH2C = await webcrypto.subtle.importKey('raw', h2cRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+          const hmacC2H = await webcrypto.subtle.importKey('raw', c2hRaw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+
+          // Decrypt MKE1 frame from Python Host
+          const encFrame = Buffer.from(inp.encFrameB64, 'base64');
+          const hdr = encFrame.subarray(0, 16);
+          const nonceH = Buffer.concat([Buffer.from('H2C\0', 'ascii'), hdr.subarray(8, 16)]);
+          const decFrame = Buffer.from(await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: nonceH, additionalData: hdr }, kH2C, encFrame.subarray(16)));
+
+          // Decrypt e2ee_msg JSON from Python Host
+          const jSeq = inp.encJson.seq;
+          const nonceJ = Buffer.alloc(12); nonceJ.write('H2C\0', 0, 'ascii'); nonceJ.writeBigUInt64BE(BigInt(jSeq), 4);
+          const decJson = JSON.parse(Buffer.from(await webcrypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: nonceJ, additionalData: enc.encode(`meikova-e2ee-json-v1:${jSeq}`) },
+            kH2C,
+            Buffer.from(inp.encJson.ct, 'base64')
+          )).toString('utf8'));
+
+          // Verify Host SDP HMAC
+          const fpMatch = inp.sdp.match(/^a=fingerprint:(\S+\s+\S+)/im)[1].trim().toLowerCase();
+          const expectedFpTag = Buffer.from(await webcrypto.subtle.sign('HMAC', hmacH2C, enc.encode(`meikova-webrtc-fp-v1:${fpMatch}`))).toString('hex');
+
+          // Encrypt Client -> Host MKE1 binary input & unlock_workstation JSON
+          const cHdr = Buffer.alloc(16);
+          cHdr.write('MKE1', 0, 'ascii'); cHdr.writeUInt16BE(0x08, 4); cHdr.writeUInt16BE(1, 6); cHdr.writeBigUInt64BE(1n, 8);
+          const nonceCB = Buffer.concat([Buffer.from('C2H\0', 'ascii'), cHdr.subarray(8, 16)]);
+          const plainInput = Buffer.from('MKI1\x01\x00\x7f\xff\x7f\xff\x00\x00\x00\x00', 'binary');
+          const ctCB = Buffer.from(await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv: nonceCB, additionalData: cHdr }, kC2H, plainInput));
+          const cMke1 = Buffer.concat([cHdr, ctCB]);
+
+          const nonceCJ = Buffer.alloc(12); nonceCJ.write('C2H\0', 0, 'ascii'); nonceCJ.writeBigUInt64BE(2n, 4);
+          const ctCJ = Buffer.from(await webcrypto.subtle.encrypt(
+            { name: 'AES-GCM', iv: nonceCJ, additionalData: enc.encode('meikova-e2ee-json-v1:2') },
+            kC2H,
+            enc.encode(JSON.stringify({ type: 'unlock_workstation', password: 'MyWinPassword!' }))
+          ));
+          const clientFpTag = Buffer.from(await webcrypto.subtle.sign('HMAC', hmacC2H, enc.encode(`meikova-webrtc-fp-v1:${fpMatch}`))).toString('hex');
+
+          console.log(JSON.stringify({
+            sas,
+            decFrameB64: decFrame.toString('base64'),
+            decJson,
+            fpMatches: expectedFpTag === inp.hostFpTag,
+            cMke1B64: cMke1.toString('base64'),
+            cJsonEnv: { type: 'e2ee_msg', seq: 2, ct: ctCJ.toString('base64') },
+            clientFpTag
+          }));
+        })();
+        """
+        env_v = dict(os.environ)
+        env_v["E2EE_IN"] = json.dumps({
+            "privJwk": client_hs["privJwk"],
+            "hostPubB64": host_sess.host_pub_b64,
+            "hostSaltB64": host_sess.host_salt_b64,
+            "clientSaltB64": client_hs["saltB64"],
+            "roomId": room_id,
+            "pin": pin,
+            "encFrameB64": base64.b64encode(enc_frame).decode("ascii"),
+            "encJson": enc_json,
+            "sdp": sample_sdp,
+            "hostFpTag": host_fp_tag,
+        })
+        p2 = subprocess.run(["node", "-e", verify_script], env=env_v, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        vres = json.loads(p2.stdout.strip().splitlines()[-1])
+
+        self.assertEqual(vres["sas"], host_sess.sas_code, "SAS must match identically between Python Host and Browser WebCrypto")
+        self.assertEqual(base64.b64decode(vres["decFrameB64"]), sample_frame)
+        self.assertEqual(vres["decJson"], sample_json)
+        self.assertTrue(vres["fpMatches"], "WebRTC DTLS fingerprint HMAC must match")
+
+        # Step D: Python Host decrypts Client -> Host MKE1 & e2ee_msg, rejects replay & tamper, verifies SDP HMAC
+        c_mke1_bytes = base64.b64decode(vres["cMke1B64"])
+        dec_input = host_sess.decrypt_binary(c_mke1_bytes)
+        self.assertTrue(dec_input.startswith(b"MKI1"))
+        with self.assertRaises(ValueError):
+            host_sess.decrypt_binary(c_mke1_bytes)  # Replay attack must be rejected!
+        tampered = bytearray(c_mke1_bytes)
+        tampered[-1] ^= 0xFF
+        with self.assertRaises(Exception):
+            host_sess.decrypt_binary(bytes(tampered))  # 1-bit tamper must fail GCM tag!
+
+        dec_unlock = host_sess.decrypt_json(vres["cJsonEnv"])
+        self.assertEqual(dec_unlock, {"type": "unlock_workstation", "password": "MyWinPassword!"})
+        with self.assertRaises(ValueError):
+            host_sess.decrypt_json(vres["cJsonEnv"])  # Replay JSON must be rejected!
+        self.assertTrue(host_sess.verify_sdp_fingerprint(sample_sdp, vres["clientFpTag"], direction="c2h"))
+        self.assertFalse(host_sess.verify_sdp_fingerprint(sample_sdp.replace("AA:BB", "FF:00"), vres["clientFpTag"], direction="c2h"))
+
+        # --- 2. P0: Strict TLS (No Auto CERT_NONE) & Auto-Updater Whitelist + SHA-256 ---
+        ctx = create_relay_ssl_context(allow_insecure=False)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertTrue(is_trusted_update_url("https://github.com/Meikova/meikova-relay/releases/latest/download/MeikovaRelayHost.exe"))
+        self.assertTrue(is_trusted_update_url("https://meikova-relay.onrender.com/api/download/MeikovaRelayHost.exe", relay_url="wss://meikova-relay.onrender.com"))
+        self.assertFalse(is_trusted_update_url("http://github.com/Meikova/meikova-relay/releases/latest/download/MeikovaRelayHost.exe"))
+        self.assertFalse(is_trusted_update_url("https://evil-attacker.example.com/MeikovaRelayHost.exe", relay_url="wss://meikova-relay.onrender.com"))
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "MeikovaRelayHost.exe"
+            payload_bin = b"MZ" + (b"\x00" * (3_000_010))
+            fake_bin.write_bytes(payload_bin)
+            good_sha = hashlib.sha256(payload_bin).hexdigest()
+            self.assertTrue(verify_binary_integrity(fake_bin, expected_sha256=good_sha))
+            self.assertFalse(verify_binary_integrity(fake_bin, expected_sha256="0" * 64))
+
+        # --- 3. P0/P2 Structural Parity: Zero Auto-Insecure-SSL, Zero &pin= URL Leaks, CSP & Origin Guard ---
+        host_src = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+
+        self.assertNotIn("self._allow_insecure_ssl = True", host_src, "Must NEVER auto-enable insecure SSL on MITM error")
+        self.assertIn("Refusing automatic insecure SSL downgrade to prevent MITM", host_src)
+        self.assertIn("Content-Security-Policy", server_src)
+        self.assertIn("function isTrustedOrigin(", server_src)
+        self.assertIn("Untrusted WebSocket origin", server_src)
+        self.assertIn("const isE2eeMke1 =", server_src)
+        self.assertNotIn("`&pin=${encodeURIComponent(", web_app, "PIN must be passed via #pin= fragment, never query string")
+        self.assertIn("#pin=${encodeURIComponent(", web_app)
         self.assertEqual(web_app, pub_app)
 
 

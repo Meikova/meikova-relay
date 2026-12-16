@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.13.12';
+let APP_VERSION = '1.14.0';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -161,12 +161,48 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function getConfiguredAllowedOrigins() {
+  const raw = String(process.env.ALLOWED_ORIGINS || '').trim();
+  if (!raw) return [];
+  return raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+}
+
+function isTrustedOrigin(originHeader, reqHostHeader) {
+  if (!originHeader) return true; // Non-browser native clients (Host Agent, Desktop shell, curl)
+  const rawOrigin = String(originHeader).trim();
+  if (!rawOrigin || rawOrigin === 'null' || rawOrigin.startsWith('file://')) return true;
+  let parsed;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch (_) {
+    return false;
+  }
+  const origHost = (parsed.host || '').toLowerCase();
+  const origHostname = (parsed.hostname || '').toLowerCase();
+  const reqHost = String(reqHostHeader || '').trim().toLowerCase();
+  if (reqHost && origHost === reqHost) return true;
+  if (isLoopbackIp(origHostname) || origHostname.startsWith('192.168.') || origHostname.startsWith('10.') || origHostname.startsWith('100.')) {
+    return true;
+  }
+  const allowed = getConfiguredAllowedOrigins();
+  if (allowed.includes(rawOrigin.toLowerCase()) || allowed.includes(origHost)) return true;
+  return false;
+}
+
+function resolveCorsOrigin(req) {
+  const origin = req && req.headers ? req.headers.origin : null;
+  if (!origin) return '*';
+  const reqHost = req && req.headers ? (req.headers['x-forwarded-host'] || req.headers.host || '') : '';
+  return isTrustedOrigin(origin, reqHost) ? origin : 'null';
+}
+
 function buildSecurityHeaders(req) {
   const headers = {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'SAMEORIGIN',
     'Referrer-Policy': 'strict-origin-when-cross-origin',
-    'X-XSS-Protection': '1; mode=block'
+    'X-XSS-Protection': '1; mode=block',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; media-src 'self' blob: mediastream:; worker-src 'self' blob:; connect-src 'self' ws: wss: https:; frame-src 'self' https://accounts.google.com; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
   };
   if (req && req.headers && String(req.headers['x-forwarded-proto'] || '').toLowerCase() === 'https') {
     headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains; preload';
@@ -413,10 +449,12 @@ function parseBody(req, maxBytes = 1024 * 1024) {
 
 function jsonResponse(res, status, data, isHead = false, extraHeaders = null) {
   const body = JSON.stringify(data);
+  const corsOrigin = resolveCorsOrigin(res.req);
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': corsOrigin,
+    'Vary': 'Origin',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Machine-Id',
     ...buildSecurityHeaders(res.req),
     ...(extraHeaders || {})
@@ -434,7 +472,8 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Origin': resolveCorsOrigin(req),
+      'Vary': 'Origin',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Machine-Id',
       ...buildSecurityHeaders(req)
@@ -1473,6 +1512,46 @@ const server = http.createServer(async (req, res) => {
       return jsonResponse(res, 200, { success: true, is_superuser: isSuper, devices });
     }
 
+    // 4.02 Per-(User, Device) Remembered Remote Session Settings
+    if (pathname === '/api/user/device-settings' && req.method === 'GET') {
+      if (!session) {
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu đăng nhập' });
+      }
+      const roomId = (url.searchParams.get('roomId') || url.searchParams.get('room_id') || '').trim() || null;
+      const machineId = (url.searchParams.get('machineId') || url.searchParams.get('machine_id') || '').trim() || null;
+      if (!roomId && !machineId) {
+        return jsonResponse(res, 400, { success: false, code: 'VALIDATION_FAILED', message: 'Thiếu roomId hoặc machineId' });
+      }
+      const record = await DB.getUserDeviceSettings(session.id, { roomId, machineId });
+      return jsonResponse(res, 200, {
+        success: true,
+        found: Boolean(record),
+        device_key: record ? record.device_key : (machineId || roomId),
+        settings: record ? record.settings : {},
+        updated_at: record ? record.updated_at : 0
+      });
+    }
+
+    if (pathname === '/api/user/device-settings' && (req.method === 'PUT' || req.method === 'POST')) {
+      if (!session) {
+        return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu đăng nhập' });
+      }
+      const body = await parseBody(req);
+      const roomId = String(body.roomId || body.room_id || '').trim() || null;
+      const machineId = String(body.machineId || body.machine_id || '').trim() || null;
+      const settings = (body.settings && typeof body.settings === 'object') ? body.settings : body;
+      if (!roomId && !machineId) {
+        return jsonResponse(res, 400, { success: false, code: 'VALIDATION_FAILED', message: 'Thiếu roomId hoặc machineId' });
+      }
+      const saved = await DB.saveUserDeviceSettings(session.id, { roomId, machineId, settings });
+      return jsonResponse(res, 200, {
+        success: Boolean(saved),
+        device_key: saved ? saved.device_key : (machineId || roomId),
+        settings: saved ? saved.settings : {},
+        updated_at: saved ? saved.updated_at : Date.now()
+      });
+    }
+
     // 4.05 Devices: Update Group, Tags, Display Name, Notes & Metadata
     if ((pathname === '/api/devices/meta' || (pathname.startsWith('/api/devices/') && pathname.endsWith('/meta'))) && (req.method === 'POST' || req.method === 'PUT')) {
       if (!session) {
@@ -2153,6 +2232,7 @@ echo [3/4] Ghi cau hinh lien ket (28 tham so chuan)...
 set "CONF_ROOM=${cfg.room_id}"
 if "%CONF_ROOM%"=="" set "CONF_ROOM=RD-%RANDOM%"
 set "CONF_PIN=${cfg.pin}"
+if "%CONF_PIN%"=="" for /f "usebackq delims=" %%P in (\`powershell -NoProfile -Command "$b=New-Object byte[] 4;[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b);$v=[BitConverter]::ToUInt32($b,0);[int64]($v-[Math]::Floor($v/90000000)*90000000+10000000)"\`) do set "CONF_PIN=%%P"
 if "%CONF_PIN%"=="" set "CONF_PIN=%RANDOM%%RANDOM%"
 set "CONF_NAME=${cfg.device_name}"
 if "%CONF_NAME%"=="" set "CONF_NAME=%COMPUTERNAME%"
@@ -3132,6 +3212,15 @@ wss.on('connection', (ws, req) => {
     try { ws._socket.setNoDelay(true); } catch (_) { }
   }
 
+  // Block cross-site WebSocket hijacking (CSWSH) from untrusted third-party browser origins
+  const wsOrigin = req && req.headers ? req.headers.origin : null;
+  const wsReqHost = req && req.headers ? (req.headers['x-forwarded-host'] || req.headers.host || '') : '';
+  if (wsOrigin && !isTrustedOrigin(wsOrigin, wsReqHost)) {
+    console.warn(`[SecurityShield] Rejecting untrusted WebSocket Origin: ${wsOrigin} (host=${wsReqHost})`);
+    try { ws.close(1008, 'Untrusted WebSocket origin'); } catch (_) { }
+    return;
+  }
+
   let role = null;
   let currentRoomId = null;
 
@@ -3183,11 +3272,12 @@ wss.on('connection', (ws, req) => {
       if (!currentRoomId || !role) {
         return;
       }
-      // Rate-limit client binary moves while never silently corrupting authenticated Host video GOP or Client button-up/down MKI1 packets
+      // Rate-limit client binary moves while never silently corrupting authenticated Host video GOP or Client button-up/down MKI1/MKE1 packets
       if (role === 'client') {
         const msgLenChk = message ? (message.byteLength || message.length || 0) : 0;
         const isCriticalMki1 = msgLenChk >= 5 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x49 && message[3] === 0x31 && message[4] !== 1;
-        if (!isCriticalMki1 && !securityShield.consumeRealtimeToken(ws, 1)) {
+        const isE2eeInput = msgLenChk >= 32 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x45 && message[3] === 0x31 && ((message[5] & 0x08) !== 0);
+        if (!isCriticalMki1 && !isE2eeInput && !securityShield.consumeRealtimeToken(ws, 1)) {
           return;
         }
       }
@@ -3199,11 +3289,13 @@ wss.on('connection', (ws, req) => {
           const nowMs = Date.now();
           for (const client of room.clients.values()) {
             if (client.ws.readyState === WebSocket.OPEN) {
-              // Zero-Replay WAN/Cloudflare Tunnel & LAN Latest-Frame Slot:
+              // Zero-Replay WAN/Cloudflare Tunnel & LAN Latest-Frame Slot (supports Zero-Knowledge MKE1 E2EE routing flags):
               const msgLen = message ? (message.byteLength || message.length || 0) : 0;
               const isMkr0 = msgLen === 4 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x52 && message[3] === 0x30;
-              const isAudioMka1 = msgLen >= 8 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x41 && message[3] === 0x31;
-              const isDeltaFrame = msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31;
+              const isE2eeMke1 = msgLen >= 32 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x45 && message[3] === 0x31;
+              const e2eeFlags = isE2eeMke1 ? ((message[4] << 8) | message[5]) : 0;
+              const isAudioMka1 = (msgLen >= 8 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x41 && message[3] === 0x31) || (isE2eeMke1 && (e2eeFlags & 0x02) !== 0);
+              const isDeltaFrame = (msgLen >= 10 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x44 && message[3] === 0x31) || (isE2eeMke1 && (e2eeFlags & 0x04) !== 0 && (e2eeFlags & 0x01) === 0);
               const isVideoDeltaFrame = msgLen >= 14 && message[0] === 0x4D && message[1] === 0x4B && message[2] === 0x56 && message[3] === 0x31 && ((message[5] & 0x01) === 0);
 
               // Dedicated fast-path for MKA1 Opus audio packets (~240B/20ms): never overwrite queued video IDR
@@ -3398,7 +3490,8 @@ wss.on('connection', (ws, req) => {
       type === 'file_upload_chunk' ||
       type === 'file_upload_progress' ||
       type === 'file_download_chunk' ||
-      type === 'tunnel_data'
+      type === 'tunnel_data' ||
+      type === 'e2ee_msg'
     );
 
     if (!isExemptControl) {

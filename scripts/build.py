@@ -17,7 +17,7 @@ import argparse
 import subprocess
 from pathlib import Path
 
-VERSION = "1.13.12"
+VERSION = "1.14.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
@@ -416,6 +416,8 @@ def run_pyinstaller(target_os: str, dist_dir: Path) -> Path:
         "--hidden-import", "aioice",
         "--hidden-import", "pylibsrtp",
         "--hidden-import", "cryptography",
+        "--hidden-import", "host_agent.e2ee",
+        "--hidden-import", "e2ee",
         "--hidden-import", "OpenSSL",
         "--hidden-import", "dns",
         "--hidden-import", "ifaddr",

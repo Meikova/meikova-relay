@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.12"
+APP_VERSION = "1.14.0"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -257,19 +257,37 @@ def configure_system_proxies(explicit_proxy: Optional[str] = None) -> Optional[s
         return None
 
 def create_relay_ssl_context(allow_insecure: bool = False):
-    """Creates SSL context trusting Windows CA store with automatic fallback for corporate MITM proxies."""
+    """Creates strict TLS >= 1.2 SSL context trusting OS & Windows enterprise Root CA stores.
+    Never silently disables certificate verification on MITM errors unless explicitly opted-in."""
     if allow_insecure:
+        logger.warning("[SECURITY] Explicit allow_insecure_ssl=True enabled — TLS certificate verification disabled!")
         ctx = ssl._create_unverified_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
 
     ctx = ssl.create_default_context()
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except Exception:
+        pass
     if sys.platform == "win32":
         try:
             ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
         except Exception:
             pass
+        # Also import legitimate IT-installed enterprise proxy Root/Intermediate CAs from Windows store
+        # so corporate firewalls work WITH full CERT_REQUIRED + hostname verification (zero MITM downgrade!)
+        for store_name in ("ROOT", "CA"):
+            try:
+                for cert_bytes, encoding_type, trust in ssl.enum_certificates(store_name):
+                    if encoding_type == "x509_asn" and (trust is True or (isinstance(trust, set) and "1.3.6.1.5.5.7.3.1" in trust)):
+                        try:
+                            ctx.load_verify_locations(cadata=cert_bytes)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
     return ctx
 
 # Ensure package is resolvable whether run as module or standalone directory
@@ -324,6 +342,30 @@ except ModuleNotFoundError:
         def elevate_and_execute(args_str: str) -> bool: return False
         def get_deployment_status() -> dict: return {}
         def manage_windows_service(action: str = "install"): return False, "Unsupported"
+
+try:
+    from host_agent.e2ee import (
+        E2EESession,
+        CRYPTO_AVAILABLE as E2EE_CRYPTO_AVAILABLE,
+        MKE1_MAGIC,
+        FLAG_AUDIO as E2EE_FLAG_AUDIO,
+        E2EE_SENSITIVE_H2C_TYPES,
+    )
+except ImportError:
+    try:
+        from e2ee import (
+            E2EESession,
+            CRYPTO_AVAILABLE as E2EE_CRYPTO_AVAILABLE,
+            MKE1_MAGIC,
+            FLAG_AUDIO as E2EE_FLAG_AUDIO,
+            E2EE_SENSITIVE_H2C_TYPES,
+        )
+    except ImportError:
+        E2EESession = None
+        E2EE_CRYPTO_AVAILABLE = False
+        MKE1_MAGIC = b"MKE1"
+        E2EE_FLAG_AUDIO = 0x02
+        E2EE_SENSITIVE_H2C_TYPES = frozenset()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -539,6 +581,13 @@ class HostService:
         self.webrtc_manager: Optional[Any] = None
         self._webrtc_tasks = set()
         self.curtain_active_sessions = set()
+        self._e2ee_session: Optional[Any] = None
+        self._active_client_count: int = 0
+        # Only disable TLS verification when explicitly opted-in by admin (never auto-downgrade on MITM error!)
+        self._allow_insecure_ssl = bool(
+            (host_config or {}).get("allow_insecure_ssl", False)
+            or os.environ.get("MEIKOVA_ALLOW_INSECURE_SSL") == "1"
+        )
 
     @staticmethod
     def _normalize_stream_mode(mode: Any) -> str:
@@ -886,10 +935,20 @@ class HostService:
             except Exception:
                 pass
 
+    def _encode_outbound_json(self, obj: Dict[str, Any]) -> str:
+        """Encrypts sensitive Host -> Client JSON payloads in e2ee_msg when E2EE is active."""
+        e2ee = getattr(self, "_e2ee_session", None)
+        if e2ee is not None and isinstance(obj, dict) and obj.get("type") in E2EE_SENSITIVE_H2C_TYPES:
+            try:
+                return json.dumps(e2ee.encrypt_json(obj), separators=(",", ":"))
+            except Exception as e:
+                logger.warning(f"[E2EE] Outbound JSON encryption error: {e}")
+        return json.dumps(obj)
+
     def _on_local_clipboard_change(self, text: str):
         if self.ws and self.has_active_client and self.loop and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self.ws.send(json.dumps({
+                self.ws.send(self._encode_outbound_json({
                     "type": "clipboard_sync",
                     "text": text
                 })),
@@ -899,7 +958,7 @@ class HostService:
     def _on_local_clipboard_image(self, b64_data: str, mime: str):
         if self.ws and self.has_active_client and self.loop and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self.ws.send(json.dumps({
+                self.ws.send(self._encode_outbound_json({
                     "type": "clipboard_sync_image",
                     "data": b64_data,
                     "mime": mime
@@ -934,7 +993,7 @@ class HostService:
     def _on_terminal_output(self, output_text: str):
         if self.ws and self.has_active_client and self.loop and self.loop.is_running():
             asyncio.run_coroutine_threadsafe(
-                self.ws.send(json.dumps({
+                self.ws.send(self._encode_outbound_json({
                     "type": "terminal_output",
                     "data": output_text
                 })),
@@ -1627,6 +1686,11 @@ class HostService:
             async def _send_signal(pkt: Dict[str, Any]):
                 target_ws = getattr(self, "ws", None) or ws
                 if target_ws is not None and not getattr(target_ws, "closed", False):
+                    e2ee = getattr(self, "_e2ee_session", None)
+                    if e2ee is not None and pkt.get("type") == "webrtc_offer" and pkt.get("sdp"):
+                        fp_tag = e2ee.sign_sdp_fingerprint(pkt.get("sdp", ""), direction="h2c")
+                        if fp_tag:
+                            pkt = {**pkt, "e2ee_fp_tag": fp_tag}
                     await target_ws.send(json.dumps(pkt))
 
             async def _on_p2p_ctrl(raw_msg: str):
@@ -1656,8 +1720,19 @@ class HostService:
         return self.webrtc_manager
 
     async def handle_binary_input(self, data: bytes):
-        """Zero-JSON 14-byte MKI1 binary fast input handler (120Hz mouse, wheel, relative pointer-lock & keys)."""
-        if not data or len(data) < MKI1_STRUCT.size or data[:4] != MKI1_MAGIC:
+        """Zero-JSON 14-byte MKI1 binary fast input handler (supports MKE1 AES-256-GCM E2EE unwrap)."""
+        if not data:
+            return
+        if len(data) >= 32 and data[:4] == MKE1_MAGIC:
+            e2ee = getattr(self, "_e2ee_session", None)
+            if e2ee is None:
+                return
+            try:
+                data = e2ee.decrypt_binary(data)
+            except Exception as dec_err:
+                logger.warning(f"[E2EE] Rejected invalid/replayed MKE1 binary input: {dec_err}")
+                return
+        if len(data) < MKI1_STRUCT.size or data[:4] != MKI1_MAGIC:
             return
         _, ev_code, flags_btn, x_u16, y_u16, dx_i16, dy_i16 = MKI1_STRUCT.unpack_from(data, 0)
         mon_rect = self.capture.active_monitor_rect
@@ -1721,15 +1796,23 @@ class HostService:
             pass
 
     async def _deliver_binary_frame(self, ws: Any, frame_bytes: bytes, is_video_pkt: bool = False) -> bool:
-        """Prefers direct WebRTC UDP P2P DataChannel when open; routes ALL MKV1 video frames on one ordered
-        UDP SCTP channel (rtc_media_rel) so keyframes and P-frames NEVER overtake each other or corrupt GOP.
+        """Prefers direct WebRTC UDP P2P DataChannel when open; wraps outbound frames in MKE1 AES-256-GCM
+        when E2EE is active, preserving Relay routing flags without exposing plaintext pixels.
         Returns True if actually sent (P2P or WS), False if dropped on P2P backpressure."""
+        is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
+        wire_bytes = frame_bytes
+        e2ee = getattr(self, "_e2ee_session", None)
+        if e2ee is not None and len(frame_bytes) > 4:
+            try:
+                wire_bytes = e2ee.encrypt_binary(frame_bytes)
+            except Exception as enc_err:
+                logger.warning(f"[E2EE] Binary frame encryption error: {enc_err}")
+                return False
         mgr = getattr(self, "webrtc_manager", None)
         if mgr is not None and mgr.has_ready_media_peer:
-            is_video_kf = bool(is_video_pkt and len(frame_bytes) >= 6 and (frame_bytes[5] & 0x01))
             # All MKV1 H.264/HEVC/VP8 frames require strict sequential GOP order -> always use rtc_media_rel
-            reliable = True if is_video_pkt else (len(frame_bytes) > 44000 or True)
-            if mgr.send_frame_to_peers(frame_bytes, reliable=reliable):
+            reliable = True if is_video_pkt else (len(wire_bytes) > 44000 or True)
+            if mgr.send_frame_to_peers(wire_bytes, reliable=reliable):
                 return True
             # On P2P backpressure for an inter-frame MKV1 P-frame, drop cleanly & request IDR instead of scrambling over TCP WS
             if is_video_pkt and not is_video_kf:
@@ -1738,7 +1821,7 @@ class HostService:
                 elif getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.request_keyframe()
                 return False
-        await ws.send(frame_bytes)
+        await ws.send(wire_bytes)
         return True
 
     async def _stream_screen(self):
@@ -2240,9 +2323,18 @@ class HostService:
                         # Prefer direct WebRTC P2P DataChannel for MKA1 binary Opus packets to avoid
                         # Render/Cloudflare TCP head-of-line blocking behind 2K video keyframes.
                         if isinstance(msg, (bytes, bytearray)):
+                            audio_wire = bytes(msg)
+                            e2ee = getattr(self, "_e2ee_session", None)
+                            if e2ee is not None:
+                                try:
+                                    audio_wire = e2ee.encrypt_binary(audio_wire, flags=E2EE_FLAG_AUDIO)
+                                except Exception:
+                                    continue
                             mgr = getattr(self, "webrtc_manager", None)
-                            if mgr is not None and mgr.send_frame_to_peers(bytes(msg), reliable=True):
+                            if mgr is not None and mgr.send_frame_to_peers(audio_wire, reliable=True):
                                 continue
+                            await ws.send(audio_wire)
+                            continue
                         await ws.send(msg)
                 else:
                     await asyncio.sleep(0.02)
@@ -2292,6 +2384,20 @@ class HostService:
 
                 ev_type = event.get("type")
 
+                # Unwrap authenticated E2EE JSON envelope transparently before dispatching handlers
+                if ev_type == "e2ee_msg":
+                    e2ee = getattr(self, "_e2ee_session", None)
+                    if e2ee is None:
+                        continue
+                    try:
+                        event = e2ee.decrypt_json(event)
+                        if not isinstance(event, dict):
+                            continue
+                        ev_type = event.get("type")
+                    except Exception as dec_err:
+                        logger.warning(f"[E2EE] Rejected tampered/replayed e2ee_msg: {dec_err}")
+                        continue
+
                 if ev_type == "ping":
                     try:
                         await ws.send(json.dumps({"type": "pong", "ts": event.get("ts", time.time())}))
@@ -2320,6 +2426,9 @@ class HostService:
                     sess_id = str(event.get("sessionId") or event.get("session_id") or "").strip()
                     is_reconn = bool(event.get("is_reconnect"))
                     client_cnt = int(event.get("clientCount", 1) or 1)
+                    self._active_client_count = max(1, client_cnt)
+                    # Clear previous E2EE key on new connection (fresh ECDH P-256 keypair will be negotiated in sync_display_profile)
+                    self._e2ee_session = None
                     if client_ip:
                         self._client_is_lan = self._detect_url_is_lan(client_ip) and self._detect_url_is_lan(self.relay_url)
                     # Close any dead/stale WebRTC peers BEFORE streaming (including page reloads where is_reconn=False!)
@@ -2498,6 +2607,8 @@ class HostService:
 
                     if client_count <= 0:
                         self.has_active_client = False
+                        self._active_client_count = 0
+                        self._e2ee_session = None
                         self.capture.delta_enabled = False
                         self.capture.suppress_standard_cursor = False
                         if hasattr(self.capture, "invalidate_delta_reference"):
@@ -3294,6 +3405,10 @@ class HostService:
                         )
                     if hasattr(self.capture, "invalidate_delta_reference"):
                         self.capture.invalidate_delta_reference()
+                    if "stream_mode" in event and event["stream_mode"]:
+                        sm = self._normalize_stream_mode(event["stream_mode"])
+                        self.stream_mode = sm
+                        self.host_config["stream_mode"] = sm
                     if "fps_limit" in event or "uncapped" in event:
                         fl = int(event.get("fps_limit") or 0)
                         is_unc = bool(event.get("uncapped", fl <= 0))
@@ -3309,6 +3424,36 @@ class HostService:
                         preferred_preset=event.get("preferred_preset"),
                         preserve_cwnd=is_reconn_sync,
                     )
+                    # Negotiate Zero-Knowledge E2EE (ECDH P-256 + PIN-bound HKDF-SHA256 + AES-256-GCM) in 0 extra RTTs!
+                    self._e2ee_session = None
+                    client_e2ee_pub = event.get("e2ee_client_pub")
+                    client_e2ee_salt = event.get("e2ee_client_salt")
+                    if (
+                        E2EESession is not None
+                        and E2EE_CRYPTO_AVAILABLE
+                        and bool(caps.get("e2ee_p256_gcm", False))
+                        and isinstance(client_e2ee_pub, str)
+                        and isinstance(client_e2ee_salt, str)
+                        and getattr(self, "_active_client_count", 1) <= 1
+                    ):
+                        try:
+                            e2ee_sess = E2EESession.negotiate_from_client(
+                                client_pub_b64=client_e2ee_pub,
+                                client_salt_b64=client_e2ee_salt,
+                                room_id=self.room_id,
+                                pin=self.pin,
+                            )
+                            self._e2ee_session = e2ee_sess
+                            res_payload["e2ee"] = {
+                                "alg": "ECDH-P256-AES-256-GCM",
+                                "host_pub": e2ee_sess.host_pub_b64,
+                                "host_salt": e2ee_sess.host_salt_b64,
+                                "sas": e2ee_sess.sas_code,
+                            }
+                            logger.info(f"[E2EE] Negotiated Zero-Knowledge AES-256-GCM session (SAS={e2ee_sess.sas_code})")
+                        except Exception as e2ee_err:
+                            logger.warning(f"[E2EE] Negotiation skipped (fallback TLS): {e2ee_err}")
+                            self._e2ee_session = None
                     await ws.send(json.dumps(res_payload))
                     if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
                         sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
@@ -3364,8 +3509,14 @@ class HostService:
                 elif ev_type == "webrtc_answer":
                     mgr = self._ensure_webrtc_manager(ws)
                     if mgr is not None:
+                        e2ee = getattr(self, "_e2ee_session", None)
+                        sdp_str = event.get("sdp", "")
+                        if e2ee is not None and event.get("e2ee_fp_tag"):
+                            if not e2ee.verify_sdp_fingerprint(sdp_str, event.get("e2ee_fp_tag", ""), direction="c2h"):
+                                logger.warning("[SECURITY] Rejected WebRTC answer with mismatched E2EE DTLS fingerprint (possible MITM)!")
+                                continue
                         sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
-                        await mgr.handle_answer(sess_id, event.get("sdp", ""), event.get("sdpType", "answer"))
+                        await mgr.handle_answer(sess_id, sdp_str, event.get("sdpType", "answer"))
                     continue
 
                 elif ev_type == "webrtc_ice":
@@ -3537,7 +3688,7 @@ class HostService:
                     else:
                         success = await asyncio.to_thread(InputInjector.unlock_workstation, password)
                         reason = "OK" if success else "UNLOCK_FAILED"
-                    await ws.send(json.dumps({
+                    await ws.send(self._encode_outbound_json({
                         "type": "unlock_workstation_response",
                         "success": bool(success),
                         "reason": reason,
@@ -4119,6 +4270,16 @@ class HostService:
             self.clipboard.start_listener()
         if getattr(self, "cursor_manager", None) and not getattr(self.cursor_manager, "_running", False):
             self.cursor_manager.start_listener()
+        # Enforce WSS on public WAN relays unless explicitly overridden (prevents cleartext WAN MITM)
+        if (
+            self.relay_url.startswith("ws://")
+            and not self._detect_url_is_lan(self.relay_url)
+            and not bool(self.host_config.get("allow_insecure_ws", False))
+            and os.environ.get("MEIKOVA_TEST_MODE") != "1"
+        ):
+            logger.warning(f"[SECURITY] Upgrading cleartext WAN relay URL '{self.relay_url}' to TLS wss://")
+            self.relay_url = "wss://" + self.relay_url[5:]
+
         parsed_url = urllib.parse.urlparse(self.relay_url)
         origin_scheme = "https" if parsed_url.scheme == "wss" else "http"
         origin_header = f"{origin_scheme}://{parsed_url.netloc}"
@@ -4199,6 +4360,8 @@ class HostService:
                             await asyncio.sleep(5)
                             continue
 
+                        if ack.get("host_secret"):
+                            self.host_secret = str(ack["host_secret"])
                         logger.info(f"Host Registered Successfully! Room: {self.room_id} ({os_display})")
                         if self.on_status_change:
                             try:
@@ -4268,14 +4431,15 @@ class HostService:
                     err_str = str(e) or type(e).__name__
                     is_ssl_err = isinstance(e, ssl.SSLError) or "CERTIFICATE_VERIFY_FAILED" in err_str or "self-signed certificate" in err_str or "certificate verify failed" in err_str
                     if is_ssl_err and not self._allow_insecure_ssl:
-                        logger.warning(f"Corporate SSL inspection detected ({err_str}). Switching to enterprise TLS bypass mode...")
-                        self._allow_insecure_ssl = True
+                        # SECURITY (MITM Defense): NEVER silently disable TLS certificate verification!
+                        # Legitimate corporate proxies work automatically via Windows Root CA store loaded in create_relay_ssl_context().
+                        logger.error(f"[SECURITY] TLS certificate verification failed ({err_str}). Refusing automatic insecure SSL downgrade to prevent MITM!")
                         if self.on_status_change:
                             try:
-                                self.on_status_change("reconnecting", detail="Phát hiện SSL Firewall công ty. Đang tự động chuyển sang chế độ vượt bảo mật...")
+                                self.on_status_change("reconnecting", detail="Lỗi xác thực chứng chỉ TLS (đã chặn hạ cấp bảo mật chống MITM). Kiểm tra mạng/CA.")
                             except Exception:
                                 pass
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(5)
                         continue
 
                     logger.warning(f"Connection lost ({err_str}). Reconnecting in 3s...")

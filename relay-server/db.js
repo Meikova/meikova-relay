@@ -125,6 +125,17 @@ const SCHEMA_SQL = `
     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  CREATE TABLE IF NOT EXISTS user_device_settings (
+    user_id TEXT NOT NULL,
+    device_key TEXT NOT NULL,
+    room_id TEXT,
+    machine_id TEXT,
+    settings TEXT DEFAULT '{}',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_key),
+    FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS auth_sync_queue (
     id TEXT PRIMARY KEY,
     action TEXT NOT NULL,
@@ -142,6 +153,8 @@ const SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_audit_room ON audit_logs(room_id);
   CREATE INDEX IF NOT EXISTS idx_sync_user ON user_sync_store(user_id);
   CREATE INDEX IF NOT EXISTS idx_sync_queue_status ON auth_sync_queue(status);
+  CREATE INDEX IF NOT EXISTS idx_uds_user_machine ON user_device_settings(user_id, machine_id);
+  CREATE INDEX IF NOT EXISTS idx_uds_user_room ON user_device_settings(user_id, room_id);
 `;
 
 let client = null;
@@ -238,7 +251,9 @@ async function ensureInit() {
       'ALTER TABLE devices ADD COLUMN host_config TEXT DEFAULT "{}";',
       'ALTER TABLE devices ADD COLUMN notes TEXT DEFAULT "";',
       'CREATE INDEX IF NOT EXISTS idx_devices_machine ON devices(machine_id);',
-      'CREATE INDEX IF NOT EXISTS idx_devices_user_machine ON devices(user_id, machine_id);'
+      'CREATE INDEX IF NOT EXISTS idx_devices_user_machine ON devices(user_id, machine_id);',
+      'CREATE INDEX IF NOT EXISTS idx_uds_user_machine ON user_device_settings(user_id, machine_id);',
+      'CREATE INDEX IF NOT EXISTS idx_uds_user_room ON user_device_settings(user_id, room_id);'
     ];
     for (const sql of migrations) {
       try {
@@ -1203,6 +1218,150 @@ const DB = {
       device_bookmarks: mergedBookmarks,
       quick_history: mergedHistory,
       custom_labels: mergedLabels,
+      updated_at: now
+    };
+  },
+
+  // --- Per-(User, Device) Remembered Remote Session Settings ---
+  _sanitizeDevicePairSettings(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out = {};
+    const allowedPresets = new Set([
+      'auto_sync', 'native_1to1', 'native_120_1to1', 'crisp_2k_4k', 'crisp_hd',
+      'ultra_120', 'extreme_144', 'wan_60_turbo', 'speed_60', 'balanced', 'eco', 'grayscale'
+    ]);
+    if (typeof raw.qualityPreset === 'string' && allowedPresets.has(raw.qualityPreset.trim())) {
+      out.qualityPreset = raw.qualityPreset.trim();
+    }
+    if (typeof raw.hasManualQuality === 'boolean') out.hasManualQuality = raw.hasManualQuality;
+    if (raw.fpsLimit !== undefined && raw.fpsLimit !== null) {
+      const n = parseInt(raw.fpsLimit, 10);
+      if (!Number.isNaN(n) && n >= 0 && n <= 1000) out.fpsLimit = n;
+    }
+    if (typeof raw.hasExplicitFps === 'boolean') out.hasExplicitFps = raw.hasExplicitFps;
+    if (typeof raw.streamMode === 'string' && ['adaptive_vfr', 'continuous_cfr', 'low_latency_drop'].includes(raw.streamMode.trim())) {
+      out.streamMode = raw.streamMode.trim();
+    }
+    if (typeof raw.colorFilter === 'string' && ['normal', 'crisp_text', 'night_shield', 'high_contrast'].includes(raw.colorFilter.trim())) {
+      out.colorFilter = raw.colorFilter.trim();
+    }
+    if (typeof raw.fitMode === 'boolean') out.fitMode = raw.fitMode;
+    if (raw.monitorId !== undefined && raw.monitorId !== null) {
+      const m = parseInt(raw.monitorId, 10);
+      if (!Number.isNaN(m) && m >= 0 && m <= 32) out.monitorId = m;
+    }
+    if (raw.resolutionWidth !== undefined && raw.resolutionWidth !== null) {
+      const rw = parseInt(raw.resolutionWidth, 10);
+      if (!Number.isNaN(rw) && rw >= 0 && rw <= 7680) out.resolutionWidth = rw;
+    }
+    if (raw.resolutionHeight !== undefined && raw.resolutionHeight !== null) {
+      const rh = parseInt(raw.resolutionHeight, 10);
+      if (!Number.isNaN(rh) && rh >= 0 && rh <= 4320) out.resolutionHeight = rh;
+    }
+    if (typeof raw.resolutionLabel === 'string') {
+      out.resolutionLabel = raw.resolutionLabel.trim().slice(0, 32);
+    }
+    if (typeof raw.audioEnabled === 'boolean') out.audioEnabled = raw.audioEnabled;
+    if (typeof raw.autoLockOnDisconnect === 'boolean') out.autoLockOnDisconnect = raw.autoLockOnDisconnect;
+    if (typeof raw.idleFpsSaver === 'boolean') out.idleFpsSaver = raw.idleFpsSaver;
+    if (typeof raw.encoderMode === 'string' && ['auto', 'turbojpeg', 'pillow', 'cv2', 'video'].includes(raw.encoderMode.trim())) {
+      out.encoderMode = raw.encoderMode.trim();
+    }
+    if (typeof raw.staticCache === 'boolean') out.staticCache = raw.staticCache;
+    return out;
+  },
+
+  async getUserDeviceSettings(userId, { roomId = null, machineId = null } = {}) {
+    const cleanUser = String(userId || '').trim();
+    const cleanMachine = (machineId && String(machineId).trim() && String(machineId).trim() !== 'unknown')
+      ? String(machineId).trim()
+      : null;
+    const cleanRoom = roomId ? String(roomId).trim() : null;
+    if (!cleanUser || (!cleanMachine && !cleanRoom)) return null;
+    await ensureInit();
+
+    const canonicalKey = cleanMachine || cleanRoom;
+    let res = await client.execute({
+      sql: `SELECT device_key, room_id, machine_id, settings, updated_at
+            FROM user_device_settings
+            WHERE user_id = ? AND device_key = ?`,
+      args: [cleanUser, canonicalKey]
+    });
+    let row = res.rows[0] || null;
+    if (!row && cleanMachine && cleanRoom) {
+      res = await client.execute({
+        sql: `SELECT device_key, room_id, machine_id, settings, updated_at
+              FROM user_device_settings
+              WHERE user_id = ? AND (machine_id = ? OR room_id = ? OR device_key = ?)
+              ORDER BY updated_at DESC LIMIT 1`,
+        args: [cleanUser, cleanMachine, cleanRoom, cleanRoom]
+      });
+      row = res.rows[0] || null;
+    } else if (!row && cleanRoom) {
+      res = await client.execute({
+        sql: `SELECT device_key, room_id, machine_id, settings, updated_at
+              FROM user_device_settings
+              WHERE user_id = ? AND room_id = ?
+              ORDER BY updated_at DESC LIMIT 1`,
+        args: [cleanUser, cleanRoom]
+      });
+      row = res.rows[0] || null;
+    }
+    if (!row) return null;
+    let parsed = {};
+    try { parsed = JSON.parse(row.settings || '{}'); } catch (_) {}
+    return {
+      device_key: row.device_key,
+      room_id: row.room_id || cleanRoom,
+      machine_id: row.machine_id || cleanMachine,
+      settings: this._sanitizeDevicePairSettings(parsed),
+      updated_at: Number(row.updated_at || 0)
+    };
+  },
+
+  async saveUserDeviceSettings(userId, { roomId = null, machineId = null, settings = {} } = {}) {
+    const cleanUser = String(userId || '').trim();
+    const cleanMachine = (machineId && String(machineId).trim() && String(machineId).trim() !== 'unknown')
+      ? String(machineId).trim()
+      : null;
+    const cleanRoom = roomId ? String(roomId).trim() : null;
+    if (!cleanUser || (!cleanMachine && !cleanRoom)) return null;
+    await ensureInit();
+
+    const canonicalKey = cleanMachine || cleanRoom;
+    const existing = await this.getUserDeviceSettings(cleanUser, { roomId: cleanRoom, machineId: cleanMachine });
+    const sanitizedPatch = this._sanitizeDevicePairSettings(settings);
+    const merged = { ...(existing ? existing.settings : {}), ...sanitizedPatch };
+    const now = Date.now();
+
+    await client.execute({
+      sql: `
+        INSERT INTO user_device_settings (user_id, device_key, room_id, machine_id, settings, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, device_key) DO UPDATE SET
+          room_id = COALESCE(excluded.room_id, user_device_settings.room_id),
+          machine_id = COALESCE(excluded.machine_id, user_device_settings.machine_id),
+          settings = excluded.settings,
+          updated_at = excluded.updated_at
+      `,
+      args: [cleanUser, canonicalKey, cleanRoom, cleanMachine, JSON.stringify(merged), now]
+    });
+
+    // If an older row was keyed by roomId before machineId became available, migrate it cleanly
+    if (cleanMachine && cleanRoom && cleanMachine !== cleanRoom && existing && existing.device_key === cleanRoom) {
+      try {
+        await client.execute({
+          sql: 'DELETE FROM user_device_settings WHERE user_id = ? AND device_key = ?',
+          args: [cleanUser, cleanRoom]
+        });
+      } catch (_) {}
+    }
+
+    return {
+      device_key: canonicalKey,
+      room_id: cleanRoom,
+      machine_id: cleanMachine,
+      settings: merged,
       updated_at: now
     };
   }

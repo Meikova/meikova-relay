@@ -7,7 +7,10 @@ import sys
 import os
 import time
 import json
+import hashlib
+import hmac
 import shutil
+import urllib.parse
 import urllib.request
 import subprocess
 import threading
@@ -31,6 +34,49 @@ def parse_semver(ver_str: str) -> Tuple[int, ...]:
     return tuple(parts)
 
 
+TRUSTED_UPDATE_HOST_SUFFIXES = (
+    "github.com",
+    "githubusercontent.com",
+)
+
+
+def is_trusted_update_url(download_url: str, relay_url: str = "") -> bool:
+    """Restricts auto-update downloads to HTTPS on trusted GitHub Release origins or the configured relay host."""
+    try:
+        parsed = urllib.parse.urlparse(str(download_url or "").strip())
+    except Exception:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().strip()
+    if not host:
+        return False
+    if host in ("127.0.0.1", "localhost", "::1") and os.environ.get("MEIKOVA_TEST_MODE") == "1":
+        return scheme in ("http", "https")
+    if scheme != "https":
+        return False
+    for suffix in TRUSTED_UPDATE_HOST_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return True
+    if relay_url:
+        try:
+            r_host = (urllib.parse.urlparse(str(relay_url).strip()).hostname or "").lower().strip()
+            if r_host and host == r_host:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _extract_github_asset_sha256(asset_dict: dict) -> str:
+    """Extracts 64-hex SHA-256 digest from GitHub Release asset metadata (e.g. 'sha256:<hex>')."""
+    raw = str((asset_dict or {}).get("digest") or "").strip().lower()
+    if raw.startswith("sha256:"):
+        raw = raw[7:].strip()
+    if len(raw) == 64 and all(c in "0123456789abcdef" for c in raw):
+        return raw
+    return ""
+
+
 def _check_github_latest_release(current_version: str, timeout: float = 5.0) -> Optional[Dict[str, Any]]:
     """Fallback check directly against GitHub Releases latest API if relay /api/version is unavailable."""
     try:
@@ -50,15 +96,18 @@ def _check_github_latest_release(current_version: str, timeout: float = 5.0) -> 
                 if remote_ver and parse_semver(remote_ver) > parse_semver(current_version):
                     asset_name = "MeikovaRelayHost.exe" if sys.platform == "win32" else ("MeikovaRelayHost" if sys.platform == "darwin" else "meikova-relay-host")
                     dl_url = f"https://github.com/Meikova/meikova-relay/releases/latest/download/{asset_name}"
+                    asset_sha256 = ""
                     for a in (data.get("assets") or []):
                         if a.get("name") == asset_name and a.get("browser_download_url"):
                             dl_url = a["browser_download_url"]
+                            asset_sha256 = _extract_github_asset_sha256(a)
                             break
                     return {
                         "available": True,
                         "current_version": current_version,
                         "latest_version": remote_ver,
                         "download_url": dl_url,
+                        "sha256": asset_sha256,
                         "name": "Meikova Relay",
                     }
     except Exception:
@@ -86,6 +135,7 @@ def check_for_updates(relay_url: str, current_version: str, timeout: float = 5.0
                             "current_version": current_version,
                             "latest_version": remote_version,
                             "download_url": dl_url,
+                            "sha256": str(data.get("sha256") or "").strip().lower(),
                             "name": data.get("name", "Meikova Relay")
                         }
                     return None
@@ -101,8 +151,10 @@ def verify_binary_integrity(
     file_path: Path,
     expected_size: Optional[int] = None,
     require_pyinstaller_cookie: bool = False,
+    expected_sha256: Optional[str] = None,
 ) -> bool:
-    """Validates downloaded executable size, PE header (Windows), Content-Length, and PyInstaller PKG trailer."""
+    """Validates downloaded executable size, PE header (Windows), Content-Length, PyInstaller PKG trailer,
+    and cryptographic SHA-256 digest when provided (OWASP A08)."""
     if not file_path.exists():
         return False
     file_size = file_path.stat().st_size
@@ -118,6 +170,21 @@ def verify_binary_integrity(
             f.seek(file_size - tail_len)
             if PYINSTALLER_COOKIE not in f.read(tail_len):
                 return False
+        clean_sha = str(expected_sha256 or "").strip().lower()
+        if clean_sha.startswith("sha256:"):
+            clean_sha = clean_sha[7:].strip()
+        if clean_sha:
+            if len(clean_sha) != 64 or not all(c in "0123456789abcdef" for c in clean_sha):
+                return False
+            f.seek(0)
+            h = hashlib.sha256()
+            while True:
+                chunk = f.read(256 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+            if not hmac.compare_digest(h.hexdigest().lower(), clean_sha):
+                return False
     return True
 
 
@@ -131,10 +198,15 @@ def apply_update(
     restart_args: Optional[list] = None,
     on_before_exit: Optional[Callable[[], None]] = None,
     latest_version: str = "",
+    expected_sha256: Optional[str] = None,
+    relay_url: str = "",
 ) -> bool:
-    """Downloads updated binary, performs atomic swap via NTFS rename, releases locks, relaunches, and exits process."""
+    """Downloads updated binary from a trusted HTTPS origin, verifies integrity & SHA-256,
+    performs atomic swap via NTFS rename, releases locks, relaunches, and exits process."""
     is_frozen = getattr(sys, "frozen", False)
     if sys.platform == "win32" and not is_frozen and target_exe is None:
+        return False
+    if not is_trusted_update_url(download_url, relay_url=relay_url):
         return False
     if not _APPLY_LOCK.acquire(blocking=False):
         return False
@@ -153,11 +225,12 @@ def apply_update(
                 expected_size = int(str(cl_header).strip())
             shutil.copyfileobj(resp, out, length=64 * 1024)
 
-        # Validate downloaded binary integrity (size, Content-Length, PE MZ header, PyInstaller PKG cookie)
+        # Validate downloaded binary integrity (size, Content-Length, PE MZ header, PyInstaller PKG cookie, SHA-256)
         if not verify_binary_integrity(
             temp_update,
             expected_size=expected_size,
             require_pyinstaller_cookie=bool(is_frozen),
+            expected_sha256=expected_sha256,
         ):
             temp_update.unlink(missing_ok=True)
             return False
@@ -274,6 +347,8 @@ def check_and_apply_update(
             restart_args=restart_args,
             on_before_exit=on_before_exit,
             latest_version=info.get("latest_version", ""),
+            expected_sha256=info.get("sha256") or None,
+            relay_url=relay_url,
         )
     return False
 
@@ -308,6 +383,8 @@ def start_auto_update_loop(
                         target_exe=target_exe,
                         on_before_exit=on_before_exit,
                         latest_version=info.get("latest_version", ""),
+                        expected_sha256=info.get("sha256") or None,
+                        relay_url=relay_url,
                     ):
                         break
             except Exception:
