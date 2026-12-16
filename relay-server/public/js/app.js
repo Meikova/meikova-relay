@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.13.11';
+    const PWA_VER = '1.13.12';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -812,6 +812,28 @@
   let streamSessionEpoch = 0;
   let isAutoReconnecting = false;
   let isAwaitingReconnectLiveFrame = false;
+  let isAwaitingInitialDisplaySync = false;
+  let isAwaitingSyncedLiveFrame = false;
+  let initialSyncUnlockTimer = null;
+  let postReconnectGraceUntil = 0;
+
+  function clearInitialSyncUnlockTimer() {
+    if (initialSyncUnlockTimer) {
+      clearTimeout(initialSyncUnlockTimer);
+      initialSyncUnlockTimer = null;
+    }
+  }
+
+  function isRemoteInputReady() {
+    return Boolean(
+      isConnected &&
+      !isAutoReconnecting &&
+      !isAwaitingReconnectLiveFrame &&
+      !isAwaitingInitialDisplaySync &&
+      !isAwaitingSyncedLiveFrame &&
+      remoteOverlaysHiddenAfterFrame
+    );
+  }
   let autoReconnectTimer = null;
   let autoReconnectCountdownTimer = null;
   let autoReconnectHandshakeTimer = null;
@@ -2588,11 +2610,17 @@
   function syncRemoteStageOverlays() {
     const connOverlay = document.getElementById('canvasConnectingOverlay');
     const guardOverlay = document.getElementById('unconnectedScreenGuard');
+    const awaitingSyncedStage = Boolean(
+      isAwaitingReconnectLiveFrame ||
+      isAwaitingInitialDisplaySync ||
+      isAwaitingSyncedLiveFrame ||
+      (isConnected && !remoteOverlaysHiddenAfterFrame)
+    );
     const isActivelyConnecting = Boolean(
-      ((!isConnected && (ws || isAutoReconnecting || isAwaitingRemoteRestart)) || isAwaitingReconnectLiveFrame) &&
+      ((!isConnected && (ws || isAutoReconnecting || isAwaitingRemoteRestart)) || awaitingSyncedStage) &&
       (currentRoom || lastSessionRoom)
     );
-    if (isConnected && !isAwaitingReconnectLiveFrame) {
+    if (isConnected && !awaitingSyncedStage) {
       connOverlay?.classList.add('hidden');
       guardOverlay?.classList.add('hidden');
     } else if (isActivelyConnecting) {
@@ -4196,18 +4224,24 @@
           lastHostStallProbeTime = 0;
           lastObservedRtpVideoFrames = 0;
           if (isAutoReconnecting) {
-            // Keep spinner up until a BRAND-NEW live full frame is actually painted on canvas
-            // (never dismiss on MKR0 / telemetry / half-open TCP ghost, and force Host to flush & grab a fresh keyframe)
+            // Keep spinner up until display profile sync completes AND a BRAND-NEW post-sync live full frame paints
             isAwaitingReconnectLiveFrame = true;
+            isAwaitingInitialDisplaySync = Boolean(msg.hostMeta);
+            isAwaitingSyncedLiveFrame = Boolean(msg.hostMeta);
+            postReconnectGraceUntil = performance.now() + 2400;
             const curAttempt = Math.max(1, autoReconnectAttempts);
             setConnectingOverlayMode('reconnecting', {
               attempt: curAttempt,
               max: MAX_AUTO_RECONNECT_ATTEMPTS,
               subtext: t('deck.reconnecting_waiting_frame', { attempt: curAttempt, max: MAX_AUTO_RECONNECT_ATTEMPTS })
             });
-            try {
-              ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, force_fresh: true, ts: Date.now() }));
-            } catch (_) {}
+            // Avoid duplicate keyframe burst when hostMeta is present because client_connected + sync_display_profile
+            // already deliver a fresh negotiated keyframe; only request explicitly when hostMeta is absent.
+            if (!msg.hostMeta) {
+              try {
+                ws.send(JSON.stringify({ type: 'request_keyframe', flush: true, force_fresh: true, ts: Date.now() }));
+              } catch (_) {}
+            }
             if (autoReconnectHandshakeTimer) clearTimeout(autoReconnectHandshakeTimer);
             autoReconnectHandshakeTimer = setTimeout(() => {
               autoReconnectHandshakeTimer = null;
@@ -4215,6 +4249,30 @@
                 handleAutoReconnecting('no_live_frame');
               }
             }, 4500);
+          } else if (msg.hostMeta) {
+            // Initial connect: keep connecting/syncing overlay up and lock user input until sync_display_profile
+            // completes and the first post-sync live frame paints (eliminates pre-sync flicker & instability).
+            isAwaitingInitialDisplaySync = true;
+            isAwaitingSyncedLiveFrame = true;
+            postReconnectGraceUntil = performance.now() + 2000;
+            setConnectingOverlayMode('syncing');
+            clearInitialSyncUnlockTimer();
+            const unlockEpoch = streamSessionEpoch;
+            initialSyncUnlockTimer = setTimeout(() => {
+              initialSyncUnlockTimer = null;
+              if (unlockEpoch !== streamSessionEpoch || !isConnected) return;
+              if (isAwaitingInitialDisplaySync || isAwaitingSyncedLiveFrame) {
+                isAwaitingInitialDisplaySync = false;
+                isAwaitingSyncedLiveFrame = false;
+                if (lastDecodedBitmap) {
+                  remoteOverlaysHiddenAfterFrame = true;
+                }
+                setConnectingOverlayMode('default');
+                syncRemoteStageOverlays();
+                roStatus.textContent = `${roomId} // ${t('ro.connected')}`;
+                updateRoStatus();
+              }
+            }, 3500);
           }
           mySessionId = msg.session_id || null;
           try {
@@ -4236,7 +4294,7 @@
             stopRestartReconnectPolling();
             showToast(t('toast.restart_success'), 'success');
           }
-          if (!isAwaitingReconnectLiveFrame) {
+          if (!isAwaitingReconnectLiveFrame && !isAwaitingInitialDisplaySync && !isAwaitingSyncedLiveFrame) {
             roStatus.textContent = `${roomId} // ${t('ro.connected')}`;
             updateRoStatus();
           }
@@ -4252,11 +4310,11 @@
               updateHostAdminGroupUI(msg.hostMeta.isAdmin, msg.hostMeta.hostConfig);
             }
           }
-          startPingLoop();
+          startPingLoop(isAutoReconnecting ? 1200 : 450);
           startHostLivenessWatchdog();
           if (!hasCompletedInitialSync && msg.hostMeta) {
             hasCompletedInitialSync = true;
-            syncDisplayProfileWithHost(true);
+            syncDisplayProfileWithHost(true, { isReconnect: isAutoReconnecting });
           }
         } else if (msg.status === 'error') {
           if (isAwaitingRemoteRestart) {
@@ -4327,7 +4385,30 @@
             const hn = document.getElementById('chatHostName');
             if (hn) hn.textContent = msg.deviceName;
           }
-          if (!hasUserManuallySelectedQuality && !hasCompletedInitialSync) {
+          if (msg.host_reconnected) {
+            // Host reconnected with fresh default encoder state (MKV1/MKD1/Opus/WebRTC off):
+            // always flush client pipeline, hold reveal until sync completes, and re-negotiate full capabilities.
+            flushClientMediaPipeline();
+            remoteOverlaysHiddenAfterFrame = false;
+            isAwaitingInitialDisplaySync = true;
+            isAwaitingSyncedLiveFrame = true;
+            postReconnectGraceUntil = performance.now() + 2400;
+            hasCompletedInitialSync = true;
+            setConnectingOverlayMode('syncing');
+            syncRemoteStageOverlays();
+            clearInitialSyncUnlockTimer();
+            const reconnUnlockEpoch = streamSessionEpoch;
+            initialSyncUnlockTimer = setTimeout(() => {
+              initialSyncUnlockTimer = null;
+              if (reconnUnlockEpoch !== streamSessionEpoch || !isConnected) return;
+              isAwaitingInitialDisplaySync = false;
+              isAwaitingSyncedLiveFrame = false;
+              setConnectingOverlayMode('default');
+              syncRemoteStageOverlays();
+            }, 3500);
+            startPingLoop(1200);
+            syncDisplayProfileWithHost(true, { isReconnect: true });
+          } else if (!hasUserManuallySelectedQuality && !hasCompletedInitialSync) {
             hasCompletedInitialSync = true;
             syncDisplayProfileWithHost(true);
           }
@@ -4586,20 +4667,35 @@
           } else {
             rtt = Math.max(1, Math.round(nowMono - lastPingSend));
           }
-          metricPing.textContent = rtt;
-          lastMeasuredRttMs = rtt;
-          recordPingSample(rtt);
-          if (typeof syncAudioWorkletJitterConfig === 'function') {
-            syncAudioWorkletJitterConfig(false);
-          }
           if (msg.host_online === false && isConnected && !isAwaitingRemoteRestart && !isUserInitiatedDisconnect) {
             handleAutoReconnecting('host_offline');
             return;
           }
-          // Skip reporting browser background-tab throttled RTT back to Host (prevents false congestion collapse!)
+          // Skip reporting browser background-tab throttled RTT or post-reconnect initial IDR burst spikes back to Host
+          // (prevents false congestion collapse and >1000ms HUD spikes right after reconnect!)
           const tabRecentlyResumed = (nowMono - lastTabVisibleTs) < 1500;
-          if (ws && ws.readyState === WebSocket.OPEN && !isAwaitingReconnectLiveFrame && !document.hidden && !tabRecentlyResumed) {
-            try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
+          const inReconnectGrace = nowMono < postReconnectGraceUntil;
+          if (inReconnectGrace && rtt > 350) {
+            // Transient reconnect keyframe burst outlier: do not poison sparkline or Host DCC; probe again cleanly soon
+            if (!pingInitTimerId && ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
+              pingInitTimerId = setTimeout(() => {
+                pingInitTimerId = null;
+                if (isConnected && !document.hidden && ws && ws.readyState === WebSocket.OPEN) {
+                  lastPingSend = performance.now();
+                  try { ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) })); } catch (_) {}
+                }
+              }, 500);
+            }
+          } else {
+            metricPing.textContent = rtt;
+            lastMeasuredRttMs = rtt;
+            recordPingSample(rtt);
+            if (typeof syncAudioWorkletJitterConfig === 'function') {
+              syncAudioWorkletJitterConfig(false);
+            }
+            if (ws && ws.readyState === WebSocket.OPEN && !isAwaitingReconnectLiveFrame && !document.hidden && !tabRecentlyResumed && !inReconnectGrace) {
+              try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
+            }
           }
         } else if (msg.type === 'chat_message') {
           appendChatMessage(msg.sender || 'Máy trạm', msg.message, false);
@@ -4862,6 +4958,22 @@
         });
       }
       if (cancelBtn) cancelBtn.classList.remove('hidden');
+    } else if (mode === 'syncing') {
+      connOverlay.classList.remove('is-reconnecting');
+      connOverlay.classList.remove('hidden');
+      if (titleEl) {
+        titleEl.textContent = opts.title || t('deck.syncing_title') || 'ĐANG ĐỒNG BỘ TỐI ƯU HIỂN THỊ...';
+      }
+      if (subEl) {
+        subEl.textContent = typeof opts.subtext === 'string'
+          ? opts.subtext
+          : (t('deck.syncing_hint') || 'Đang hiệu chuẩn độ phân giải, codec H.264/4:4:4 và độ trễ trước khi mở màn hình');
+      }
+      if (stepsEl) {
+        stepsEl.classList.add('hidden');
+        stepsEl.querySelectorAll('.retry-step-pill').forEach((pill) => pill.classList.remove('is-active', 'is-failed'));
+      }
+      if (cancelBtn) cancelBtn.classList.add('hidden');
     } else {
       connOverlay.classList.remove('is-reconnecting');
       if (titleEl) titleEl.textContent = t('deck.waiting_signal');
@@ -4924,6 +5036,13 @@
     lastHostStallProbeTime = 0;
     if (isFreshFullFramePainted && isAutoReconnecting && isAwaitingReconnectLiveFrame) {
       stopAutoReconnect();
+      // Start FPS & RTT measurement cleanly from the moment the first live post-reconnect frame paints
+      frameCount = 0;
+      smoothedDisplayFps = 0;
+      lastFpsUpdate = performance.now();
+      pingSamples.length = 0;
+      postReconnectGraceUntil = performance.now() + 1800;
+      startPingLoop(850);
       syncRemoteStageOverlays();
       const targetRoom = currentRoom || lastSessionRoom || 'ROOM';
       roStatus.textContent = `${targetRoom} // ${t('ro.connected')}`;
@@ -4997,7 +5116,9 @@
     isAutoReconnecting = false;
     isAwaitingReconnectLiveFrame = false;
     autoReconnectAttempts = 0;
-    setConnectingOverlayMode('default');
+    if (!isAwaitingInitialDisplaySync && !isAwaitingSyncedLiveFrame) {
+      setConnectingOverlayMode('default');
+    }
   }
 
   function handleAutoReconnecting(reason = 'disconnect') {
@@ -5033,6 +5154,9 @@
 
     isAutoReconnecting = true;
     isAwaitingReconnectLiveFrame = false;
+    isAwaitingInitialDisplaySync = false;
+    isAwaitingSyncedLiveFrame = false;
+    clearInitialSyncUnlockTimer();
     isConnected = false;
 
     closeActiveWebSocket();
@@ -5137,6 +5261,9 @@
       pingIntervalId = null;
     }
     setNetworkSyncOverlay(false);
+    isAwaitingInitialDisplaySync = false;
+    isAwaitingSyncedLiveFrame = false;
+    clearInitialSyncUnlockTimer();
     isConnected = false;
 
     // Purge saved active session & local session pointers so disconnected sessions never resurrect
@@ -5297,12 +5424,13 @@
     disconnect();
   });
 
-  function startPingLoop() {
+  function startPingLoop(initialDelayMs = 450) {
     if (pingInitTimerId) {
       clearTimeout(pingInitTimerId);
       pingInitTimerId = null;
     }
     if (pingIntervalId) clearInterval(pingIntervalId);
+    const delay = Math.max(150, Number(initialDelayMs) || 450);
     // Measure an accurate baseline RTT shortly after connect/reconnect settles (skip while hidden to avoid throttled RTT!)
     pingInitTimerId = setTimeout(() => {
       pingInitTimerId = null;
@@ -5310,13 +5438,14 @@
         lastPingSend = performance.now();
         try { ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) })); } catch (_) {}
       }
-    }, 450);
+    }, delay);
     pingIntervalId = setInterval(() => {
+      const nowTick = performance.now();
       if (!document.hidden && ws && ws.readyState === WebSocket.OPEN) {
-        lastPingSend = performance.now();
+        lastPingSend = nowTick;
         ws.send(JSON.stringify({ type: 'ping', ts: Math.round(lastPingSend) }));
       }
-      if (isConnected && !document.hidden && performance.now() - lastFpsUpdate > 2500) {
+      if (isConnected && !isAwaitingReconnectLiveFrame && nowTick >= postReconnectGraceUntil && !document.hidden && (nowTick - lastFpsUpdate) > 2500) {
         if (metricFps) metricFps.textContent = '0';
       }
     }, 2000);
@@ -5433,6 +5562,8 @@
     fitCanvasToViewport();
   }
 
+  let _cachedDisplayEstHz = 0;
+
   function detectClientDisplayCapabilities() {
     return new Promise((resolve) => {
       const isMobileDevice = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ||
@@ -5444,20 +5575,28 @@
       const viewW = Math.round(window.innerWidth * dpr);
       const viewH = Math.round(window.innerHeight * dpr);
 
+      // Reuse already-measured monitor refresh rate so reconnect sync_display_profile fires in 0ms
+      // (eliminates the 150-250ms raw-MJPEG TCP slow-start flood while awaiting rAF probing!)
+      if (_cachedDisplayEstHz > 0) {
+        resolve({ screenW, screenH, viewW, viewH, dpr, estHz: _cachedDisplayEstHz, isMobileDevice });
+        return;
+      }
+
       let frames = 0;
       let start = performance.now();
       let settled = false;
       const finish = (estHz) => {
         if (settled) return;
         settled = true;
+        _cachedDisplayEstHz = estHz;
         resolve({ screenW, screenH, viewW, viewH, dpr, estHz, isMobileDevice });
       };
       // Safety fallback if opened in a background tab where requestAnimationFrame is paused
-      const bgTimer = setTimeout(() => finish(60), 250);
+      const bgTimer = setTimeout(() => finish(60), 200);
       function check(ts) {
         if (settled) return;
         frames++;
-        if (ts - start >= 150) {
+        if (ts - start >= 85) {
           clearTimeout(bgTimer);
           const fps = Math.round((frames * 1000) / (ts - start));
           let estHz = Math.max(60, fps);
@@ -5545,13 +5684,14 @@
     el.textContent = activeVideoCodecLabel ? `${baseTxt} · ${activeVideoCodecLabel}` : baseTxt;
   }
 
-  async function syncDisplayProfileWithHost(silent = false) {
+  async function syncDisplayProfileWithHost(silent = false, opts = {}) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (!silent) showToast(t('toast.not_connected'), 'info');
       return;
     }
     const targetWs = ws;
     const syncEpoch = streamSessionEpoch;
+    const isReconnSync = Boolean((opts && opts.isReconnect) || isAutoReconnecting);
     const [cap, wcCaps, serverIce] = await Promise.all([
       detectClientDisplayCapabilities(),
       detectWebCodecsCapabilities(),
@@ -5572,6 +5712,7 @@
       viewport_w: cap.viewW,
       viewport_h: cap.viewH,
       is_mobile: cap.isMobileDevice,
+      is_reconnect: isReconnSync,
       ice_servers: serverIce || undefined,
       capabilities: {
         delta_rects: true,
@@ -5585,12 +5726,21 @@
         binary_input: true
       }
     };
+    if (hasUserManuallySelectedQuality && qualitySelector && qualitySelector.value && qualitySelector.value !== 'auto_sync') {
+      payload.preferred_preset = qualitySelector.value;
+    }
     if (hasExplicitFpsOverride) {
       const isUncapped = !currentFpsLimit || currentFpsLimit <= 0;
       payload.fps_limit = isUncapped ? 0 : currentFpsLimit;
       payload.uncapped = isUncapped;
     }
     targetWs.send(JSON.stringify(payload));
+    // Re-enable Host audio stream cleanly after reconnect if audio was active before the drop
+    if (isReconnSync && isAudioStreaming) {
+      try {
+        targetWs.send(JSON.stringify({ type: 'audio_stream_toggle', enabled: true }));
+      } catch (_) {}
+    }
   }
 
   function handleDisplayProfileMatched(msg) {
@@ -5636,6 +5786,33 @@
     };
     const label = labelMap[recommended] || recommended;
     showToast(t('toast.profile_matched', { host_res: `${msg.host_res[0]}x${msg.host_res[1]}`, client_res: `${msg.client_res[0]}x${msg.client_res[1]}`, fps: msg.client_fps, label: label }), 'success');
+
+    // Display profile & codec negotiation just finished on Host; reveal screen cleanly on the very next
+    // post-sync live frame (with a short fallback timer in case Host screen is static/already painted).
+    if (isAwaitingInitialDisplaySync) {
+      isAwaitingInitialDisplaySync = false;
+      clearInitialSyncUnlockTimer();
+      const postSyncEpoch = streamSessionEpoch;
+      initialSyncUnlockTimer = setTimeout(() => {
+        initialSyncUnlockTimer = null;
+        if (postSyncEpoch !== streamSessionEpoch || !isConnected) return;
+        if (isAwaitingSyncedLiveFrame) {
+          isAwaitingSyncedLiveFrame = false;
+          remoteOverlaysHiddenAfterFrame = true;
+          frameCount = 0;
+          smoothedDisplayFps = 0;
+          lastFpsUpdate = performance.now();
+          setConnectingOverlayMode('default');
+          syncRemoteStageOverlays();
+          const targetRoom = currentRoom || lastSessionRoom || 'ROOM';
+          roStatus.textContent = `${targetRoom} // ${t('ro.connected')}`;
+          updateRoStatus();
+          if (isAutoReconnecting && isAwaitingReconnectLiveFrame) {
+            markHostSignalAlive(true);
+          }
+        }
+      }, 1500);
+    }
   }
 
   let pendingFrameBlob = null;
@@ -5687,7 +5864,13 @@
     );
   }
 
+  const REMOTE_USER_INPUT_TYPES = new Set([
+    'mouse_move', 'mouse_down', 'mouse_up', 'mouse_wheel', 'mouse_hwheel',
+    'mouse_dblclick', 'key_down', 'key_up', 'text_input', 'hotkey', 'system_hotkey'
+  ]);
+
   function sendBinaryInput(evCode, flagsBtn, nx = 0, ny = 0, dx = 0, dy = 0) {
+    if (!isRemoteInputReady()) return false;
     recordUserActivity();
     _mki1View.setUint8(4, evCode & 0xFF);
     _mki1View.setUint8(5, flagsBtn & 0xFF);
@@ -5713,6 +5896,9 @@
 
   function sendFastControl(payloadObj) {
     if (!payloadObj) return false;
+    if (typeof payloadObj === 'object' && REMOTE_USER_INPUT_TYPES.has(payloadObj.type) && !isRemoteInputReady()) {
+      return false;
+    }
     const raw = typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
     if (isP2PCtrlUsable()) {
       try {
@@ -5784,14 +5970,28 @@
             updateHostResolution(width, height, true);
           }
           ctx.drawImage(surface, 0, 0);
+        }
+        paintedAny = true;
+        // Reveal canvas and unlock user input ONLY after optimal display sync has completed
+        if (!isAwaitingInitialDisplaySync) {
+          if (isAwaitingSyncedLiveFrame) {
+            isAwaitingSyncedLiveFrame = false;
+            clearInitialSyncUnlockTimer();
+            frameCount = 0;
+            smoothedDisplayFps = 0;
+            lastFpsUpdate = performance.now();
+            setConnectingOverlayMode('default');
+            const targetRoom = currentRoom || lastSessionRoom || 'ROOM';
+            roStatus.textContent = `${targetRoom} // ${t('ro.connected')}`;
+            updateRoStatus();
+          }
           if (!remoteOverlaysHiddenAfterFrame) {
             remoteOverlaysHiddenAfterFrame = true;
             syncRemoteStageOverlays();
           }
+          // Confirm reconnect only after display sync finished and a genuine fresh post-sync full frame is painted
+          markHostSignalAlive(true);
         }
-        paintedAny = true;
-        // Confirm reconnect only after a genuine fresh full frame from the new stream epoch has been painted
-        markHostSignalAlive(true);
       }
 
       if (lastDecodedBitmap && lastDecodedBitmap !== surface) {
@@ -5847,7 +6047,7 @@
             ctx.drawImage(bmp, r.x, r.y);
             closeSurfaceObject(bmp);
           }
-          if (!remoteOverlaysHiddenAfterFrame) {
+          if (!isAwaitingInitialDisplaySync && !isAwaitingSyncedLiveFrame && !remoteOverlaysHiddenAfterFrame) {
             remoteOverlaysHiddenAfterFrame = true;
             syncRemoteStageOverlays();
           }
@@ -5894,7 +6094,7 @@
     // Zero-wait direct paint on desynchronized 2D canvas shaves up to 16.6ms of rAF wait per VideoFrame,
     // and guarantees reconnect live-frame confirmation even when document.hidden pauses requestAnimationFrame!
     const nowPaint = performance.now();
-    const forceDirectPaint = isAwaitingReconnectLiveFrame || document.hidden ||
+    const forceDirectPaint = isAwaitingReconnectLiveFrame || isAwaitingInitialDisplaySync || isAwaitingSyncedLiveFrame || document.hidden ||
       (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 1.5);
     if (forceDirectPaint) {
       lastDirectPaintTs = nowPaint;
@@ -6236,10 +6436,14 @@
           rvEl.classList.remove('hidden');
           rvEl.play().catch(() => {});
           updateTransportBadge('p2p', 'RTP');
-          markHostSignalAlive(true);
-          if (!remoteOverlaysHiddenAfterFrame) {
-            remoteOverlaysHiddenAfterFrame = true;
-            syncRemoteStageOverlays();
+          if (!isAwaitingInitialDisplaySync) {
+            isAwaitingSyncedLiveFrame = false;
+            clearInitialSyncUnlockTimer();
+            if (!remoteOverlaysHiddenAfterFrame) {
+              remoteOverlaysHiddenAfterFrame = true;
+              syncRemoteStageOverlays();
+            }
+            markHostSignalAlive(true);
           }
         }
       };
@@ -8039,7 +8243,7 @@
   let panStartY = 0;
 
   function flushMouseMove(coords) {
-    if (!isConnected || !coords) return;
+    if (!isRemoteInputReady() || !coords) return;
     const isEdge = (coords.x === 0 || coords.x === 1 || coords.y === 0 || coords.y === 1);
     const isExactSame = (coords.x === lastSentMouseX && coords.y === lastSentMouseY);
     if (isExactSame || (!isEdge && Math.abs(coords.x - lastSentMouseX) < 0.0004 && Math.abs(coords.y - lastSentMouseY) < 0.0004)) return;
@@ -8051,7 +8255,7 @@
   }
 
   function dispatchRemotePointerMove(e, forceImmediate = false) {
-    if (!isConnected || isCanvasPanning) return;
+    if (!isRemoteInputReady() || isCanvasPanning) return;
     const coords = getNormalizedCoords(e);
 
     if (isLaserActive) {
@@ -8156,7 +8360,7 @@
   });
 
   remoteCanvas.addEventListener('mousedown', (e) => {
-    if (!isConnected) return;
+    if (!isRemoteInputReady()) return;
     if (e.button === 1 || (e.altKey && e.button === 0)) {
       isCanvasPanning = true;
       panStartX = e.clientX - panX;
@@ -9353,7 +9557,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
   // --- KEYBOARD CAPTURE (PREVENT LEAKS INTO TEXT INPUTS & FULL VIETNAMESE SUPPORT) ---
   window.addEventListener('keydown', (e) => {
-    if (!isConnected || isAwaitingReconnectLiveFrame || currentView !== 'remote') return;
+    if (!isRemoteInputReady() || currentView !== 'remote') return;
 
     // Do NOT capture keys when user is typing into an input field or textarea
     const activeEl = document.activeElement;
@@ -9405,7 +9609,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
   });
 
   window.addEventListener('keyup', (e) => {
-    if (!isConnected || currentView !== 'remote') return;
+    if (!isRemoteInputReady() || currentView !== 'remote') return;
 
     const activeEl = document.activeElement;
     const tag = activeEl ? activeEl.tagName.toLowerCase() : '';
@@ -9439,7 +9643,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
   // Capture IME composition completion (MacOS Telex, Windows IME, Android Gboard)
   window.addEventListener('compositionend', (e) => {
-    if (!isConnected || currentView !== 'remote') return;
+    if (!isRemoteInputReady() || currentView !== 'remote') return;
     const activeEl = document.activeElement;
     const tag = activeEl ? activeEl.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (activeEl && activeEl.isContentEditable)) {

@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.13.11';
+let APP_VERSION = '1.13.12';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -3465,11 +3465,21 @@ wss.on('connection', (ws, req) => {
       ws.send(JSON.stringify({ status: 'ok', role: 'host', room_id: roomId, host_secret: room.hostSecret }));
 
       if (room.clients && room.clients.size > 0) {
+        // Evict any dead/closing zombie client sockets before notifying reconnected Host
+        for (const [cid, c] of room.clients.entries()) {
+          if (!c.ws || c.ws.readyState !== WebSocket.OPEN) {
+            clearClientDrain(c);
+            room.clients.delete(cid);
+          }
+        }
+      }
+      if (room.clients && room.clients.size > 0) {
         const firstClient = Array.from(room.clients.values())[0];
         ws.send(JSON.stringify({
           type: 'client_connected',
           clientCount: room.clients.size,
           sessionId: firstClient?.id,
+          is_reconnect: true,
           username: firstClient?.username || 'Khách',
           clientUser: firstClient?.username || 'Khách',
           clientName: firstClient?.clientName || firstClient?.clientDevice || firstClient?.username || 'Client',
@@ -3478,8 +3488,12 @@ wss.on('connection', (ws, req) => {
         }));
         for (const client of room.clients.values()) {
           if (client.ws.readyState === WebSocket.OPEN) {
+            client.latestPendingFrame = null;
+            clearClientDrain(client);
+            client._awaitingFreshKeyframe = true;
             client.ws.send(JSON.stringify({
               type: 'host_ready',
+              host_reconnected: true,
               width: room.hostMeta.width,
               height: room.hostMeta.height,
               deviceName: room.hostMeta.deviceName,
@@ -3678,9 +3692,10 @@ wss.on('connection', (ws, req) => {
       role = 'client';
       currentRoomId = roomId;
 
-      // Cleanly evict any stale/previous session from the same browser tab reload or reconnect_session_id
+      // Cleanly evict any dead/closing zombie sockets or stale previous session from the same browser tab reload/reconnect
       const requestedReconnectId = String(data.reconnect_session_id || data.session_id || '').trim();
       for (const [oldSessId, existingClient] of room.clients.entries()) {
+        const isDeadSocket = !existingClient.ws || existingClient.ws.readyState !== WebSocket.OPEN;
         const isSameSession = requestedReconnectId && oldSessId === requestedReconnectId;
         const isSameMachineReload = Boolean(
           data.is_reconnect &&
@@ -3688,7 +3703,7 @@ wss.on('connection', (ws, req) => {
           existingClient.machineId === clientMachineId &&
           existingClient.clientIp === ws.clientIp
         );
-        if (isSameSession || isSameMachineReload) {
+        if (isDeadSocket || isSameSession || isSameMachineReload) {
           clearClientDrain(existingClient);
           if (existingClient.machineId && targetHostMachineId) {
             removeRemoteEdge(existingClient.machineId, targetHostMachineId, oldSessId);
@@ -4376,7 +4391,7 @@ wss.on('connection', (ws, req) => {
         } else if (type === 'desktop_switched') {
           // Flush any pre-lock/pre-unlock queued frames on Relay so clients never replay old frames after Lock/Unlock
           for (const client of room.clients.values()) {
-            client.pendingFrame = null;
+            client.latestPendingFrame = null;
             clearClientDrain(client);
             client._awaitingFreshKeyframe = true;
           }

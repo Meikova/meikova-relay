@@ -21,7 +21,7 @@ from typing import Optional, Dict, Any, Callable
 
 current_dir = Path(__file__).resolve().parent
 
-APP_VERSION = "1.13.11"
+APP_VERSION = "1.13.12"
 
 try:
     from PIL import Image, ImageDraw
@@ -527,7 +527,7 @@ def show_custom_tk_tray_popup(api: Any, on_restore: Callable, on_exit: Callable,
 def build_tray_menu(api, on_restore, on_exit):
     """
     Builds dynamic Meikova Harvest-style tray menu:
-    - Header: Meikova Relay // v1.13.11 (Logo icon)
+    - Header: Meikova Relay // v1.13.12 (Logo icon)
     - Status: Room ID & Online/Offline (Status beacon)
     - Separator
     - Mở Meikova Relay (Window icon)

@@ -748,6 +748,94 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("remoteCanvas.addEventListener('mouseleave'", web_app)
         self.assertEqual(web_app, pub_app)
 
+    def test_post_reconnect_rtt_and_fps_stability(self):
+        """Verifies post-reconnect RTT spikes & FPS collapse cannot occur across Client, Relay, and Host:
+        1. Host resets wan_congested and protects slow-start cwnd/bitrate during _reconnect_grace_until.
+        2. Host honors preferred_preset & preserve_cwnd=True on reconnect sync_display_profile, and respects _using_proxy bitrate cap.
+        3. Client caches display refresh rate (_cachedDisplayEstHz) for 0ms reconnect sync, re-syncs on host_reconnected,
+           resets FPS/ping baselines when first live frame paints, and filters post-reconnect burst RTT spikes.
+        4. Relay Server evicts dead/closing zombie client sockets and tags host_ready with host_reconnected: true."""
+        import time
+        from host_agent.host_service import HostService
+
+        svc = HostService("ws://remote.example.com", "RD-REC1", "1234", fps_limit=60)
+        try:
+            svc._client_is_lan = False
+            svc.capture.wan_congested = True
+            svc.capture.video_codec_enabled = True
+            svc.capture.video_bitrate_kbps = 6000
+            svc._congestion_window = 3
+            svc._base_rtt_ms = 0.0
+            svc._ewma_frame_rtt_ms = 0.0
+            svc._reconnect_grace_until = time.perf_counter() + 3.0
+
+            # Startup IDR keyframe RTT (320ms) & early client_rtt (550ms) during reconnect grace must NOT collapse cwnd/bitrate
+            svc._on_frame_ack_sample(320.0)
+            svc._update_congestion_control(550.0)
+            self.assertEqual(svc._congestion_window, 3, "Startup IDR RTT during reconnect grace must not collapse cwnd")
+            self.assertEqual(svc.capture.video_bitrate_kbps, 6000, "Startup IDR RTT during reconnect grace must not slash bitrate")
+
+            # Clean low RTT sample during grace MUST still calibrate _base_rtt_ms
+            svc._on_frame_ack_sample(48.0)
+            self.assertAlmostEqual(svc._base_rtt_ms, 48.0, delta=1.0)
+
+            # Reconnect sync preserves user's preferred_preset and conservative slow-start cwnd, and resets wan_congested
+            svc._using_proxy = True
+            svc._congestion_window = 3
+            res = svc.negotiate_optimal_display_profile(
+                1920, 1080, 60, prefer_crisp=True, preferred_preset="native_1to1", preserve_cwnd=True
+            )
+            self.assertEqual(res["recommended_preset"], "native_1to1")
+            self.assertEqual(svc._congestion_window, 3, "preserve_cwnd=True must keep conservative slow-start cwnd")
+            self.assertFalse(svc.capture.wan_congested, "apply_quality_preset must clear stale wan_congested flag")
+            self.assertLessEqual(svc.capture.video_bitrate_kbps, 6750, "Corporate proxy must cap initial preset bitrate")
+        finally:
+            svc.stop()
+
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        host_src = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+
+        self.assertIn("let _cachedDisplayEstHz = 0;", web_app)
+        self.assertIn("let postReconnectGraceUntil = 0;", web_app)
+        self.assertIn("if (msg.host_reconnected)", web_app)
+        self.assertIn("payload.preferred_preset = qualitySelector.value;", web_app)
+        self.assertIn("if (isReconnSync && isAudioStreaming)", web_app)
+        self.assertIn("startPingLoop(850);", web_app)
+        self.assertIn("if (inReconnectGrace && rtt > 350)", web_app)
+        self.assertEqual(web_app, pub_app)
+
+        self.assertIn("host_reconnected: true", server_src)
+        self.assertIn("const isDeadSocket = !existingClient.ws || existingClient.ws.readyState !== WebSocket.OPEN;", server_src)
+        self.assertNotIn("client.pendingFrame = null;", server_src)
+        self.assertIn("self._awaiting_reconnect_sync_until", host_src)
+        self.assertIn("self._reconnect_grace_until", host_src)
+
+    def test_sync_before_display_and_input_gate(self):
+        """Verifies initial connect & reconnect hold the syncing overlay and lock remote user input
+        until display_profile_matched completes and a post-sync live frame paints (with safe fallback timeout)."""
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        web_i18n = (REPO_ROOT / "web-client/js/i18n.js").read_text(encoding="utf-8")
+        pub_i18n = (REPO_ROOT / "relay-server/public/js/i18n.js").read_text(encoding="utf-8")
+        host_src = (REPO_ROOT / "host_agent/host_service.py").read_text(encoding="utf-8")
+
+        self.assertIn("let isAwaitingInitialDisplaySync = false;", web_app)
+        self.assertIn("let isAwaitingSyncedLiveFrame = false;", web_app)
+        self.assertIn("function isRemoteInputReady()", web_app)
+        self.assertIn("setConnectingOverlayMode('syncing')", web_app)
+        self.assertIn("if (!isRemoteInputReady()) return false;", web_app)
+        self.assertIn("REMOTE_USER_INPUT_TYPES", web_app)
+        self.assertIn("if (!isAwaitingInitialDisplaySync)", web_app)
+        self.assertIn("if (isAwaitingInitialDisplaySync)", web_app)
+        self.assertEqual(web_app, pub_app)
+
+        self.assertIn("'deck.syncing_title'", web_i18n)
+        self.assertIn("'deck.syncing_hint'", web_i18n)
+        self.assertEqual(web_i18n, pub_i18n)
+        self.assertIn("self._awaiting_reconnect_sync_until = now_conn + 0.35", host_src)
+
 
 if __name__ == "__main__":
     unittest.main()

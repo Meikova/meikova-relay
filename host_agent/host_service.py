@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.11"
+APP_VERSION = "1.13.12"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -497,6 +497,8 @@ class HostService:
         self.qos_manager = NetworkQoSManager() if NetworkQoSManager else None
         self._last_buf_shed_ts: float = 0.0
         self._buf_high_since: float = 0.0
+        self._reconnect_grace_until: float = 0.0
+        self._awaiting_reconnect_sync_until: float = 0.0
         if self.qos_manager:
             try:
                 self.qos_manager.apply_all(sock=None, enabled=self.host_config["network_qos"], level=norm_qos)
@@ -1226,6 +1228,8 @@ class HostService:
             self._congestion_window = 2 if is_lan else max(3, min(8, self._compute_bdp_target_window()))
         self._consecutive_frame_congested = 0
         self._consecutive_frame_healthy = 0
+        if hasattr(self.capture, "wan_congested"):
+            self.capture.wan_congested = False
         self.capture.keepalive_interval = 0.0
         self.capture._last_encoded_frame = None
         if hasattr(self.capture, "video_bitrate_kbps"):
@@ -1248,6 +1252,9 @@ class HostService:
             target_kbps = int(min(24000, base_kbps * (1.0 + (px_scale - 1.0) * 0.65)))
             if is_lan:
                 target_kbps = min(28000, int(target_kbps * 1.5))
+            elif bool(getattr(self, "_using_proxy", False)):
+                proxy_cap = int(4500 * min(1.5, px_scale))
+                target_kbps = min(target_kbps, proxy_cap)
             self._preset_base_bitrate_kbps = target_kbps
             self.capture.video_bitrate_kbps = target_kbps
             target_enc_fps = 120 if self.uncapped_fps else max(30, min(240, int(round(1.0 / max(0.001, self.frame_interval)))))
@@ -1438,12 +1445,18 @@ class HostService:
         queue_delay_ms = max(0.0, frame_rtt_ms - baseline)
         ewma_queue_delay = max(0.0, self._ewma_frame_rtt_ms - baseline)
 
-        # True congestion only when queueing delay exceeds threshold (or uncalibrated extreme RTT >= 290ms)
-        is_congested = (
-            queue_delay_ms >= 110.0
-            or ewma_queue_delay >= 95.0
-            or (self._base_rtt_ms <= 0.0 and frame_rtt_ms >= 290.0)
-        )
+        # During the short post-connect/reconnect slow-start warmup grace, avoid collapsing cwnd/bitrate on the
+        # initial IDR keyframe handshake RTT unless extreme sustained queueing (>= 350ms) is observed.
+        in_grace = time.perf_counter() < float(getattr(self, "_reconnect_grace_until", 0.0) or 0.0)
+        if in_grace:
+            is_congested = (queue_delay_ms >= 350.0 or frame_rtt_ms >= 650.0)
+        else:
+            # True congestion only when queueing delay exceeds threshold (or uncalibrated extreme RTT >= 290ms)
+            is_congested = (
+                queue_delay_ms >= 110.0
+                or ewma_queue_delay >= 95.0
+                or (self._base_rtt_ms <= 0.0 and frame_rtt_ms >= 290.0)
+            )
         if is_congested:
             self._on_pipeline_congestion(frame_rtt_ms=frame_rtt_ms, queue_delay_ms=max(queue_delay_ms, ewma_queue_delay))
         elif ewma_queue_delay < 60.0:
@@ -1488,7 +1501,10 @@ class HostService:
             if self._base_rtt_ms <= 0.0 or self.last_rtt_ms < self._base_rtt_ms:
                 self._base_rtt_ms = self.last_rtt_ms
         has_custom_fps = bool((getattr(self, "custom_fps_limit", 0) and self.custom_fps_limit > 0) or getattr(self, "uncapped_fps", False))
+        in_grace = time.perf_counter() < float(getattr(self, "_reconnect_grace_until", 0.0) or 0.0)
         if rtt_ms > 240:
+            if in_grace:
+                return
             self._client_is_lan = False
             self._consecutive_high_rtt += 1
             self._consecutive_low_rtt = 0
@@ -1530,7 +1546,16 @@ class HostService:
             if not has_custom_fps and self.active_preset not in ("ultra_120", "extreme_144", "native_120_1to1", "eco", "grayscale") and self.frame_interval < (1.0 / 60.0):
                 self.frame_interval = 1.0 / 60.0
 
-    def negotiate_optimal_display_profile(self, client_w: int, client_h: int, client_fps: int = 60, client_dpr: float = 1.0, prefer_crisp: bool = False) -> dict:
+    def negotiate_optimal_display_profile(
+        self,
+        client_w: int,
+        client_h: int,
+        client_fps: int = 60,
+        client_dpr: float = 1.0,
+        prefer_crisp: bool = False,
+        preferred_preset: Optional[str] = None,
+        preserve_cwnd: bool = False,
+    ) -> dict:
         """
         Negotiates optimal resolution & frame profile between Host monitor and Client screen.
         When prefer_crisp=True (live sync_display_profile sessions), never downgrades >=60Hz displays to blurry speed_60.
@@ -1538,7 +1563,16 @@ class HostService:
         host_w, host_h = self.capture.resolution
         is_lan = self.is_local_or_lan()
 
-        if prefer_crisp:
+        valid_presets = {
+            "eco", "speed_60", "crisp_hd", "native_1to1", "grayscale",
+            "ultra_120", "extreme_144", "native_120_1to1", "wan_60_turbo",
+            "crisp_2k_4k", "balanced",
+        }
+        pref_clean = str(preferred_preset or "").strip().lower()
+        if pref_clean in valid_presets:
+            recommended = pref_clean
+            suggested_scale = "1to1" if pref_clean in ("native_1to1", "native_120_1to1") else "fit"
+        elif prefer_crisp:
             if client_w >= host_w and client_h >= host_h:
                 recommended = "native_1to1"
                 suggested_scale = "1to1"
@@ -1562,7 +1596,7 @@ class HostService:
                 recommended = "balanced"
                 suggested_scale = "fit"
 
-        applied = self.apply_quality_preset(recommended)
+        applied = self.apply_quality_preset(recommended, preserve_cwnd=preserve_cwnd)
         if not ((getattr(self, "custom_fps_limit", 0) and self.custom_fps_limit > 0) or getattr(self, "uncapped_fps", False)):
             if client_fps >= 120 or (client_fps >= 60 and is_lan):
                 self.frame_interval = 1.0 / 120.0
@@ -1936,6 +1970,14 @@ class HostService:
                     await asyncio.sleep(0.02)
                     continue
 
+                # Briefly hold continuous raw-MJPEG flooding right after reconnect while sync_display_profile
+                # arrives (~20-50ms) to enable H.264/VP8 MKV1 + MKD1 (prevents TCP slow-start bufferbloat!).
+                if self._awaiting_reconnect_sync_until > 0.0:
+                    if time.perf_counter() < self._awaiting_reconnect_sync_until and not getattr(self.capture, "video_codec_enabled", False):
+                        await asyncio.sleep(0.01)
+                        continue
+                    self._awaiting_reconnect_sync_until = 0.0
+
                 cur_uncapped = getattr(self, "uncapped_fps", False)
                 cur_interval = self.frame_interval
                 if cur_uncapped != last_known_uncapped or abs(cur_interval - last_known_interval) > 1e-7:
@@ -2294,8 +2336,23 @@ class HostService:
                     self._base_rtt_ms = 0.0
                     self._ewma_frame_rtt_ms = 0.0
                     self._buf_high_since = 0.0
+                    self._last_buf_shed_ts = 0.0
                     self._consecutive_high_rtt = 0
                     self._consecutive_low_rtt = 0
+                    now_conn = time.perf_counter()
+                    self._reconnect_grace_until = now_conn + 2.5
+                    # Hold continuous raw-MJPEG flooding for up to 350ms on BOTH initial connect and reconnect
+                    # until sync_display_profile arrives and enables H.264/VP8 MKV1 + MKD1 (cleared immediately on sync).
+                    self._awaiting_reconnect_sync_until = now_conn + 0.35
+                    if hasattr(self.capture, "wan_congested"):
+                        self.capture.wan_congested = False
+                    if self.audio_queue is not None:
+                        while not self.audio_queue.empty():
+                            try:
+                                self.audio_queue.get_nowait()
+                            except Exception:
+                                break
+                    self._reset_opus_encoder()
                     # Conservative slow-start window on connect/reconnect prevents 2MB TCP burst & >1000ms RTT spikes;
                     # BDP ACK samples smoothly ramp cwnd up once real link capacity is confirmed.
                     self._congestion_window = 2 if self.is_local_or_lan() else 3
@@ -2463,6 +2520,11 @@ class HostService:
                         self._last_sent_frame_ref = None
                         self._ewma_frame_rtt_ms = 0.0
                         self._congestion_window = 2
+                        self._buf_high_since = 0.0
+                        self._last_buf_shed_ts = 0.0
+                        self._awaiting_reconnect_sync_until = 0.0
+                        if hasattr(self.capture, "wan_congested"):
+                            self.capture.wan_congested = False
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
                         if self.frame_queue is not None:
@@ -3189,6 +3251,16 @@ class HostService:
 
                 # Auto-Negotiate & Sync Optimal Resolution
                 elif ev_type == "sync_display_profile":
+                    self._awaiting_reconnect_sync_until = 0.0
+                    self._buf_high_since = 0.0
+                    self._last_buf_shed_ts = 0.0
+                    self._consecutive_frame_congested = 0
+                    self._consecutive_high_rtt = 0
+                    if hasattr(self.capture, "wan_congested"):
+                        self.capture.wan_congested = False
+                    is_reconn_sync = bool(event.get("is_reconnect", False))
+                    if is_reconn_sync:
+                        self._reconnect_grace_until = max(float(getattr(self, "_reconnect_grace_until", 0.0) or 0.0), time.perf_counter() + 2.0)
                     if hasattr(self.capture, "sync_monitors_if_changed"):
                         self.capture.sync_monitors_if_changed(force=True)
                         self.capture.consume_display_topology_changed()
@@ -3211,6 +3283,8 @@ class HostService:
                         want_vp8 = bool(caps.get("webcodecs_vp8", False))
                         want_hevc = bool(caps.get("webcodecs_hevc", False))
                         init_kbps = int(min(24000, (14000 if self.is_local_or_lan() else 5500) * (1.0 + (px_scale_init - 1.0) * 0.75)))
+                        if bool(getattr(self, "_using_proxy", False)) and not self.is_local_or_lan():
+                            init_kbps = min(init_kbps, int(4500 * min(1.5, px_scale_init)))
                         self.capture.set_video_codec_enabled(
                             enabled=bool(want_h264 or want_vp8 or want_hevc),
                             prefer_h264=want_h264,
@@ -3226,7 +3300,15 @@ class HostService:
                         self._apply_fps_target(fl, uncapped=is_unc)
                     if self._initial_os_resolution is None:
                         self._initial_os_resolution = tuple(self.capture.resolution)
-                    res_payload = self.negotiate_optimal_display_profile(c_w, c_h, c_fps, client_dpr=c_dpr, prefer_crisp=True)
+                    res_payload = self.negotiate_optimal_display_profile(
+                        c_w,
+                        c_h,
+                        c_fps,
+                        client_dpr=c_dpr,
+                        prefer_crisp=True,
+                        preferred_preset=event.get("preferred_preset"),
+                        preserve_cwnd=is_reconn_sync,
+                    )
                     await ws.send(json.dumps(res_payload))
                     if bool(caps.get("webrtc_p2p", False)) and AIORTC_AVAILABLE:
                         sess_id = str(event.get("sessionId") or event.get("session_id") or "default")
@@ -4149,6 +4231,11 @@ class HostService:
                         self._last_sent_frame_ref = None
                         self._ewma_frame_rtt_ms = 0.0
                         self._congestion_window = 2
+                        self._buf_high_since = 0.0
+                        self._last_buf_shed_ts = 0.0
+                        self._awaiting_reconnect_sync_until = 0.0
+                        if hasattr(self.capture, "wan_congested"):
+                            self.capture.wan_congested = False
                         if self.ack_event is not None and not self.ack_event.is_set():
                             self.ack_event.set()
                         for wt in list(self._webrtc_tasks):
