@@ -1300,7 +1300,8 @@ class TestAllOptionsParity(unittest.TestCase):
                 # 2. Clicking STOP SERVICE when UAC/SCM stop FAILS must keep UI honest (_is_running=True)
                 api._external_worker_mode = "system_service"
                 api._is_running = True
-                with patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
+                with patch("host_agent.gui_agent.sys.platform", "win32"), \
+                     patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
                      patch("host_agent.windows_service.read_system_worker_state", return_value=None), \
                      patch("host_agent.gui_agent.stop_windows_service_and_wait", return_value=(False, "UAC denied")) as mock_stop_fail:
                     api.stop_service(stop_external=True)
@@ -1308,7 +1309,8 @@ class TestAllOptionsParity(unittest.TestCase):
                     self.assertTrue(api._is_running, "GUI must NOT flip to stopped if System Service failed to stop")
 
                 # 3. Clicking STOP SERVICE when System Service stop SUCCEEDS flips _is_running=False
-                with patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
+                with patch("host_agent.gui_agent.sys.platform", "win32"), \
+                     patch("host_agent.gui_agent.is_windows_service_running", return_value=False), \
                      patch("host_agent.windows_service.read_system_worker_state", return_value=None), \
                      patch("host_agent.gui_agent.stop_windows_service_and_wait", return_value=(True, "Stopped")) as mock_stop_ok:
                     api.stop_service(stop_external=True)
