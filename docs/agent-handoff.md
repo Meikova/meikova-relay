@@ -516,3 +516,18 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `web-client/css/style.css` & `relay-server/public/css/style.css`: Excluded `.cockpit-input`, `.chat-input-field`, and `#mobileVirtualInput` from global `input:focus`; added strict `.cockpit-input-wrap .cockpit-input` focus/font/autofill overrides; hid native browser password reveal/clear icons (`input::-ms-reveal, input::-ms-clear`); preserved `.menu-search-input` left icon padding and `.meta-group-input` chevron padding on mobile.
   - `tests/test_all_options_parity.py`: Added `test_cockpit_pin_maxlength_32_and_zero_double_border_css`.
 - **Verification:** `node --check`, `unittest` (`test_all_options_parity`, `test_i18n`, `test_deck_responsive`, `test_pwa_manifest`, `test_desktop_client`, `test_security_penetration`: **49/49 PASS, 17.081s, Exit Code 0**), plus real headless Microsoft Edge CDP computed-style & visual verification (`pinMaxLen: 32`, `pinBoxShadow: "none"`, `pinBorderWidth: "0px"`, `pinFontSize: "13.8px"`).
+
+
+---
+
+## 32. Unified Host GUI Control Over Pre-Existing Windows System Service & Headless Workers
+- **Root Cause:**
+  1. When `MeikovaRelayService` (Session 0 SCM + Session-1 `NT AUTHORITY\SYSTEM` `--system-worker`) was already running, `HostApi.start_service()` returned early without assigning `self._host_service`. Clicking **Stop Service** (`HostApi.stop_service()`) only checked `if self._host_service:`, silently flipping the UI to `STOPPED` while `MeikovaRelayService` and its worker stayed `ONLINE` on the dashboard.
+  2. Non-service `--headless` workers grabbed `MeikovaRelayHost_AppMutex` and GUI `IPC_PORT = 48123`, causing double-clicking `MeikovaRelayHost.exe` to exit immediately without opening the management window.
+  3. GUI loaded `%LOCALAPPDATA%\MeikovaRelayHost\config.json` without reconciling the live running Service's `C:\ProgramData\MeikovaRelayHost\config.json`, causing displayed Room ID/Account to diverge from the online card (`service_running` was also absent from `get_deployment_status()`).
+- **Fixes:**
+  - `host_agent/deployment_manager.py`: Added `get_windows_service_state()`, `is_windows_service_running()`, `find_external_host_worker_pids()`, `stop_windows_service_and_wait()` (UAC-aware with stuck-worker fallback), `start_windows_service_and_wait()`, added `"service_running"` to `get_deployment_status()`, and passed `--config` on elevated `--install-admin`.
+  - `host_agent/gui_agent.py`: Separated `WORKER_IPC_PORT = 48124` from `IPC_PORT = 48123` and `MeikovaRelayHost_HeadlessWorkerMutex` / `MeikovaRelayHost_SystemWorkerMutex` from `MeikovaRelayHost_AppMutex`; added `_reconcile_external_worker_config()`, `_start_external_worker_poller()`, real `STATE`/`RELOAD_CONFIG`/`DISCONNECT_CLIENT`/`CHAT_SEND`/`STOP` worker IPC (blocking unauthenticated loopback `STOP` and omitting `pin` in `STATE` on `is_system_worker=True` per OWASP A01); made `stop_service()` genuinely stop `MeikovaRelayService` / headless workers (staying `'ready'` if UAC/SCM stop fails); passed `stop_external=False` when merely closing the GUI window so 24/7 Services persist; added `--stop-system-service`, `--start-system-service`, `--restart-system-service` CLI commands.
+  - `host_agent/gui_view.html`: Added `dep_srv_paused` state, `window.__onDeploymentUpdated`, and `window.__onConfigSynced`.
+  - `tests/test_all_options_parity.py`: Added `test_gui_manages_existing_system_service_and_headless_worker`.
+- **Verification:** `py_compile`, `unittest` (`test_all_options_parity`, `test_cross_platform_agent`, `test_deployment_manager`, `test_flapping_connection`, `test_host_chat`, `test_gui_i18n`, `test_leak_regression`: **70/70 PASS, 4.199s, Exit Code 0**), rebuilt `relay-server/agent-package.zip`.

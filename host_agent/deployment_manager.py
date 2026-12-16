@@ -538,7 +538,8 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
         return False, "Chỉ hỗ trợ hệ điều hành Windows"
 
     if not is_current_user_admin():
-        elevated = elevate_and_execute("--install-admin")
+        cfg_arg = f' --config "{source_config_path}"' if source_config_path else ""
+        elevated = elevate_and_execute(f"--install-admin{cfg_arg}")
         if elevated:
             return True, "Đang mở cửa sổ UAC yêu cầu quyền Quản trị viên..."
         return False, "Người dùng đã từ chối cấp quyền Administrator (UAC)"
@@ -691,9 +692,10 @@ def is_hkcu_run_enabled() -> bool:
         return False
 
 
-def is_windows_service_installed() -> bool:
+def get_windows_service_state() -> str:
+    """Returns 'running', 'pending', 'stopped', or 'not_installed' for MeikovaRelayService."""
     if sys.platform != "win32":
-        return False
+        return "not_installed"
     try:
         res = subprocess.run(
             ["sc.exe", "query", SERVICE_NAME],
@@ -702,9 +704,166 @@ def is_windows_service_installed() -> bool:
             check=False,
             creationflags=WIN_NO_WINDOW
         )
-        return res.returncode == 0
+        if res.returncode != 0:
+            return "not_installed"
+        out = (res.stdout or "").upper()
+        if "RUNNING" in out:
+            return "running"
+        if "START_PENDING" in out or "STOP_PENDING" in out or "PAUSED" in out:
+            return "pending"
+        return "stopped"
     except Exception:
-        return False
+        return "not_installed"
+
+
+def is_windows_service_installed() -> bool:
+    return get_windows_service_state() != "not_installed"
+
+
+def is_windows_service_running() -> bool:
+    return get_windows_service_state() in ("running", "pending")
+
+
+def find_external_host_worker_pids(exclude_pid: Optional[int] = None) -> list:
+    """Finds PIDs of other running MeikovaRelayHost headless/system worker processes (supports legacy builds too)."""
+    my_pid = int(exclude_pid if exclude_pid is not None else os.getpid())
+    pids = []
+    if sys.platform == "win32":
+        try:
+            ps_cmd = (
+                "Get-CimInstance Win32_Process -Filter \"Name LIKE 'MeikovaRelayHost%'\" "
+                "-ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--(headless|service-headless|service-mode|system-worker)\\b' } "
+                "| Select-Object -ExpandProperty ProcessId"
+            )
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+                creationflags=WIN_NO_WINDOW,
+            )
+            for line in (res.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pid = int(line)
+                    if pid > 0 and pid != my_pid and pid not in pids:
+                        pids.append(pid)
+        except Exception:
+            pass
+    return pids
+
+
+def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
+    """Stops MeikovaRelayService and waits until both SCM and Session-1 SYSTEM worker fully exit.
+    Elevates via UAC automatically if invoked from a non-Admin GUI process."""
+    if sys.platform != "win32":
+        return False, "Only supported on Windows"
+    import time as _time
+    try:
+        from host_agent.windows_service import read_system_worker_state, get_worker_state_path
+    except ImportError:
+        try:
+            from windows_service import read_system_worker_state, get_worker_state_path
+        except ImportError:
+            read_system_worker_state = lambda: None
+            get_worker_state_path = lambda: get_admin_install_dir() / "worker_state.json"
+
+    if not is_windows_service_running() and read_system_worker_state() is None:
+        return True, "Windows Service đã ở trạng thái dừng."
+
+    if not is_current_user_admin():
+        elevated = elevate_and_execute("--stop-system-service")
+        if not elevated:
+            return False, "Cần cấp quyền Administrator (UAC) để dừng Dịch vụ Hệ thống 24/7."
+        deadline = _time.monotonic() + max(timeout, 6.0)
+        while _time.monotonic() < deadline:
+            if not is_windows_service_running() and read_system_worker_state() is None:
+                return True, "Đã dừng Dịch vụ Hệ thống 24/7."
+            _time.sleep(0.25)
+        return False, "Dịch vụ Hệ thống 24/7 vẫn đang chạy (UAC bị hủy hoặc chưa kịp dừng)."
+
+    if is_windows_service_installed():
+        manage_windows_service("stop")
+
+    deadline = _time.monotonic() + timeout
+    halfway = _time.monotonic() + min(4.0, timeout * 0.5)
+    forced_kill = False
+    while _time.monotonic() < deadline:
+        srv_running = is_windows_service_running()
+        worker_st = read_system_worker_state()
+        if not srv_running and worker_st is None:
+            return True, "Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7."
+        if not forced_kill and _time.monotonic() >= halfway:
+            forced_kill = True
+            # Recover if Session-0 wrapper or Session-1 SYSTEM worker hung during stop
+            subprocess.run(
+                ["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe"],
+                capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+            )
+            if worker_st and worker_st.get("pid"):
+                subprocess.run(
+                    ["taskkill.exe", "/F", "/PID", str(worker_st["pid"])],
+                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                )
+            for wp in find_external_host_worker_pids():
+                subprocess.run(
+                    ["taskkill.exe", "/F", "/PID", str(wp)],
+                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+                )
+        _time.sleep(0.25)
+
+    try:
+        ws_path = get_worker_state_path()
+        if ws_path.exists() and read_system_worker_state() is None:
+            ws_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    ok = (not is_windows_service_running()) and (read_system_worker_state() is None)
+    return ok, ("Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7." if ok else "Không thể dừng Dịch vụ Hệ thống 24/7 trong thời gian chờ.")
+
+
+def start_windows_service_and_wait(source_config_path: Optional[Path] = None, timeout: float = 8.0) -> Tuple[bool, str]:
+    """Syncs config and starts MeikovaRelayService, waiting until SCM and Session-1 SYSTEM worker are alive."""
+    if sys.platform != "win32":
+        return False, "Only supported on Windows"
+    import time as _time
+    try:
+        from host_agent.windows_service import read_system_worker_state
+    except ImportError:
+        try:
+            from windows_service import read_system_worker_state
+        except ImportError:
+            read_system_worker_state = lambda: None
+
+    if not is_windows_service_installed():
+        return False, "Windows Service chưa được cài đặt."
+
+    if not is_current_user_admin():
+        cfg_arg = f' --config "{source_config_path}"' if source_config_path else ""
+        elevated = elevate_and_execute(f"--start-system-service{cfg_arg}")
+        if not elevated:
+            return False, "Cần cấp quyền Administrator (UAC) để bật Dịch vụ Hệ thống 24/7."
+        deadline = _time.monotonic() + max(timeout, 6.0)
+        while _time.monotonic() < deadline:
+            if is_windows_service_running() and read_system_worker_state() is not None:
+                return True, "Đã bật lại Dịch vụ Hệ thống 24/7."
+            _time.sleep(0.25)
+        if is_windows_service_running():
+            return True, "Đã gửi lệnh bật Dịch vụ Hệ thống 24/7."
+        return False, "Không thể bật Dịch vụ Hệ thống 24/7 (UAC bị hủy hoặc lỗi khởi động)."
+
+    if source_config_path:
+        sync_config_to_program_data(source_config_path)
+    ok, msg = manage_windows_service("start")
+    if not ok and "1056" not in (msg or "") and not is_windows_service_running():
+        return False, msg or "Không thể khởi động MeikovaRelayService."
+    deadline = _time.monotonic() + timeout
+    while _time.monotonic() < deadline:
+        if read_system_worker_state() is not None:
+            return True, "Dịch vụ Hệ thống 24/7 đang hoạt động."
+        _time.sleep(0.25)
+    return is_windows_service_running(), "Dịch vụ Hệ thống 24/7 đã khởi động."
 
 
 def manage_windows_service(action: str = "install", start_type: str = "auto", source_config_path: Optional[Path] = None) -> Tuple[bool, str]:
@@ -830,15 +989,18 @@ def get_deployment_status() -> Dict[str, Any]:
         eng = create_platform_engine(sys.platform)
         user_installed = is_task_scheduler_autostart_enabled() or is_hkcu_run_enabled() or eng.is_autostart_enabled()
         service_installed = is_windows_service_installed() or eng.is_service_installed()
+        service_running = is_windows_service_running() if sys.platform == "win32" else bool(service_installed)
         exe_name = eng.get_executable_name()
     except Exception:
         user_installed = is_task_scheduler_autostart_enabled() or is_hkcu_run_enabled()
         service_installed = is_windows_service_installed()
+        service_running = is_windows_service_running()
         exe_name = "MeikovaRelayHost.exe"
     return {
         "is_admin": is_current_user_admin(),
         "user_installed": bool(user_installed),
         "service_installed": bool(service_installed),
+        "service_running": bool(service_running),
         "user_exe_path": str(get_user_install_dir() / exe_name),
         "admin_exe_path": str(get_admin_install_dir() / exe_name)
     }

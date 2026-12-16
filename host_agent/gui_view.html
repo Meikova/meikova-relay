@@ -1355,6 +1355,7 @@
         dep_btn_remove: "GỠ BỎ",
         dep_btn_install: "CÀI ĐẶT",
         dep_srv_active: "● ĐANG HOẠT ĐỘNG (Dịch vụ 24/7)",
+        dep_srv_paused: "● ĐÃ CÀI ĐẶT (Đang tạm dừng)",
         dep_srv_inactive: "○ Chưa cài đặt",
         dep_btn_remove_srv: "GỠ SERVICE",
         dep_btn_install_srv: "CÀI SERVICE",
@@ -1435,6 +1436,7 @@
         dep_btn_remove: "REMOVE",
         dep_btn_install: "INSTALL",
         dep_srv_active: "● RUNNING (24/7 Service)",
+        dep_srv_paused: "● INSTALLED (Paused)",
         dep_srv_inactive: "○ Not installed",
         dep_btn_remove_srv: "REMOVE SERVICE",
         dep_btn_install_srv: "INSTALL SERVICE",
@@ -1690,10 +1692,12 @@
       const statusAdmin = document.getElementById('statusTierAdmin');
       const btnAdmin = document.getElementById('btnActionAdmin');
       if (dep.service_installed) {
-        cardAdmin?.classList.add('active-installed');
+        const srvRunning = dep.service_running !== false;
+        cardAdmin?.classList.toggle('active-installed', srvRunning);
         if (statusAdmin) {
-          statusAdmin.innerText = t("dep_srv_active");
-          statusAdmin.className = "install-status mono active";
+          statusAdmin.innerText = srvRunning ? t("dep_srv_active") : t("dep_srv_paused");
+          statusAdmin.className = srvRunning ? "install-status mono active" : "install-status mono";
+          statusAdmin.style.color = srvRunning ? "" : "#F59E0B";
         }
         if (btnAdmin) btnAdmin.innerText = t("dep_btn_remove_srv");
       } else {
@@ -1701,6 +1705,7 @@
         if (statusAdmin) {
           statusAdmin.innerText = t("dep_srv_inactive");
           statusAdmin.className = "install-status mono";
+          statusAdmin.style.color = "";
         }
         if (btnAdmin) btnAdmin.innerText = dep.is_admin ? t("dep_btn_install_srv") : t("dep_btn_install_srv_uac");
       }
@@ -1919,6 +1924,25 @@
 
     window.__onLog = function(msg) {
       addLog(msg);
+    };
+
+    window.__onDeploymentUpdated = function(dep) {
+      updateDeploymentUI(dep);
+    };
+
+    window.__onConfigSynced = function(cfg) {
+      if (!cfg) return;
+      localConfig = Object.assign({}, localConfig, cfg);
+      if (cfg.room_id && document.getElementById('txtRoomId')) document.getElementById('txtRoomId').innerText = cfg.room_id;
+      if (cfg.pin && document.getElementById('txtPin')) document.getElementById('txtPin').innerText = cfg.pin;
+      if (cfg.account !== undefined && document.getElementById('inpAccount')) document.getElementById('inpAccount').value = cfg.account || '';
+      if (cfg.device_name && document.getElementById('inpDeviceName')) {
+        document.getElementById('inpDeviceName').value = cfg.device_name;
+        const kicker = document.getElementById('txtKicker');
+        if (kicker) kicker.innerText = t('kicker_fmt', { name: cfg.device_name });
+      }
+      if (cfg.perm_pin !== undefined && document.getElementById('inpPermPin')) document.getElementById('inpPermPin').value = cfg.perm_pin || '';
+      if ((cfg.relay_url || cfg.relay) && document.getElementById('inpRelay')) document.getElementById('inpRelay').value = cfg.relay_url || cfg.relay;
     };
 
     // Custom Titlebar & Window Controls

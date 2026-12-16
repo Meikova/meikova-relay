@@ -203,6 +203,10 @@ try:
         is_task_scheduler_autostart_enabled,
         manage_windows_service,
         is_windows_service_installed,
+        is_windows_service_running,
+        stop_windows_service_and_wait,
+        start_windows_service_and_wait,
+        find_external_host_worker_pids,
         install_user_tier,
         uninstall_user_tier,
         install_admin_tier,
@@ -231,6 +235,10 @@ except ModuleNotFoundError:
         is_task_scheduler_autostart_enabled,
         manage_windows_service,
         is_windows_service_installed,
+        is_windows_service_running,
+        stop_windows_service_and_wait,
+        start_windows_service_and_wait,
+        find_external_host_worker_pids,
         install_user_tier,
         uninstall_user_tier,
         install_admin_tier,
@@ -1606,6 +1614,17 @@ class MeikovaRelayHostGUI:
                 self.host_service.stop()
             except Exception:
                 pass
+            self.host_service = None
+
+        if sys.platform == "win32" and "unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1":
+            if is_windows_service_running():
+                ok_s, msg_s = stop_windows_service_and_wait(timeout=8.0)
+                if not ok_s:
+                    self._log(msg_s)
+                    return
+            resp_w = send_worker_ipc_command("STOP")
+            if resp_w:
+                time.sleep(0.4)
 
         PowerManager.prevent_sleep(False)
         self.is_running = False
@@ -1946,6 +1965,11 @@ class HostApi:
         self._is_quitting = False
         self._service_lock = threading.Lock()
         self._chat_window: Optional[HostChatWindow] = None
+        self._external_worker_mode: Optional[str] = None
+        self._external_worker_pid: Optional[int] = None
+        self._external_poll_stop = threading.Event()
+        self._external_poll_thread: Optional[threading.Thread] = None
+        self._reconcile_external_worker_config()
 
     @property
     def chat_window(self) -> Optional[HostChatWindow]:
@@ -1978,6 +2002,10 @@ class HostApi:
         self._chat_window = val
 
     def destroy(self):
+        try:
+            self._external_poll_stop.set()
+        except Exception:
+            pass
         if getattr(self, '_chat_window', None):
             try:
                 self._chat_window.destroy()
@@ -2133,13 +2161,123 @@ class HostApi:
                 pass
         return False
 
+    def _push_deployment_update(self):
+        try:
+            dep = get_deployment_status()
+            self._eval_js(f"window.__onDeploymentUpdated && window.__onDeploymentUpdated({json.dumps(dep)});")
+        except Exception:
+            pass
+
+    def _reconcile_external_worker_config(self) -> Optional[dict]:
+        """Synchronizes GUI displayed config with the currently running Windows Service or headless worker."""
+        if "unittest" in sys.modules or os.environ.get("MEIKOVA_TEST_MODE") == "1":
+            return None
+        try:
+            # 1. Check live Windows System Service (ProgramData\config.json is authoritative while running)
+            if sys.platform == "win32":
+                try:
+                    from host_agent.windows_service import read_system_worker_state, get_program_data_dir
+                except ImportError:
+                    from windows_service import read_system_worker_state, get_program_data_dir
+                worker_st = read_system_worker_state()
+                if worker_st is not None or is_windows_service_running():
+                    prog_cfg = get_program_data_dir() / "config.json"
+                    if prog_cfg.exists():
+                        try:
+                            live_cfg = json.loads(prog_cfg.read_text(encoding="utf-8-sig"))
+                            if isinstance(live_cfg, dict):
+                                for k in ("room_id", "pin", "perm_pin", "relay", "device_name", "account", "user_id", "fps", "quality", "stream_mode"):
+                                    if live_cfg.get(k) not in (None, ""):
+                                        self._config[k] = live_cfg[k]
+                                if live_cfg.get("relay"):
+                                    self._config["relay_url"] = live_cfg["relay"]
+                                # If ProgramData lacks account/user_id while local config has them, preserve local identity
+                                # and push update to GUI log so operator knows to click Save/Restart to relink!
+                                self._config["room_id"] = live_cfg.get("room_id") or self._config.get("room_id")
+                                self._config["pin"] = live_cfg.get("pin") or self._config.get("pin")
+                        except Exception:
+                            pass
+                    self._external_worker_mode = "system_service"
+                    self._external_worker_pid = int(worker_st.get("pid", 0)) if worker_st else None
+                    return worker_st or {"mode": "system_service"}
+            # 2. Check live user-mode headless worker via WORKER_IPC_PORT
+            state = _parse_worker_state_resp(send_worker_ipc_command("STATE", timeout=0.6))
+            if state:
+                for k in ("room_id", "pin", "account", "device_name", "relay"):
+                    if state.get(k) not in (None, ""):
+                        self._config[k] = state[k]
+                if state.get("relay"):
+                    self._config["relay_url"] = state["relay"]
+                self._external_worker_mode = "headless_worker"
+                self._external_worker_pid = int(state.get("pid", 0) or 0) or None
+                return state
+        except Exception as _rec_err:
+            logger.debug("[GUI] External worker reconcile skipped: %s", _rec_err)
+        return None
+
+    def _start_external_worker_poller(self):
+        if "unittest" in sys.modules or os.environ.get("MEIKOVA_TEST_MODE") == "1":
+            return
+        if self._external_poll_thread and self._external_poll_thread.is_alive():
+            return
+        self._external_poll_stop.clear()
+
+        def _poll_loop():
+            last_client = None
+            last_alive = True
+            while not self._external_poll_stop.is_set() and not getattr(self, "_is_quitting", False):
+                if not self._external_worker_mode or self._host_service is not None:
+                    break
+                try:
+                    alive = False
+                    state = _parse_worker_state_resp(send_worker_ipc_command("STATE", timeout=0.8))
+                    if state:
+                        alive = True
+                        client = state.get("connected_client")
+                        if client != last_client:
+                            last_client = client
+                            if client:
+                                self._connected_client_info = str(client)
+                                self._eval_js(f"window.__onClientConnected && window.__onClientConnected({json.dumps(self._connected_client_info)});")
+                            else:
+                                self._connected_client_info = None
+                                self._eval_js("window.__onClientDisconnected && window.__onClientDisconnected();")
+                    elif self._external_worker_mode == "system_service":
+                        try:
+                            from host_agent.windows_service import read_system_worker_state
+                        except ImportError:
+                            from windows_service import read_system_worker_state
+                        alive = bool(is_windows_service_running() or read_system_worker_state() is not None)
+                    elif self._external_worker_mode == "headless_worker":
+                        alive = len(find_external_host_worker_pids()) > 0
+                    if alive != last_alive:
+                        last_alive = alive
+                        if not alive:
+                            self._external_worker_mode = None
+                            self._external_worker_pid = None
+                            self._is_running = False
+                            self._connected_client_info = None
+                            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('stopped');")
+                            self._push_deployment_update()
+                            break
+                        else:
+                            self._is_running = True
+                            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
+                            self._push_deployment_update()
+                except Exception:
+                    pass
+                self._external_poll_stop.wait(2.0)
+
+        self._external_poll_thread = threading.Thread(target=_poll_loop, daemon=True, name="ExternalWorkerPoller")
+        self._external_poll_thread.start()
+
     def close_window(self):
         close_to_tray = self._config.get("close_to_tray", True)
         if close_to_tray and HAS_TRAY:
             self.minimize_to_tray()
         else:
             self._is_quitting = True
-            self.stop_service()
+            self.stop_service(stop_external=False)
             if self._tray_icon:
                 try:
                     self._tray_icon.stop()
@@ -2187,39 +2325,86 @@ class HostApi:
         self._config["perm_pin"] = perm_pin
         self._save_config()
 
-        # On Windows, if running elevated as Admin (not yet SYSTEM), automatically delegate the live relay
-        # session to LocalSystem Windows Service (Session-1 NT AUTHORITY\SYSTEM worker) so Lock Screen,
-        # UAC Secure Desktop, and SendSAS work 100% without ever being superseded by a user-level GUI process!
+        # Attach to any already-running System Service / headless worker first so GUI always manages
+        # the existing live process instead of launching a second competing connection!
         if (
-            sys.platform == "win32"
-            and "unittest" not in sys.modules
+            "unittest" not in sys.modules
             and os.environ.get("MEIKOVA_TEST_MODE") != "1"
         ):
             try:
-                try:
-                    from host_agent.windows_service import is_running_as_system, read_system_worker_state
-                except ImportError:
-                    from windows_service import is_running_as_system, read_system_worker_state
-                if not is_running_as_system():
-                    worker_st = read_system_worker_state()
-                    if worker_st is None and is_current_user_admin():
-                        # Running as Administrator -> install/start LocalSystem Service automatically!
-                        ok_adm, msg_adm = install_admin_tier(self._config_path)
-                        if ok_adm:
-                            for _ in range(15):
-                                worker_st = read_system_worker_state()
+                if sys.platform == "win32":
+                    try:
+                        from host_agent.windows_service import is_running_as_system, read_system_worker_state
+                    except ImportError:
+                        from windows_service import is_running_as_system, read_system_worker_state
+                    if not is_running_as_system():
+                        worker_st = read_system_worker_state()
+                        srv_running = is_windows_service_running()
+                        if worker_st is not None or srv_running:
+                            self._reconcile_external_worker_config()
+                            self._external_worker_mode = "system_service"
+                            self._external_worker_pid = int(worker_st.get("pid", 0)) if worker_st else None
+                            self._eval_js(f"window.__onConfigSynced && window.__onConfigSynced({json.dumps(self._config)});")
+                            self._start_external_worker_poller()
+                            self._push_deployment_update()
+                            self._log(
+                                f"[SYSTEM] Đã kết nối quản lý Windows Service 24/7 (LocalSystem, PID={self._external_worker_pid or 'SCM'}) "
+                                f"— Room {self._config.get('room_id', room_id)}."
+                            )
+                            self._on_service_status("ready")
+                            return
+                        # If Windows Service is installed (currently stopped) -> restart it cleanly instead of spawning duplicate user host!
+                        if is_windows_service_installed():
+                            ok_st, msg_st = start_windows_service_and_wait(self._config_path)
+                            if ok_st:
+                                self._reconcile_external_worker_config()
+                                self._external_worker_mode = "system_service"
+                                self._start_external_worker_poller()
+                                self._push_deployment_update()
+                                self._log(f"[SYSTEM] {msg_st}")
+                                self._on_service_status("ready")
+                                return
+                            self._log(f"[SYSTEM] {msg_st} — chuyển sang chạy chế độ người dùng trong GUI.")
+                        elif is_current_user_admin():
+                            # Fresh Admin launch without service installed -> auto-install LocalSystem Service for Lock Screen & UAC
+                            ok_adm, _msg_adm = install_admin_tier(self._config_path)
+                            if ok_adm:
+                                for _ in range(15):
+                                    worker_st = read_system_worker_state()
+                                    if worker_st is not None:
+                                        break
+                                    time.sleep(0.25)
                                 if worker_st is not None:
-                                    break
-                                time.sleep(0.25)
-                    if worker_st is not None:
-                        self._log(
-                            f"[SYSTEM] Dich vu Windows Service (LocalSystem, PID={worker_st.get('pid')}) "
-                            f"dang phuc vu Room {room_id} voi full quyen Man hinh khoa & UAC."
-                        )
-                        self._on_service_status("ready")
-                        return
+                                    self._external_worker_mode = "system_service"
+                                    self._external_worker_pid = int(worker_st.get("pid", 0)) or None
+                                    self._start_external_worker_poller()
+                                    self._push_deployment_update()
+                                    self._log(
+                                        f"[SYSTEM] Dich vu Windows Service (LocalSystem, PID={worker_st.get('pid')}) "
+                                        f"dang phuc vu Room {room_id} voi full quyen Man hinh khoa & UAC."
+                                    )
+                                    self._on_service_status("ready")
+                                    return
+                # Check already-running non-service headless worker (via WORKER_IPC_PORT or legacy PID scan)
+                hw_state = _parse_worker_state_resp(send_worker_ipc_command("STATE", timeout=0.6))
+                ext_pids = find_external_host_worker_pids() if not hw_state else []
+                if hw_state or ext_pids:
+                    if hw_state:
+                        self._reconcile_external_worker_config()
+                        self._eval_js(f"window.__onConfigSynced && window.__onConfigSynced({json.dumps(self._config)});")
+                        self._external_worker_pid = int(hw_state.get("pid", 0) or 0) or None
+                    else:
+                        self._external_worker_pid = ext_pids[0]
+                    self._external_worker_mode = "headless_worker"
+                    self._start_external_worker_poller()
+                    self._log(
+                        f"[DAEMON] Đã kết nối quản lý tiến trình chạy ngầm hiện có (PID={self._external_worker_pid}) "
+                        f"— Room {self._config.get('room_id', room_id)}."
+                    )
+                    self._on_service_status("ready")
+                    return
             except Exception as _sys_err:
-                logger.debug("[GUI] SYSTEM worker handoff check skipped: %s", _sys_err)
+                logger.debug("[GUI] External worker attach/handoff check skipped: %s", _sys_err)
 
         if self._config.get("keep_awake"):
             PowerManager.prevent_sleep(True)
@@ -2292,8 +2477,9 @@ class HostApi:
         self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
         self._log(self.t("log_service_started", room_id=room_id))
 
-    def stop_service(self):
+    def stop_service(self, stop_external: bool = True):
         with self._service_lock:
+            self._external_poll_stop.set()
             if self._host_service:
                 try:
                     self._host_service.stop()
@@ -2301,10 +2487,67 @@ class HostApi:
                     pass
                 self._host_service = None
 
+            if stop_external:
+                ext_mode = self._external_worker_mode
+                # 1. Stop Windows System Service (Session 0 SCM + Session-1 SYSTEM worker)
+                if sys.platform == "win32":
+                    try:
+                        from host_agent.windows_service import read_system_worker_state
+                    except ImportError:
+                        read_system_worker_state = lambda: None
+                    has_sys_service = (
+                        ext_mode == "system_service"
+                        or is_windows_service_running()
+                        or read_system_worker_state() is not None
+                    )
+                    if has_sys_service and "unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1":
+                        ok_stop, msg_stop = stop_windows_service_and_wait(timeout=8.0)
+                        if not ok_stop:
+                            self._is_running = True
+                            self._external_worker_mode = "system_service"
+                            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
+                            self._push_deployment_update()
+                            self._log(f"[SYSTEM] {msg_stop}")
+                            self._start_external_worker_poller()
+                            return
+                        self._log(f"[SYSTEM] {msg_stop}")
+                    elif ext_mode == "system_service":
+                        ok_stop, msg_stop = stop_windows_service_and_wait(timeout=8.0)
+                        if not ok_stop:
+                            self._is_running = True
+                            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
+                            self._push_deployment_update()
+                            self._log(f"[SYSTEM] {msg_stop}")
+                            return
+                # 2. Stop any running non-service headless worker (via WORKER_IPC_PORT 48124 + legacy PID fallback)
+                if (ext_mode == "headless_worker" or ("unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1")):
+                    ipc_resp = send_worker_ipc_command("STOP", timeout=1.2)
+                    if ipc_resp:
+                        deadline = time.monotonic() + 2.5
+                        while time.monotonic() < deadline:
+                            if not send_worker_ipc_command("STATUS", timeout=0.3):
+                                break
+                            time.sleep(0.15)
+                    if sys.platform == "win32" and "unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1":
+                        import subprocess as _sp
+                        for wp in find_external_host_worker_pids():
+                            try:
+                                _sp.run(
+                                    ["taskkill.exe", "/F", "/PID", str(wp)],
+                                    capture_output=True, check=False,
+                                    creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0x08000000),
+                                )
+                            except Exception:
+                                pass
+                self._external_worker_mode = None
+                self._external_worker_pid = None
+
             PowerManager.prevent_sleep(False)
             self._is_running = False
             self._connected_client_info = None
             self._eval_js("window.__onServiceStatus && window.__onServiceStatus('stopped');")
+            if stop_external:
+                self._push_deployment_update()
         self._log(self.t("log_service_stopped"))
 
     def _on_service_status(self, status: str, detail: str = ""):
@@ -2357,6 +2600,17 @@ class HostApi:
                     self.start_service()
                 except Exception:
                     pass
+        elif self._external_worker_mode and self._is_running:
+            resp = send_worker_ipc_command("RELOAD_CONFIG", timeout=1.5)
+            if not resp and reconnect and self._external_worker_mode == "system_service":
+                try:
+                    stop_windows_service_and_wait(timeout=8.0)
+                    start_windows_service_and_wait(self._config_path, timeout=8.0)
+                    self._external_worker_mode = "system_service"
+                    self._start_external_worker_poller()
+                    self._push_deployment_update()
+                except Exception:
+                    pass
 
     def renew_room(self) -> str:
         rand_id = generate_secure_room_id()
@@ -2391,6 +2645,12 @@ class HostApi:
             if self.chat_window:
                 self.chat_window.add_message("Bạn", text, is_local=True)
             return {"status": "ok" if ok else "warning", "sent": ok}
+        if self._external_worker_mode:
+            resp = send_worker_ipc_command(f"CHAT_SEND {text}", timeout=1.5)
+            if resp and resp.startswith("OK"):
+                if self.chat_window:
+                    self.chat_window.add_message("Bạn", text, is_local=True)
+                return {"status": "ok", "sent": True}
         return {"status": "error", "message": "Dịch vụ máy trạm chưa kết nối"}
 
     def get_chat_history(self) -> list:
@@ -2465,6 +2725,10 @@ class HostApi:
             except Exception:
                 pass
             self._host_service.has_active_client = False
+            self._on_client_disconnected()
+        elif self._external_worker_mode:
+            self._log(self.t("log_emergency_disconnect"))
+            send_worker_ipc_command("DISCONNECT_CLIENT", timeout=1.5)
             self._on_client_disconnected()
 
     def toggle_admin_elevation(self, is_on: bool) -> dict:
@@ -2848,31 +3112,48 @@ class SingleInstanceLock:
                 pass
 
 IPC_PORT = 48123
+WORKER_IPC_PORT = 48124
 
-def send_ipc_command(cmd: str) -> Optional[str]:
-    """Sends command to existing running instance on loopback port."""
+
+def send_ipc_command(cmd: str, port: int = IPC_PORT, timeout: float = 1.5) -> Optional[str]:
+    """Sends command to existing running instance (GUI on 48123 or background worker on 48124)."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(1.5)
-            s.connect(("127.0.0.1", IPC_PORT))
+            s.settimeout(timeout)
+            s.connect(("127.0.0.1", port))
             s.sendall(cmd.encode("utf-8") + b"\n")
-            return s.recv(4096).decode("utf-8").strip()
+            return s.recv(8192).decode("utf-8").strip()
     except Exception:
         return None
 
-def start_ipc_server(on_command_callback):
-    """Starts background TCP listener on 127.0.0.1:IPC_PORT for single-instance control."""
+
+def send_worker_ipc_command(cmd: str, timeout: float = 1.5) -> Optional[str]:
+    """Sends control command to the running headless / Session-1 SYSTEM worker IPC listener."""
+    return send_ipc_command(cmd, port=WORKER_IPC_PORT, timeout=timeout)
+
+
+def _parse_worker_state_resp(resp: Optional[str]) -> Optional[dict]:
+    if not resp or not resp.startswith("OK:STATE="):
+        return None
+    try:
+        return json.loads(resp[len("OK:STATE="):])
+    except Exception:
+        return None
+
+
+def start_ipc_server(on_command_callback, port: int = IPC_PORT):
+    """Starts background TCP listener on 127.0.0.1:<port> for single-instance/worker control."""
     def _worker():
         try:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind(("127.0.0.1", IPC_PORT))
+            srv.bind(("127.0.0.1", port))
             srv.listen(5)
             while True:
                 conn, _ = srv.accept()
                 try:
                     conn.settimeout(2.0)
-                    line = conn.recv(1024).decode("utf-8").strip()
+                    line = conn.recv(4096).decode("utf-8", errors="replace").strip()
                     res = on_command_callback(line)
                     conn.sendall(str(res).encode("utf-8") + b"\n")
                 except Exception:
@@ -2959,7 +3240,7 @@ def launch_webview_app(autostart: bool = False):
             api.minimize_to_tray()
             return False
         api._is_quitting = True
-        api.stop_service()
+        api.stop_service(stop_external=False)
         return True
 
     window.events.shown += on_shown
@@ -2984,7 +3265,7 @@ def launch_webview_app(autostart: bool = False):
                 except Exception:
                     pass
             try:
-                api.stop_service()
+                api.stop_service(stop_external=False)
             except Exception:
                 pass
             if window:
@@ -3047,7 +3328,7 @@ def launch_webview_app(autostart: bool = False):
                     except Exception:
                         pass
                 try:
-                    api.stop_service()
+                    api.stop_service(stop_external=False)
                 except Exception:
                     pass
                 if window:
@@ -3100,7 +3381,7 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
     cfg_file = config_override_path if (config_override_path and config_override_path.exists()) else _get_default_config_path()
     _attach_worker_file_logger(cfg_file.parent)
 
-    mutex_name = "MeikovaRelayHost_SystemWorkerMutex" if is_system_worker else "MeikovaRelayHost_AppMutex"
+    mutex_name = "MeikovaRelayHost_SystemWorkerMutex" if is_system_worker else "MeikovaRelayHost_HeadlessWorkerMutex"
     if _single_instance_lock is None:
         _single_instance_lock = SingleInstanceLock(mutex_name)
     if not _single_instance_lock.acquire():
@@ -3181,6 +3462,19 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
         InputInjector.set_block_input(True)
     if config.get("privacy_curtain") and is_current_user_admin():
         privacy_curtain.enable()
+    headless_client = {"info": None}
+
+    def _on_hl_client_connect(ev: dict):
+        u = (ev or {}).get("clientUser") or (ev or {}).get("username") or "Remote Operator"
+        ip = (ev or {}).get("clientIp") or "N/A"
+        headless_client["info"] = f"{u} ({ip})"
+
+    def _on_hl_client_disconnect():
+        headless_client["info"] = None
+
+    service.on_client_connect = _on_hl_client_connect
+    service.on_client_disconnect = _on_hl_client_disconnect
+
     chat_window = None
     if HostChatWindow:
         try:
@@ -3195,7 +3489,8 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
             chat_window = None
 
     def handle_headless_ipc(cmd: str) -> str:
-        c = cmd.strip().upper()
+        raw_cmd = (cmd or "").strip()
+        c = raw_cmd.upper()
         if c in ("CHAT", "OPEN_CHAT", "SHOW_CHAT"):
             if chat_window:
                 chat_window.show()
@@ -3206,14 +3501,86 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
                 chat_window.hide()
                 return "OK:CHAT_HIDDEN"
             return "ERR:NO_CHAT"
+        elif c.startswith("CHAT_SEND "):
+            txt = raw_cmd[len("CHAT_SEND "):].strip()
+            if txt and service:
+                ok = service.send_chat_message(txt)
+                if chat_window:
+                    chat_window.add_message("Bạn", txt, is_local=True)
+                return "OK:SENT" if ok else "ERR:NOT_CONNECTED"
+            return "ERR:EMPTY"
+        elif c == "DISCONNECT_CLIENT":
+            if service and service.ws and service.loop:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        service.ws.send(json.dumps({"type": "host_disconnect_clients", "room_id": service.room_id})),
+                        service.loop,
+                    )
+                    asyncio.run_coroutine_threadsafe(
+                        service.ws.send(json.dumps({"type": "client_disconnected", "room_id": service.room_id})),
+                        service.loop,
+                    )
+                except Exception:
+                    pass
+                service.has_active_client = False
+                return "OK:DISCONNECTED"
+            return "ERR:NOT_CONNECTED"
+        elif c == "RELOAD_CONFIG":
+            if service and cfg_file and cfg_file.exists():
+                try:
+                    new_cfg = _load_initial_config(cfg_file)
+                    prev_creds = (service.relay_url, service.room_id, service.pin, getattr(service, "perm_pin", ""))
+                    service.room_id = new_cfg.get("room_id") or service.room_id
+                    new_perm = str(new_cfg.get("perm_pin") or "").strip()
+                    service.perm_pin = new_perm
+                    service.pin = new_perm or new_cfg.get("pin") or service.pin
+                    service.device_name = new_cfg.get("device_name") or service.device_name
+                    service.account = new_cfg.get("account") if new_cfg.get("account") is not None else service.account
+                    service.user_id = new_cfg.get("user_id") if new_cfg.get("user_id") is not None else service.user_id
+                    service.relay_url = new_cfg.get("relay") or new_cfg.get("relay_url") or service.relay_url
+                    service.host_config.update(new_cfg)
+                    if "fps" in new_cfg:
+                        fv = int(new_cfg.get("fps") or 0)
+                        service._apply_fps_target(fv, uncapped=(fv <= 0))
+                    if "stream_mode" in new_cfg:
+                        service.stream_mode = HostService._normalize_stream_mode(new_cfg["stream_mode"])
+                    if hasattr(service, "apply_network_qos"):
+                        service.apply_network_qos()
+                    new_creds = (service.relay_url, service.room_id, service.pin, getattr(service, "perm_pin", ""))
+                    if new_creds != prev_creds and service.ws and service.loop:
+                        asyncio.run_coroutine_threadsafe(service.ws.close(), service.loop)
+                    return "OK:RELOADED"
+                except Exception as r_err:
+                    return f"ERR:{r_err}"
+            return "ERR:NO_CONFIG"
         elif c == "STOP":
+            # SECURITY (OWASP A01): Session-1 NT AUTHORITY\SYSTEM workers MUST be stopped via
+            # Windows SCM / UAC (--stop-system-service), never via unauthenticated loopback TCP.
+            if is_system_worker:
+                return "ERR:SYSTEM_SERVICE_REQUIRES_SCM"
             if service:
                 service.stop()
-            threading.Thread(target=lambda: (time.sleep(0.5), os._exit(0)), daemon=True).start()
+            threading.Thread(target=lambda: (time.sleep(0.4), os._exit(0)), daemon=True).start()
             return "OK:STOPPING"
+        elif c == "STATE":
+            state_payload = {
+                "pid": os.getpid(),
+                "mode": "system_service" if is_system_worker else "headless_worker",
+                "running": bool(service and getattr(service, "running", False)),
+                "room_id": service.room_id if service else room_id,
+                "account": service.account if service else account,
+                "device_name": service.device_name if service else device_name,
+                "relay": service.relay_url if service else relay_url,
+                "config_path": str(cfg_file),
+                "connected_client": headless_client["info"] if (service and getattr(service, "has_active_client", False)) else None,
+            }
+            if not is_system_worker:
+                state_payload["pin"] = service.pin if service else pin
+            return "OK:STATE=" + json.dumps(state_payload)
         elif c == "STATUS":
-            status = "RUNNING" if (service and service.is_running) else "INITIALIZING"
-            return f"OK:STATUS={status};ROOM={room_id};MODE=HEADLESS"
+            status = "RUNNING" if (service and getattr(service, "running", False)) else "INITIALIZING"
+            cur_room = service.room_id if service else room_id
+            return f"OK:STATUS={status};ROOM={cur_room};MODE={'SYSTEM' if is_system_worker else 'HEADLESS'}"
         elif c == "SHOW":
             if chat_window:
                 chat_window.show()
@@ -3221,7 +3588,7 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
             return "OK:HEADLESS_RUNNING"
         return "ERR:UNKNOWN_COMMAND"
 
-    start_ipc_server(handle_headless_ipc)
+    start_ipc_server(handle_headless_ipc, port=WORKER_IPC_PORT)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -3287,7 +3654,7 @@ def main():
             pass
 
     if "--chat" in sys.argv or "--open-chat" in sys.argv:
-        resp = send_ipc_command("CHAT")
+        resp = send_worker_ipc_command("CHAT") or send_ipc_command("CHAT")
         if resp and resp.startswith("OK"):
             print("[OK] Đã mở cửa sổ chat trên máy trạm.")
             sys.exit(0)
@@ -3509,18 +3876,30 @@ def main():
         time.sleep(0.6)
 
     if "--stop" in sys.argv or "--quit" in sys.argv:
-        resp = send_ipc_command("STOP")
-        if resp:
-            print(f"[OK] Đã gửi lệnh dừng tiến trình: {resp}")
+        responses = []
+        if is_windows_service_running() and is_current_user_admin():
+            ok_s, msg_s = stop_windows_service_and_wait(timeout=8.0)
+            responses.append(f"SYSTEM_SERVICE={'OK' if ok_s else 'FAIL'}:{msg_s}")
+        rw = send_worker_ipc_command("STOP")
+        if rw:
+            responses.append(f"WORKER={rw}")
+        rg = send_ipc_command("STOP")
+        if rg:
+            responses.append(f"GUI={rg}")
+        if responses:
+            print(f"[OK] Đã gửi lệnh dừng tiến trình: {'; '.join(responses)}")
             sys.exit(0)
         else:
             print("[INFO] Không có tiến trình máy trạm nào đang chạy.")
             sys.exit(0)
 
     if "--status" in sys.argv:
-        resp = send_ipc_command("STATUS")
+        resp = send_worker_ipc_command("STATUS") or send_ipc_command("STATUS")
         if resp:
             print(f"[OK] Trạng thái máy trạm: {resp}")
+            sys.exit(0)
+        elif is_windows_service_running():
+            print("[OK] Trạng thái máy trạm: SYSTEM_SERVICE=RUNNING")
             sys.exit(0)
         else:
             print("[INFO] Máy trạm đang dừng (offline).")
@@ -3545,6 +3924,22 @@ def main():
 
     if "--uninstall-admin" in sys.argv or "--uninstall-service" in sys.argv:
         ok, msg = uninstall_admin_tier()
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--stop-system-service" in sys.argv:
+        ok, msg = stop_windows_service_and_wait(timeout=8.0)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--start-system-service" in sys.argv:
+        ok, msg = start_windows_service_and_wait(explicit_cfg_path, timeout=8.0)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--restart-system-service" in sys.argv:
+        stop_windows_service_and_wait(timeout=8.0)
+        ok, msg = start_windows_service_and_wait(explicit_cfg_path, timeout=8.0)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         sys.exit(0 if ok else 1)
 
