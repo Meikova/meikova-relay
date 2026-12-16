@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.14.1"
+APP_VERSION = "1.14.2"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -102,7 +102,7 @@ def _resolve_doh(domain: str) -> Optional[str]:
     for ep in endpoints:
         try:
             req = urllib.request.Request(ep, headers={"Accept": "application/dns-json", "User-Agent": "MeikovaRelayDNS"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with urllib.request.urlopen(req, timeout=3.0, context=create_relay_ssl_context()) as resp:
                 data = json.loads(resp.read().decode())
                 for ans in data.get("Answer", []):
                     if ans.get("type") == 1:
@@ -267,6 +267,15 @@ def create_relay_ssl_context(allow_insecure: bool = False):
         return ctx
 
     ctx = ssl.create_default_context()
+    # Clear Python 3.13+ OpenSSL 3.x VERIFY_X509_STRICT so legitimate Windows-trusted enterprise proxy
+    # Root CAs lacking RFC 5280 Authority Key Identifier are not falsely rejected, while preserving
+    # strict CERT_REQUIRED + check_hostname + TLS >= 1.2 verification against rogue MITM certs.
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    partial_flag = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    if partial_flag:
+        ctx.verify_flags |= partial_flag
     try:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     except Exception:

@@ -10,6 +10,7 @@ import json
 import hashlib
 import hmac
 import shutil
+import ssl
 import urllib.parse
 import urllib.request
 import subprocess
@@ -67,6 +68,33 @@ def is_trusted_update_url(download_url: str, relay_url: str = "") -> bool:
     return False
 
 
+def _make_updater_ssl_context() -> ssl.SSLContext:
+    """Strict TLS >= 1.2 context trusting OS/Windows enterprise CAs without Python 3.13 VERIFY_X509_STRICT false positives."""
+    ctx = ssl.create_default_context()
+    strict_flag = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict_flag:
+        ctx.verify_flags &= ~strict_flag
+    partial_flag = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    if partial_flag:
+        ctx.verify_flags |= partial_flag
+    try:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        for store_name in ("ROOT", "CA"):
+            try:
+                for cert_bytes, encoding_type, trust in ssl.enum_certificates(store_name):
+                    if encoding_type == "x509_asn" and (trust is True or (isinstance(trust, set) and "1.3.6.1.5.5.7.3.1" in trust)):
+                        try:
+                            ctx.load_verify_locations(cadata=cert_bytes)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+    return ctx
+
+
 def _extract_github_asset_sha256(asset_dict: dict) -> str:
     """Extracts 64-hex SHA-256 digest from GitHub Release asset metadata (e.g. 'sha256:<hex>')."""
     raw = str((asset_dict or {}).get("digest") or "").strip().lower()
@@ -88,7 +116,7 @@ def _check_github_latest_release(current_version: str, timeout: float = 5.0) -> 
                 "Accept": "application/vnd.github+json",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_make_updater_ssl_context()) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
                 tag = str(data.get("tag_name") or "").strip()
@@ -122,7 +150,7 @@ def check_for_updates(relay_url: str, current_version: str, timeout: float = 5.0
             http_base = relay_url.replace("ws://", "http://").replace("wss://", "https://").rstrip("/")
             api_url = f"{http_base}/api/version"
             req = urllib.request.Request(api_url, headers={"User-Agent": f"MeikovaRelayHost/{current_version}"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=_make_updater_ssl_context()) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     remote_version = data.get("version", "")
@@ -219,7 +247,7 @@ def apply_update(
         # Download update with chunked stream (90s timeout for ~80MB GitHub asset over WAN)
         expected_size: Optional[int] = None
         req = urllib.request.Request(download_url, headers={"User-Agent": "MeikovaRelayAutoUpdater"})
-        with urllib.request.urlopen(req, timeout=90.0) as resp, open(str(temp_update), "wb") as out:
+        with urllib.request.urlopen(req, timeout=90.0, context=_make_updater_ssl_context()) as resp, open(str(temp_update), "wb") as out:
             cl_header = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
             if cl_header and str(cl_header).strip().isdigit():
                 expected_size = int(str(cl_header).strip())

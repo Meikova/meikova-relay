@@ -489,3 +489,16 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Full CI suite `python -m unittest discover -s tests -p "test_*.py"`: **352/352 PASS (175.680s, 1 skipped, Exit Code 0)**.
   - Post-bump `v1.14.1`: Rebuilt `relay-server/agent-package.zip` (67 files), `node --check`, `py_compile`, and `test_flapping_connection` + `test_all_options_parity` (**30/30 PASS, 3.073s, Exit Code 0**).
 - **Release:** Bumped to `v1.14.1`, tagged `v1.14.1`, pushed `origin main` and `origin v1.14.1` with `[build] [release]`.
+
+
+---
+
+## 30. Fix Corporate Proxy TLS Rejection on Python 3.13 (`Missing Authority Key Identifier` / `VERIFY_X509_STRICT`) — Release `v1.14.2`
+- **Root Cause:** On corporate workstations behind TLS-inspecting proxies (e.g. `10.0.252.28:8080` with IT-installed Root CA in Windows `ROOT` store), Python 3.13's `ssl.create_default_context()` enables `ssl.VERIFY_X509_STRICT` by default, falsely rejecting legitimate Windows-trusted enterprise CAs lacking RFC 5280 `Authority Key Identifier` (`[SSL: CERTIFICATE_VERIFY_FAILED] Missing Authority Key Identifier`).
+- **Fixes:**
+  - `host_agent/host_service.py`: Cleared `ssl.VERIFY_X509_STRICT` and enabled `ssl.VERIFY_X509_PARTIAL_CHAIN` inside `create_relay_ssl_context()` while preserving strict `CERT_REQUIRED`, `check_hostname = True`, `TLS >= 1.2`, and Windows OS `ROOT`/`CA` trust verification. Also passed `create_relay_ssl_context()` to `_resolve_doh()`.
+  - `host_agent/auto_updater.py`: Added `_make_updater_ssl_context()` with the same strict-but-enterprise-CA-compatible TLS settings across all `urlopen()` calls so auto-updates also work cleanly behind corporate proxies.
+  - `web-client/js/app.js` & `relay-server/server.js`: Upgraded Windows PowerShell install one-liner (`c515954`) to auto-inherit corporate proxy from `HKEY_USERS` even inside elevated Admin PowerShell (zero `$` quoting bug) and honored `%HTTPS_PROXY%` in `agent-package.zip` fallback.
+  - `tests/test_all_options_parity.py`: Added regression assertions verifying `CERT_REQUIRED`, `check_hostname`, and `VERIFY_X509_STRICT` cleared on both `create_relay_ssl_context()` and `_make_updater_ssl_context()`.
+- **Verification (Exit Code 0):** `py_compile`, `node --check`, and `test_all_options_parity` + `test_deployment_manager` + `test_flapping_connection` + `test_connection_stability` (**45/45 PASS, 3.338s, Exit Code 0**).
+- **Release:** Bumped to `v1.14.2`, rebuilt `relay-server/agent-package.zip`, tagged `v1.14.2`, pushed `origin main` and `origin v1.14.2` with `[build] [release]`.

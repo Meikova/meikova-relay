@@ -1194,10 +1194,16 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertTrue(host_sess.verify_sdp_fingerprint(sample_sdp, vres["clientFpTag"], direction="c2h"))
         self.assertFalse(host_sess.verify_sdp_fingerprint(sample_sdp.replace("AA:BB", "FF:00"), vres["clientFpTag"], direction="c2h"))
 
-        # --- 2. P0: Strict TLS (No Auto CERT_NONE) & Auto-Updater Whitelist + SHA-256 ---
+        # --- 2. P0: Strict TLS (No Auto CERT_NONE, No Python 3.13 VERIFY_X509_STRICT False Positive) & Auto-Updater Whitelist + SHA-256 ---
+        from host_agent.auto_updater import _make_updater_ssl_context
         ctx = create_relay_ssl_context(allow_insecure=False)
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
         self.assertTrue(ctx.check_hostname)
+        self.assertFalse(bool(ctx.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0)), "Must clear Python 3.13 VERIFY_X509_STRICT so Windows-trusted corporate CAs lacking AKI work with full CERT_REQUIRED")
+        upd_ctx = _make_updater_ssl_context()
+        self.assertEqual(upd_ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(upd_ctx.check_hostname)
+        self.assertFalse(bool(upd_ctx.verify_flags & getattr(ssl, "VERIFY_X509_STRICT", 0)))
         self.assertTrue(is_trusted_update_url("https://github.com/Meikova/meikova-relay/releases/latest/download/MeikovaRelayHost.exe"))
         self.assertTrue(is_trusted_update_url("https://meikova-relay.onrender.com/api/download/MeikovaRelayHost.exe", relay_url="wss://meikova-relay.onrender.com"))
         self.assertFalse(is_trusted_update_url("http://github.com/Meikova/meikova-relay/releases/latest/download/MeikovaRelayHost.exe"))
