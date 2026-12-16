@@ -631,4 +631,20 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Verification:** `node --check` on `web-client/js/app.js` and `web-client/js/i18n.js` passed (`Exit Code 0`), and `-W error::ResourceWarning -m unittest tests.test_system_hotkeys tests.test_i18n tests.test_all_options_parity tests.test_pwa_manifest tests.test_20_point_upgrade tests.test_zero_bufferbloat_flow_control tests.test_desktop_client` passed (**75 tests in 19.912s — OK, Exit Code 0**).
 
 
+---
+
+## 39. PyInstaller `_MEI*` / `gui_view.html` / `init.tcl` Crash Fix & `LocalSystem` Lock Fallback (`[build]`)
+- **Root Cause:**
+  1. When PyInstaller 6 `--onefile` `MeikovaRelayHost.exe` relaunched a replacement binary (`auto_updater.apply_update` before `os._exit(0)`, `deployment_manager.self_deploy_if_needed` before `sys.exit(0)`, or UAC `elevate_and_execute`), the child inherited `_PYI_PARENT_PROCESS_LEVEL`, `_PYI_APPLICATION_HOME_DIR`, `_PYI_ARCHIVE_FILE`, `TCL_LIBRARY`, and `TK_LIBRARY`. The child reused the parent's `%TEMP%\_MEI*` folder, which the exiting parent bootloader immediately deleted, crashing startup with `FileNotFoundError: gui_view.html not found` followed by `_tkinter.TclError: Can't find a usable init.tcl`.
+  2. When running as a `LocalSystem` `--system-worker` service, `user32.LockWorkStation()` fails without an interactive console token.
+- **Fixes:**
+  - `host_agent/auto_updater.py`: Added `PYINSTALLER_ENV_KEYS` and `get_clean_pyinstaller_env()` (stripping `_PYI_*`, `_MEIPASS*`, `TCL_LIBRARY`, `TK_LIBRARY` and setting `PYINSTALLER_RESET_ENVIRONMENT="1"`), passed in `apply_update()`.
+  - `host_agent/deployment_manager.py`: Reused `get_clean_pyinstaller_env()` in `self_deploy_if_needed()` and sanitized PyInstaller env keys around `ShellExecuteW` in `elevate_and_execute()`.
+  - `host_agent/gui_agent.py`: Added `_maybe_respawn_with_clean_pyinstaller_env()` self-heal when frozen child boots with a deleted `_MEIPASS` (including from older pre-fix parent `.exe` auto-updates) and wrapped the `tk.Tk()` fallback with clean respawn/error dialog instead of an unhandled crash traceback.
+  - `host_agent/input_injector.py`: Added `WTSQueryUserToken` + `CreateProcessAsUserW` (`System32\rundll32.exe user32.dll,LockWorkStation`) fallback with 64-bit `argtypes`/`restype` for `LocalSystem` workstation lock.
+  - `tests/test_deployment_manager.py` & `tests/test_system_hotkeys.py`: Added regression tests for clean PyInstaller env isolation, `gui_agent` self-heal/fallback guard, and `LocalSystem` lock fallback.
+- **Verification:** `py_compile`, rebuilt `relay-server/agent-package.zip` (`1,039,661 bytes`), and `-W error::ResourceWarning -m unittest tests.test_deployment_manager tests.test_system_hotkeys tests.test_block_input_hooks tests.test_build_packaging tests.test_all_options_parity`: **59 tests in 10.307s — OK (Exit Code 0)**.
+
+
+
 

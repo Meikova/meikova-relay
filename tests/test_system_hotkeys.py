@@ -74,5 +74,51 @@ class TestSystemHotkeys(unittest.TestCase):
         self.assertIn("combo: 'lock'", web_js)
         self.assertIn("Ctrl+Alt+Shift+L", web_i18n)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows LocalSystem LockWorkStation WTS fallback")
+    def test_localsystem_lock_workstation_wts_fallback(self):
+        import ctypes
+        from unittest.mock import MagicMock
+        import host_agent.input_injector as ii_mod
+
+        fake_user32 = MagicMock()
+        fake_user32.LockWorkStation.return_value = 0
+        fake_k32 = MagicMock()
+        fake_k32.WTSGetActiveConsoleSessionId.return_value = 1
+        fake_wts = MagicMock()
+        fake_wts.WTSQueryUserToken.return_value = 1
+        fake_adv = MagicMock()
+        fake_adv.CreateProcessAsUserW.return_value = 1
+
+        def _fake_windll(dll_name, **_kw):
+            low = dll_name.lower()
+            if "kernel32" in low:
+                return fake_k32
+            if "wtsapi32" in low:
+                return fake_wts
+            if "advapi32" in low:
+                return fake_adv
+            return MagicMock()
+
+        orig_test_mode = ii_mod.os.environ.get("MEIKOVA_TEST_MODE")
+        try:
+            ii_mod.os.environ["MEIKOVA_TEST_MODE"] = "0"
+            with patch.dict(sys.modules), \
+                 patch.object(ii_mod, "user32", fake_user32), \
+                 patch.object(ctypes, "WinDLL", side_effect=_fake_windll):
+                # Bypass unittest guard inside trigger_system_hotkey by mocking sys.modules
+                real_unittest = sys.modules.pop("unittest", None)
+                try:
+                    ok = ii_mod.InputInjector.trigger_system_hotkey("lock")
+                finally:
+                    if real_unittest is not None:
+                        sys.modules["unittest"] = real_unittest
+                self.assertTrue(ok)
+                fake_adv.CreateProcessAsUserW.assert_called_once()
+        finally:
+            if orig_test_mode is None:
+                ii_mod.os.environ.pop("MEIKOVA_TEST_MODE", None)
+            else:
+                ii_mod.os.environ["MEIKOVA_TEST_MODE"] = orig_test_mode
+
 if __name__ == "__main__":
     unittest.main()

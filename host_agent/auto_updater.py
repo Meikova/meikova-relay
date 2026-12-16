@@ -20,6 +20,27 @@ from typing import Optional, Dict, Any, Tuple, Callable
 
 WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 
+PYINSTALLER_ENV_KEYS = (
+    "_MEIPASS",
+    "_MEIPASS2",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+)
+
+
+def get_clean_pyinstaller_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Returns a copy of environment stripped of PyInstaller parent/onefile temp state
+    with PYINSTALLER_RESET_ENVIRONMENT=1 so child frozen binaries extract their own _MEI dir."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in PYINSTALLER_ENV_KEYS:
+        env.pop(key, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
 
 def parse_semver(ver_str: str) -> Tuple[int, ...]:
     """Parses a SemVer string into a comparable tuple of integers."""
@@ -305,11 +326,18 @@ def apply_update(
         clean_args = [a for a in raw_args if a != "--updated"]
         args = [str(target), "--updated"] + clean_args
 
-        # Spawn new binary detached from current console/job
+        # Spawn new binary detached from current console/job with isolated PyInstaller environment
+        # so parent bootloader exiting never deletes the _MEI temp dir used by the replacement binary!
         creation_flags = 0
         if sys.platform == "win32":
             creation_flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-        subprocess.Popen(args, cwd=str(target.parent), close_fds=True, creationflags=creation_flags)
+        subprocess.Popen(
+            args,
+            cwd=str(target.parent),
+            close_fds=True,
+            creationflags=creation_flags,
+            env=get_clean_pyinstaller_env(),
+        )
         # CRITICAL: os._exit(0) terminates the ENTIRE process even when invoked from AutoUpdateWorker daemon thread
         # (sys.exit(0) in a background thread only kills that thread, leaving the old GUI & mutex alive forever!).
         os._exit(0)

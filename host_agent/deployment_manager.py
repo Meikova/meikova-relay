@@ -50,10 +50,34 @@ def elevate_and_execute(args_str: str) -> bool:
     if sys.platform == "win32":
         try:
             import ctypes
+            import threading as _th
+            try:
+                from host_agent.auto_updater import PYINSTALLER_ENV_KEYS
+            except ImportError:
+                from auto_updater import PYINSTALLER_ENV_KEYS
             exe = sys.executable
-            ret = ctypes.windll.shell32.ShellExecuteW(
-                None, "runas", exe, args_str, None, 1
-            )
+            saved_pyi: Dict[str, Optional[str]] = {}
+            lock_attr = getattr(elevate_and_execute, "_env_lock", None)
+            if lock_attr is None:
+                lock_attr = _th.Lock()
+                setattr(elevate_and_execute, "_env_lock", lock_attr)
+            with lock_attr:
+                saved_pyi["PYINSTALLER_RESET_ENVIRONMENT"] = os.environ.get("PYINSTALLER_RESET_ENVIRONMENT")
+                for k in PYINSTALLER_ENV_KEYS:
+                    saved_pyi[k] = os.environ.pop(k, None)
+                os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+                try:
+                    ret = ctypes.windll.shell32.ShellExecuteW(
+                        None, "runas", exe, args_str, None, 1
+                    )
+                finally:
+                    for k in PYINSTALLER_ENV_KEYS:
+                        if saved_pyi.get(k) is not None:
+                            os.environ[k] = str(saved_pyi[k])
+                    if saved_pyi.get("PYINSTALLER_RESET_ENVIRONMENT") is not None:
+                        os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = str(saved_pyi["PYINSTALLER_RESET_ENVIRONMENT"])
+                    else:
+                        os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
             return ret > 32
         except Exception:
             return False
@@ -417,8 +441,12 @@ def self_deploy_if_needed(relaunch: bool = True) -> bool:
         register_firewall_rule(target_exe)
 
         if relaunch:
-            args = [str(target_exe)] + sys.argv[1:]
-            subprocess.Popen(args, cwd=str(target_dir), close_fds=True)
+            try:
+                from host_agent.auto_updater import get_clean_pyinstaller_env
+            except ImportError:
+                from auto_updater import get_clean_pyinstaller_env
+            args = [str(target_exe)] + [a for a in sys.argv[1:] if a != "--respawned-clean"]
+            subprocess.Popen(args, cwd=str(target_dir), close_fds=True, env=get_clean_pyinstaller_env())
             sys.exit(0)
         return True
     except Exception:

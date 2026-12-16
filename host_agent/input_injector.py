@@ -610,9 +610,75 @@ class InputInjector:
             elif combo in ("lock", "win_l"):
                 if user32 and hasattr(user32, "LockWorkStation"):
                     try:
-                        return bool(user32.LockWorkStation())
+                        if bool(user32.LockWorkStation()):
+                            return True
                     except Exception:
                         pass
+                # Fallback when running inside LocalSystem Session worker (LockWorkStation requires interactive user token)
+                try:
+                    import ctypes.wintypes as _wt
+                    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+                    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+                    k32.WTSGetActiveConsoleSessionId.restype = _wt.DWORD
+                    wts.WTSQueryUserToken.argtypes = [_wt.DWORD, ctypes.POINTER(_wt.HANDLE)]
+                    wts.WTSQueryUserToken.restype = _wt.BOOL
+                    k32.CloseHandle.argtypes = [_wt.HANDLE]
+                    k32.CloseHandle.restype = _wt.BOOL
+                    sid = k32.WTSGetActiveConsoleSessionId()
+                    if sid != 0xFFFFFFFF:
+                        utok = _wt.HANDLE()
+                        if wts.WTSQueryUserToken(sid, ctypes.byref(utok)):
+                            try:
+                                class _STARTUPINFOW(ctypes.Structure):
+                                    _fields_ = [
+                                        ("cb", _wt.DWORD), ("lpReserved", _wt.LPWSTR), ("lpDesktop", _wt.LPWSTR),
+                                        ("lpTitle", _wt.LPWSTR), ("dwX", _wt.DWORD), ("dwY", _wt.DWORD),
+                                        ("dwXSize", _wt.DWORD), ("dwYSize", _wt.DWORD), ("dwXCountChars", _wt.DWORD),
+                                        ("dwYCountChars", _wt.DWORD), ("dwFillAttribute", _wt.DWORD), ("dwFlags", _wt.DWORD),
+                                        ("wShowWindow", _wt.WORD), ("cbReserved2", _wt.WORD), ("lpReserved2", ctypes.c_void_p),
+                                        ("hStdInput", _wt.HANDLE), ("hStdOutput", _wt.HANDLE), ("hStdError", _wt.HANDLE),
+                                    ]
+                                class _PROC_INFO(ctypes.Structure):
+                                    _fields_ = [
+                                        ("hProcess", _wt.HANDLE), ("hThread", _wt.HANDLE),
+                                        ("dwProcessId", _wt.DWORD), ("dwThreadId", _wt.DWORD),
+                                    ]
+                                si = _STARTUPINFOW()
+                                si.cb = ctypes.sizeof(_STARTUPINFOW)
+                                si.lpDesktop = "winsta0\\default"
+                                pi = _PROC_INFO()
+                                rundll_path = os.path.join(
+                                    os.environ.get("SystemRoot", r"C:\Windows"),
+                                    "System32",
+                                    "rundll32.exe",
+                                )
+                                cmd_buf = ctypes.create_unicode_buffer(f'"{rundll_path}" user32.dll,LockWorkStation')
+                                adv.CreateProcessAsUserW.argtypes = [
+                                    _wt.HANDLE,
+                                    _wt.LPCWSTR,
+                                    _wt.LPWSTR,
+                                    ctypes.c_void_p,
+                                    ctypes.c_void_p,
+                                    _wt.BOOL,
+                                    _wt.DWORD,
+                                    ctypes.c_void_p,
+                                    _wt.LPCWSTR,
+                                    ctypes.POINTER(_STARTUPINFOW),
+                                    ctypes.POINTER(_PROC_INFO),
+                                ]
+                                adv.CreateProcessAsUserW.restype = _wt.BOOL
+                                ok_lock = adv.CreateProcessAsUserW(
+                                    utok, rundll_path, cmd_buf, None, None, False, 0x08000000, None, None, ctypes.byref(si), ctypes.byref(pi)
+                                )
+                                if ok_lock:
+                                    k32.CloseHandle(pi.hThread)
+                                    k32.CloseHandle(pi.hProcess)
+                                    return True
+                            finally:
+                                k32.CloseHandle(utok)
+                except Exception as ex:
+                    logger.debug(f"[InputInjector] WTS LockWorkStation fallback skipped: {ex}")
                 return False
 
             elif combo in ("taskmgr", "ctrl_shift_esc"):

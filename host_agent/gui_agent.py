@@ -221,6 +221,7 @@ try:
         apply_update,
         check_and_apply_update,
         start_auto_update_loop,
+        get_clean_pyinstaller_env,
     )
 except ModuleNotFoundError:
     from host_service import HostService
@@ -254,6 +255,7 @@ except ModuleNotFoundError:
         apply_update,
         check_and_apply_update,
         start_auto_update_loop,
+        get_clean_pyinstaller_env,
     )
 
 try:
@@ -3652,8 +3654,36 @@ def run_service_headless(
         logger.exception("[HeadlessWorker] Fatal service run error: %s", e)
         print(f"[ERROR] Service run error: {e}")
 
+def _maybe_respawn_with_clean_pyinstaller_env() -> bool:
+    """Self-heals if an older parent --onefile bootloader exited and wiped _MEIPASS before this child initialized."""
+    if not getattr(sys, "frozen", False) or "--respawned-clean" in sys.argv:
+        return False
+    meipass_str = str(getattr(sys, "_MEIPASS", "") or "")
+    meipass_missing = bool(meipass_str and not Path(meipass_str).is_dir())
+    res_missing = find_resource("gui_view.html") is None
+    if not meipass_missing and not res_missing:
+        return False
+    try:
+        if _single_instance_lock:
+            _single_instance_lock.release()
+    except Exception:
+        pass
+    try:
+        import subprocess as _sp
+        clean_args = [sys.executable, "--respawned-clean"] + [a for a in sys.argv[1:] if a != "--respawned-clean"]
+        cflags = (getattr(_sp, "DETACHED_PROCESS", 0x00000008) | getattr(_sp, "CREATE_NEW_PROCESS_GROUP", 0x00000200)) if sys.platform == "win32" else 0
+        _sp.Popen(clean_args, cwd=str(Path(sys.executable).resolve().parent), close_fds=True, creationflags=cflags, env=get_clean_pyinstaller_env())
+        os._exit(0)
+    except Exception:
+        return False
+    return True
+
+
 def main():
     ensure_interactive_desktop()
+
+    if _maybe_respawn_with_clean_pyinstaller_env():
+        return
 
     # Handle post-update cleanup when relaunched via --updated
     if "--updated" in sys.argv:
@@ -4074,6 +4104,8 @@ def main():
     try:
         launch_webview_app(autostart=autostart)
     except Exception as e:
+        if isinstance(e, FileNotFoundError) and _maybe_respawn_with_clean_pyinstaller_env():
+            return
         try:
             with open(get_app_data_dir() / "gui.log", "a", encoding="utf-8") as f:
                 import traceback
@@ -4082,29 +4114,49 @@ def main():
         except Exception:
             pass
         print(f"[WARN] WebView2 launch failed ({e}), falling back to Tkinter GUI.")
-        root = tk.Tk()
-        app = MeikovaRelayHostGUI(root)
-        def handle_tk_fallback_ipc(cmd: str) -> str:
-            c = cmd.strip().upper()
-            if c == "SHOW":
-                root.after(0, app._show_window)
-                return "OK:SHOWN"
-            elif c == "STOP":
-                root.after(0, app._exit_application)
-                return "OK:STOPPING"
-            elif c == "STATUS":
-                status = "RUNNING" if app.is_running else "STOPPED"
-                room = app.config.get("room_id", "N/A")
-                return f"OK:STATUS={status};ROOM={room}"
-            return "ERR:UNKNOWN_COMMAND"
-        start_ipc_server(handle_tk_fallback_ipc)
-        root.after(100, app._start_service)
-        if autostart:
-            if HAS_TRAY:
-                root.after(200, app._minimize_to_tray)
-            else:
-                root.after(200, root.withdraw)
-        root.mainloop()
+        try:
+            root = tk.Tk()
+            app = MeikovaRelayHostGUI(root)
+            def handle_tk_fallback_ipc(cmd: str) -> str:
+                c = cmd.strip().upper()
+                if c == "SHOW":
+                    root.after(0, app._show_window)
+                    return "OK:SHOWN"
+                elif c == "STOP":
+                    root.after(0, app._exit_application)
+                    return "OK:STOPPING"
+                elif c == "STATUS":
+                    status = "RUNNING" if app.is_running else "STOPPED"
+                    room = app.config.get("room_id", "N/A")
+                    return f"OK:STATUS={status};ROOM={room}"
+                return "ERR:UNKNOWN_COMMAND"
+            start_ipc_server(handle_tk_fallback_ipc)
+            root.after(100, app._start_service)
+            if autostart:
+                if HAS_TRAY:
+                    root.after(200, app._minimize_to_tray)
+                else:
+                    root.after(200, root.withdraw)
+            root.mainloop()
+        except Exception as tk_err:
+            if _maybe_respawn_with_clean_pyinstaller_env():
+                return
+            try:
+                log_p = get_app_data_dir() / "crash.log"
+                with open(log_p, "a", encoding="utf-8") as f:
+                    import traceback
+                    f.write(f"\n--- GUI FALLBACK CRASH AT {time.strftime('%Y-%m-%d %H:%M:%S')}: {tk_err} ---\n")
+                    traceback.print_exc(file=f)
+                if sys.platform == "win32":
+                    import ctypes
+                    ctypes.windll.user32.MessageBoxW(
+                        None,
+                        f"Meikova Relay Host không thể mở giao diện do thiếu tài nguyên tạm hoặc WebView2.\n\nVui lòng chạy lại tệp từ:\n{sys.executable}\n\nChi tiết: {e} / {tk_err}",
+                        "Meikova Relay Host",
+                        0x10,
+                    )
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()

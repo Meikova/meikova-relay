@@ -200,8 +200,31 @@ class TestDeploymentManager(unittest.TestCase):
 
             self.assertEqual(released, [True], "on_before_exit must run before spawning replacement binary")
             mock_popen.assert_called_once()
+            popen_env = mock_popen.call_args.kwargs.get("env") or {}
+            self.assertEqual(popen_env.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+            for k in ("_MEIPASS", "_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_PARENT_PROCESS_LEVEL", "TCL_LIBRARY", "TK_LIBRARY"):
+                self.assertNotIn(k, popen_env)
             mock_os_exit.assert_called_once_with(0)
             self.assertEqual((temp_path / ".installed_version").read_text(encoding="utf-8").strip(), "1.6.2")
+
+    def test_clean_pyinstaller_env_isolation_across_relaunch_paths(self):
+        """Verifies PyInstaller onefile temp vars (_MEI*/_PYI_*/TCL_LIBRARY) are stripped on child relaunches."""
+        from host_agent.auto_updater import get_clean_pyinstaller_env, PYINSTALLER_ENV_KEYS
+
+        polluted = {k: rf"C:\Temp\_MEI00007ddc2\{k}" for k in PYINSTALLER_ENV_KEYS}
+        polluted["SystemRoot"] = r"C:\Windows"
+        cleaned = get_clean_pyinstaller_env(polluted)
+        self.assertEqual(cleaned.get("PYINSTALLER_RESET_ENVIRONMENT"), "1")
+        self.assertEqual(cleaned.get("SystemRoot"), r"C:\Windows")
+        for k in PYINSTALLER_ENV_KEYS:
+            self.assertNotIn(k, cleaned)
+
+        dep_src = (PROJECT_ROOT / "host_agent" / "deployment_manager.py").read_text(encoding="utf-8")
+        gui_src = (PROJECT_ROOT / "host_agent" / "gui_agent.py").read_text(encoding="utf-8")
+        self.assertIn("get_clean_pyinstaller_env()", dep_src)
+        self.assertIn("PYINSTALLER_ENV_KEYS", dep_src)
+        self.assertIn("_maybe_respawn_with_clean_pyinstaller_env", gui_src)
+        self.assertIn("except Exception as tk_err:", gui_src)
 
     def test_verify_binary_integrity_rejects_truncated_pyinstaller_exe(self):
         """Verifies verify_binary_integrity rejects truncated Ctrl+C EXEs lacking PyInstaller MEI cookie or Content-Length."""
