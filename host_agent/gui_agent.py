@@ -205,6 +205,7 @@ try:
         is_windows_service_installed,
         is_windows_service_running,
         stop_windows_service_and_wait,
+        stop_all_external_workers_and_wait,
         start_windows_service_and_wait,
         find_external_host_worker_pids,
         install_user_tier,
@@ -237,6 +238,7 @@ except ModuleNotFoundError:
         is_windows_service_installed,
         is_windows_service_running,
         stop_windows_service_and_wait,
+        stop_all_external_workers_and_wait,
         start_windows_service_and_wait,
         find_external_host_worker_pids,
         install_user_tier,
@@ -1625,6 +1627,10 @@ class MeikovaRelayHostGUI:
             resp_w = send_worker_ipc_command("STOP")
             if resp_w:
                 time.sleep(0.4)
+            ok_ext, msg_ext = stop_all_external_workers_and_wait(timeout=8.0)
+            if not ok_ext:
+                self._log(f"[SYSTEM] {msg_ext}")
+                return
 
         PowerManager.prevent_sleep(False)
         self.is_running = False
@@ -2522,7 +2528,7 @@ class HostApi:
                             self._push_deployment_update()
                             self._log(f"[SYSTEM] {msg_stop}")
                             return
-                # 2. Stop any running non-service headless worker (via WORKER_IPC_PORT 48124 + legacy PID fallback)
+                # 2. Stop any running non-service headless / autostart / orphaned workers cleanly
                 if (ext_mode == "headless_worker" or ("unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1")):
                     ipc_resp = send_worker_ipc_command("STOP", timeout=1.2)
                     if ipc_resp:
@@ -2532,16 +2538,14 @@ class HostApi:
                                 break
                             time.sleep(0.15)
                     if sys.platform == "win32" and "unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1":
-                        import subprocess as _sp
-                        for wp in find_external_host_worker_pids():
-                            try:
-                                _sp.run(
-                                    ["taskkill.exe", "/F", "/PID", str(wp)],
-                                    capture_output=True, check=False,
-                                    creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0x08000000),
-                                )
-                            except Exception:
-                                pass
+                        ok_ext, msg_ext = stop_all_external_workers_and_wait(timeout=8.0)
+                        if not ok_ext:
+                            self._is_running = True
+                            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
+                            self._push_deployment_update()
+                            self._log(f"[SYSTEM] {msg_ext}")
+                            self._start_external_worker_poller()
+                            return
                 self._external_worker_mode = None
                 self._external_worker_pid = None
 
@@ -3381,7 +3385,11 @@ def _attach_worker_file_logger(log_dir: Path) -> Optional[Path]:
         return None
 
 
-def run_service_headless(config_override_path: Optional[Path] = None, is_system_worker: bool = False):
+def run_service_headless(
+    config_override_path: Optional[Path] = None,
+    is_system_worker: bool = False,
+    stop_event_handle: int = 0,
+):
     """Runs the host service headless in background (for Windows Service Session-1 SYSTEM worker or CLI daemon)."""
     global _single_instance_lock
     cfg_file = config_override_path if (config_override_path and config_override_path.exists()) else _get_default_config_path()
@@ -3596,6 +3604,44 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
 
     start_ipc_server(handle_headless_ipc, port=WORKER_IPC_PORT)
 
+    if is_system_worker and sys.platform == "win32":
+        stop_sig_path = cfg_file.parent / "stop.signal"
+
+        def _graceful_system_stop_watcher():
+            import ctypes as _ct
+            h_ev = int(stop_event_handle or 0)
+            k32 = _ct.windll.kernel32 if h_ev > 0 else None
+            while getattr(service, "running", True):
+                triggered = False
+                if h_ev > 0 and k32 is not None:
+                    try:
+                        if k32.WaitForSingleObject(h_ev, 120) == 0:
+                            triggered = True
+                    except Exception:
+                        time.sleep(0.12)
+                else:
+                    time.sleep(0.12)
+                if stop_sig_path.exists():
+                    triggered = True
+                if triggered:
+                    logger.info("[SYSTEM] Stop signal received -> closing WebSocket cleanly (host_closing) and exiting.")
+                    try:
+                        service.stop()
+                    except Exception:
+                        pass
+                    try:
+                        if _single_instance_lock:
+                            _single_instance_lock.release()
+                    except Exception:
+                        pass
+                    try:
+                        (cfg_file.parent / "worker_state.json").unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    os._exit(0)
+
+        threading.Thread(target=_graceful_system_stop_watcher, daemon=True, name="SystemStopWatcher").start()
+
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
@@ -3619,7 +3665,12 @@ def main():
 
     # Ensure %LOCALAPPDATA% deployment ONLY for interactive user-tier launches outside permanent/ProgramData dirs
     is_service_or_admin_cli = any(
-        flag in sys.argv for flag in ("--system-worker", "--service", "--install-admin", "--install-service", "--uninstall-admin", "--uninstall-service")
+        flag in sys.argv for flag in (
+            "--system-worker", "--service", "--install-admin", "--install-service",
+            "--uninstall-admin", "--uninstall-service",
+            "--stop-system-service", "--start-system-service", "--restart-system-service",
+            "--stop-all-workers", "--stop", "--quit",
+        )
     )
     if not is_service_or_admin_cli and "--no-deploy" not in sys.argv and "--in-place" not in sys.argv:
         try:
@@ -3697,12 +3748,21 @@ def main():
             logger.warning("[SCM] Windows service dispatcher fallback: %s", scm_err)
 
     explicit_cfg_path = None
+    stop_event_handle = 0
+    exclude_pids_arg: set = set()
     for idx, arg in enumerate(argv):
         nxt = argv[idx + 1] if idx + 1 < len(argv) and not argv[idx + 1].startswith("--") else ""
         if arg == "--config" and nxt:
             explicit_cfg_path = Path(nxt)
         elif arg == "--sas-event" and nxt:
             os.environ["MEIKOVA_SAS_EVENT_HANDLE"] = nxt
+        elif arg == "--stop-event" and nxt and nxt.isdigit():
+            stop_event_handle = int(nxt)
+        elif arg == "--exclude-pids" and nxt:
+            for part in nxt.split(","):
+                part = part.strip()
+                if part.isdigit() and int(part) > 0:
+                    exclude_pids_arg.add(int(part))
 
     cfg_file = explicit_cfg_path if explicit_cfg_path else _get_default_config_path()
     initial_config = _load_initial_config(cfg_file)
@@ -3856,7 +3916,11 @@ def main():
                 pass
 
     if "--system-worker" in sys.argv:
-        run_service_headless(config_override_path=cfg_file, is_system_worker=True)
+        run_service_headless(
+            config_override_path=cfg_file,
+            is_system_worker=True,
+            stop_event_handle=stop_event_handle,
+        )
         return
 
     # Chế độ headless cho background daemon / Windows service
@@ -3892,6 +3956,9 @@ def main():
         rg = send_ipc_command("STOP")
         if rg:
             responses.append(f"GUI={rg}")
+        ok_all, msg_all = stop_all_external_workers_and_wait(exclude_pids=exclude_pids_arg, timeout=8.0)
+        if not ok_all:
+            responses.append(f"WORKERS=FAIL:{msg_all}")
         if responses:
             print(f"[OK] Đã gửi lệnh dừng tiến trình: {'; '.join(responses)}")
             sys.exit(0)
@@ -3936,6 +4003,13 @@ def main():
     if "--stop-system-service" in sys.argv:
         ok, msg = stop_windows_service_and_wait(timeout=8.0)
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
+        sys.exit(0 if ok else 1)
+
+    if "--stop-all-workers" in sys.argv:
+        ok_svc, msg_svc = stop_windows_service_and_wait(timeout=8.0)
+        ok_ext, msg_ext = stop_all_external_workers_and_wait(exclude_pids=exclude_pids_arg, timeout=8.0)
+        ok = bool(ok_svc and ok_ext)
+        print(f"[{'OK' if ok else 'FAIL'}] {msg_svc} | {msg_ext}")
         sys.exit(0 if ok else 1)
 
     if "--start-system-service" in sys.argv:

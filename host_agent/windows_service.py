@@ -78,6 +78,25 @@ def get_worker_state_path() -> Path:
     return get_program_data_dir() / "worker_state.json"
 
 
+def get_stop_signal_path() -> Path:
+    return get_program_data_dir() / "stop.signal"
+
+
+def write_stop_signal() -> bool:
+    try:
+        get_stop_signal_path().write_text(str(time.time()), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def clear_stop_signal() -> None:
+    try:
+        get_stop_signal_path().unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def read_system_worker_state() -> Optional[dict]:
     """Reads Session-1 SYSTEM worker state written by WindowsSCMService if PID is alive."""
     p = get_worker_state_path()
@@ -269,6 +288,8 @@ if sys.platform == "win32":
     _kernel32.CreateEventW.restype = wintypes.HANDLE
     _kernel32.SetEvent.argtypes = [wintypes.HANDLE]
     _kernel32.SetEvent.restype = wintypes.BOOL
+    _kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+    _kernel32.ResetEvent.restype = wintypes.BOOL
     _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _kernel32.WTSGetActiveConsoleSessionId.argtypes = []
@@ -306,6 +327,7 @@ def spawn_session_system_worker(
     config_path: Path,
     sas_event_handle: int = 0,
     extra_script_path: Optional[Path] = None,
+    stop_event_handle: int = 0,
 ):
     """Duplicates LocalSystem primary token into target interactive console session_id and launches
     --system-worker inside winsta0\\default with inherited SAS kernel event handle.
@@ -349,15 +371,16 @@ def spawn_session_system_worker(
             kernel32.CloseHandle(h_dup_token)
             return None, 0
 
+        stop_flag = f" --stop-event {int(stop_event_handle)}" if int(stop_event_handle or 0) > 0 else ""
         if extra_script_path is not None and not getattr(sys, "frozen", False):
             cmd_str = (
                 f'"{exe_path}" "{extra_script_path}" --system-worker --no-deploy '
-                f'--config "{config_path}" --sas-event {int(sas_event_handle)}'
+                f'--config "{config_path}" --sas-event {int(sas_event_handle)}{stop_flag}'
             )
         else:
             cmd_str = (
                 f'"{exe_path}" --system-worker --no-deploy '
-                f'--config "{config_path}" --sas-event {int(sas_event_handle)}'
+                f'--config "{config_path}" --sas-event {int(sas_event_handle)}{stop_flag}'
             )
 
         si = STARTUPINFOW()
@@ -417,8 +440,10 @@ class WindowsSCMService:
         self._session_changed = threading.Event()
         self._status_handle = None
         self._worker_proc = None
+        self._worker_pid = 0
         self._worker_session = -1
         self._sas_event_handle = None
+        self._stop_worker_event_handle = None
         self._exit_for_update = False
 
     def _report_status(self, state: int, exit_code: int = 0, wait_hint: int = 0):
@@ -441,16 +466,36 @@ class WindowsSCMService:
             return
         if self._worker_proc:
             try:
-                _kernel32.TerminateProcess(self._worker_proc, 0)
-                _kernel32.WaitForSingleObject(self._worker_proc, 2500)
+                if self._stop_event.is_set():
+                    if self._stop_worker_event_handle:
+                        _kernel32.SetEvent(self._stop_worker_event_handle)
+                    write_stop_signal()
+                    _kernel32.WaitForSingleObject(self._worker_proc, 2500)
+                w_done = _kernel32.WaitForSingleObject(self._worker_proc, 0)
+                if w_done != WAIT_OBJECT_0:
+                    _kernel32.TerminateProcess(self._worker_proc, 0)
+                    _kernel32.WaitForSingleObject(self._worker_proc, 2500)
                 _kernel32.CloseHandle(self._worker_proc)
             except Exception:
                 pass
+            if self._worker_pid > 0:
+                try:
+                    import subprocess as _sp
+                    _sp.run(
+                        ["taskkill.exe", "/F", "/T", "/PID", str(self._worker_pid)],
+                        capture_output=True,
+                        check=False,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
             self._worker_proc = None
+            self._worker_pid = 0
         try:
             get_worker_state_path().unlink(missing_ok=True)
         except Exception:
             pass
+        clear_stop_signal()
 
     def _sas_listener_loop(self):
         if sys.platform != "win32" or not self._sas_event_handle:
@@ -479,6 +524,8 @@ class WindowsSCMService:
         sa.lpSecurityDescriptor = None
         sa.bInheritHandle = True
         self._sas_event_handle = kernel32.CreateEventW(ctypes.byref(sa), False, False, None)
+        self._stop_worker_event_handle = kernel32.CreateEventW(ctypes.byref(sa), True, False, None)
+        clear_stop_signal()
         ensure_software_sas_policy()
 
         sas_thread = threading.Thread(target=self._sas_listener_loop, daemon=True, name="MeikovaSASBroker")
@@ -515,16 +562,21 @@ class WindowsSCMService:
                         need_spawn = not self._stop_event.is_set()
 
                 if need_spawn and not self._stop_event.is_set():
+                    if self._stop_worker_event_handle:
+                        kernel32.ResetEvent(self._stop_worker_event_handle)
+                    clear_stop_signal()
                     exe_path, cfg_path, script_path = self._resolve_worker_paths()
-                    proc_h, _pid = spawn_session_system_worker(
+                    proc_h, pid_spawned = spawn_session_system_worker(
                         active_sid,
                         exe_path,
                         cfg_path,
                         sas_event_handle=int(self._sas_event_handle or 0),
                         extra_script_path=script_path,
+                        stop_event_handle=int(self._stop_worker_event_handle or 0),
                     )
                     if proc_h:
                         self._worker_proc = proc_h
+                        self._worker_pid = int(pid_spawned or 0)
                         self._worker_session = active_sid
                     else:
                         self._stop_event.wait(2.0)
@@ -540,6 +592,12 @@ class WindowsSCMService:
                 except Exception:
                     pass
                 self._sas_event_handle = None
+            if self._stop_worker_event_handle:
+                try:
+                    kernel32.CloseHandle(self._stop_worker_event_handle)
+                except Exception:
+                    pass
+                self._stop_worker_event_handle = None
 
     def run_dispatcher(self) -> bool:
         """Connects to Windows SCM. Returns True if hosted by SCM, False if launched interactively."""
@@ -560,7 +618,10 @@ class WindowsSCMService:
 
         def _ctrl_handler(control, event_type, event_data, context):
             if control in (SERVICE_CONTROL_STOP, SERVICE_CONTROL_SHUTDOWN):
-                self._report_status(SERVICE_STOP_PENDING, wait_hint=5000)
+                self._report_status(SERVICE_STOP_PENDING, wait_hint=6000)
+                if self._stop_worker_event_handle:
+                    _kernel32.SetEvent(self._stop_worker_event_handle)
+                write_stop_signal()
                 self._stop_event.set()
                 self._session_changed.set()
                 return 0
@@ -625,6 +686,7 @@ def run_windows_scm_service(service_name: str = SERVICE_NAME) -> bool:
 #   `MeikovaRelayHost.exe --system-worker` as NT AUTHORITY\SYSTEM, and brokers sas.dll!SendSAS(false).
 NATIVE_SCM_WRAPPER_CS = r'''
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.ServiceProcess;
@@ -638,11 +700,14 @@ namespace MeikovaRelaySvc {
         private Thread _supervisorThread;
         private Thread _sasThread;
         private IntPtr _sasEventHandle = IntPtr.Zero;
+        private IntPtr _stopWorkerEventHandle = IntPtr.Zero;
         private IntPtr _workerProcess = IntPtr.Zero;
+        private int _workerPid = 0;
         private uint _workerSession = 0xFFFFFFFF;
         private readonly string _baseDir;
         private readonly string _logPath;
         private readonly string _statePath;
+        private readonly string _stopSignalPath;
 
         private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
         private const uint TOKEN_DUPLICATE = 0x0002;
@@ -690,6 +755,12 @@ namespace MeikovaRelaySvc {
         private static extern IntPtr CreateEventW(ref SECURITY_ATTRIBUTES sa, bool manualReset, bool initialState, string name);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetEvent(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ResetEvent(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         private static extern uint WaitForSingleObject(IntPtr handle, uint ms);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -727,6 +798,7 @@ namespace MeikovaRelaySvc {
             _baseDir = AppDomain.CurrentDomain.BaseDirectory;
             _logPath = Path.Combine(_baseDir, "service.log");
             _statePath = Path.Combine(_baseDir, "worker_state.json");
+            _stopSignalPath = Path.Combine(_baseDir, "stop.signal");
         }
 
         private void Log(string msg) {
@@ -745,6 +817,7 @@ namespace MeikovaRelaySvc {
 
         protected override void OnStart(string[] args) {
             Log("Native MeikovaRelayService OnStart (LocalSystem SCM connected instantly).");
+            try { if (File.Exists(_stopSignalPath)) File.Delete(_stopSignalPath); } catch { }
             _stopEvent.Reset();
             _supervisorThread = new Thread(SuperviseLoop) { IsBackground = true, Name = "MeikovaSupervisor" };
             _supervisorThread.Start();
@@ -752,9 +825,13 @@ namespace MeikovaRelaySvc {
 
         protected override void OnStop() {
             Log("Native MeikovaRelayService OnStop.");
+            try { File.WriteAllText(_stopSignalPath, "stop"); } catch { }
+            if (_stopWorkerEventHandle != IntPtr.Zero) {
+                try { SetEvent(_stopWorkerEventHandle); } catch { }
+            }
             _stopEvent.Set();
             _sessionChanged.Set();
-            if (_supervisorThread != null) _supervisorThread.Join(4000);
+            if (_supervisorThread != null) _supervisorThread.Join(5000);
             TerminateWorker();
         }
 
@@ -783,16 +860,40 @@ namespace MeikovaRelaySvc {
             }
         }
 
+        private void KillProcessTree(int pid) {
+            if (pid <= 0) return;
+            try {
+                var psi = new ProcessStartInfo("taskkill.exe", "/F /T /PID " + pid) {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+                using (var p = Process.Start(psi)) {
+                    if (p != null) p.WaitForExit(2500);
+                }
+            } catch { }
+        }
+
         private void TerminateWorker() {
             if (_workerProcess != IntPtr.Zero) {
                 try {
-                    TerminateProcess(_workerProcess, 0);
-                    WaitForSingleObject(_workerProcess, 2500);
+                    if (_stopEvent.WaitOne(0)) {
+                        WaitForSingleObject(_workerProcess, 2500);
+                    }
+                    uint status = WaitForSingleObject(_workerProcess, 0);
+                    if (status != WAIT_OBJECT_0) {
+                        TerminateProcess(_workerProcess, 0);
+                        WaitForSingleObject(_workerProcess, 2000);
+                    }
                     CloseHandle(_workerProcess);
                 } catch { }
                 _workerProcess = IntPtr.Zero;
             }
+            if (_workerPid > 0) {
+                KillProcessTree(_workerPid);
+                _workerPid = 0;
+            }
             try { if (File.Exists(_statePath)) File.Delete(_statePath); } catch { }
+            try { if (File.Exists(_stopSignalPath)) File.Delete(_stopSignalPath); } catch { }
         }
 
         private bool SpawnSessionWorker(uint sessionId) {
@@ -819,7 +920,10 @@ namespace MeikovaRelaySvc {
                     Log("SetTokenInformation(SessionId=" + sessionId + ") failed: err=" + Marshal.GetLastWin32Error());
                     return false;
                 }
-                string cmd = "\"" + hostExe + "\" --system-worker --no-deploy --config \"" + cfgPath + "\" --sas-event " + _sasEventHandle.ToInt64();
+                try { if (File.Exists(_stopSignalPath)) File.Delete(_stopSignalPath); } catch { }
+                if (_stopWorkerEventHandle != IntPtr.Zero) ResetEvent(_stopWorkerEventHandle);
+                string stopArg = _stopWorkerEventHandle != IntPtr.Zero ? (" --stop-event " + _stopWorkerEventHandle.ToInt64()) : "";
+                string cmd = "\"" + hostExe + "\" --system-worker --no-deploy --config \"" + cfgPath + "\" --sas-event " + _sasEventHandle.ToInt64() + stopArg;
                 var si = new STARTUPINFO { cb = Marshal.SizeOf(typeof(STARTUPINFO)), lpDesktop = @"winsta0\default" };
                 PROCESS_INFORMATION pi;
                 if (!CreateProcessAsUserW(hDup, null, cmd, IntPtr.Zero, IntPtr.Zero, true, CREATE_NO_WINDOW, IntPtr.Zero, _baseDir, ref si, out pi)) {
@@ -828,6 +932,7 @@ namespace MeikovaRelaySvc {
                 }
                 CloseHandle(pi.hThread);
                 _workerProcess = pi.hProcess;
+                _workerPid = pi.dwProcessId;
                 _workerSession = sessionId;
                 string json = "{\n  \"pid\": " + pi.dwProcessId + ",\n  \"session_id\": " + sessionId + ",\n  \"is_system\": true,\n  \"config_path\": \"" + cfgPath.Replace("\\", "\\\\") + "\",\n  \"updated_at\": " + DateTimeOffset.UtcNow.ToUnixTimeSeconds() + "\n}\n";
                 try { File.WriteAllText(_statePath, json); } catch { }
@@ -843,6 +948,7 @@ namespace MeikovaRelaySvc {
             EnsureSoftwareSasPolicy();
             var sa = new SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(SECURITY_ATTRIBUTES)), lpSecurityDescriptor = IntPtr.Zero, bInheritHandle = true };
             _sasEventHandle = CreateEventW(ref sa, false, false, null);
+            _stopWorkerEventHandle = CreateEventW(ref sa, true, false, null);
             _sasThread = new Thread(SasLoop) { IsBackground = true, Name = "MeikovaSASBroker" };
             _sasThread.Start();
 
@@ -868,6 +974,7 @@ namespace MeikovaRelaySvc {
                             GetExitCodeProcess(_workerProcess, out exitCode);
                             CloseHandle(_workerProcess);
                             _workerProcess = IntPtr.Zero;
+                            _workerPid = 0;
                             Log("Worker exited (code=" + exitCode + "); respawning...");
                             if (_stopEvent.WaitOne(exitCode == 42 ? 600 : 1500)) break;
                             needSpawn = true;
@@ -886,6 +993,10 @@ namespace MeikovaRelaySvc {
                 if (_sasEventHandle != IntPtr.Zero) {
                     CloseHandle(_sasEventHandle);
                     _sasEventHandle = IntPtr.Zero;
+                }
+                if (_stopWorkerEventHandle != IntPtr.Zero) {
+                    CloseHandle(_stopWorkerEventHandle);
+                    _stopWorkerEventHandle = IntPtr.Zero;
                 }
             }
         }

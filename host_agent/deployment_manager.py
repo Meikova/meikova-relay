@@ -388,7 +388,12 @@ def self_deploy_if_needed(relaunch: bool = True) -> bool:
     if not is_frozen:
         return False
 
-    if any(f in sys.argv for f in ("--system-worker", "--service", "--install-admin", "--install-service", "--uninstall-admin", "--uninstall-service")):
+    if any(f in sys.argv for f in (
+        "--system-worker", "--service", "--install-admin", "--install-service",
+        "--uninstall-admin", "--uninstall-service",
+        "--stop-system-service", "--start-system-service", "--restart-system-service",
+        "--stop-all-workers", "--stop", "--quit",
+    )):
         return False
 
     current_exe = Path(sys.executable).resolve()
@@ -547,31 +552,10 @@ def install_admin_tier(source_config_path: Optional[Path] = None) -> Tuple[bool,
     try:
         admin_dir = get_admin_install_dir()
         src_cfg = source_config_path or (get_user_install_dir() / "config.json")
-        # Stop existing LocalSystem service FIRST so ProgramData binaries aren't file-locked during update
-        if is_windows_service_installed():
-            manage_windows_service("stop")
-            import time as _time
-            stopped = False
-            for _ in range(15):
-                q = subprocess.run(
-                    ["sc.exe", "query", SERVICE_NAME],
-                    capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW
-                )
-                if "STOPPED" in (q.stdout or "").upper():
-                    stopped = True
-                    break
-                _time.sleep(0.2)
-            if not stopped:
-                # Recover from a legacy stuck START_PENDING service (NOT_STOPPABLE) by terminating old service processes
-                subprocess.run(
-                    ["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe"],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
-                )
-                subprocess.run(
-                    ["taskkill.exe", "/F", "/FI", "SESSION eq 0", "/IM", "MeikovaRelayHost.exe"],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
-                )
-                _time.sleep(0.6)
+        # Stop existing LocalSystem service & orphaned workers gracefully first so ProgramData binaries aren't locked
+        if is_windows_service_installed() or find_external_host_worker_pids(include_all_workers=True):
+            stop_windows_service_and_wait(timeout=6.0)
+            stop_all_external_workers_and_wait(timeout=5.0)
 
         exe_path = copy_exe_to_dir(admin_dir, src_cfg, overwrite_config=True)
         sync_config_to_program_data(src_cfg)
@@ -724,15 +708,74 @@ def is_windows_service_running() -> bool:
     return get_windows_service_state() in ("running", "pending")
 
 
-def find_external_host_worker_pids(exclude_pid: Optional[int] = None) -> list:
-    """Finds PIDs of other running MeikovaRelayHost headless/system worker processes (supports legacy builds too)."""
-    my_pid = int(exclude_pid if exclude_pid is not None else os.getpid())
-    pids = []
+def get_own_meikova_process_family() -> set:
+    """Returns current PID + parent/ancestor PIDs (including PyInstaller --onefile bootloader parent)
+    so worker cleanup never kills the running GUI itself."""
+    family = {os.getpid()}
+    try:
+        ppid = int(os.getppid() or 0)
+        if ppid > 0:
+            family.add(ppid)
+    except Exception:
+        pass
     if sys.platform == "win32":
         try:
             ps_cmd = (
+                f"$cur={os.getpid()}; $out=@(); "
+                "for($i=0;$i -lt 4;$i++){"
+                "$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+$cur) -ErrorAction SilentlyContinue; "
+                "if(-not $p){break}; "
+                "if($p.Name -like 'MeikovaRelayHost*'){$out += [int]$p.ProcessId}; "
+                "$pp=[int]$p.ParentProcessId; if($pp -le 0 -or $pp -eq $cur){break}; "
+                "$parent=Get-CimInstance Win32_Process -Filter ('ProcessId='+$pp) -ErrorAction SilentlyContinue; "
+                "if($parent -and $parent.Name -like 'MeikovaRelayHost*'){$out += $pp; $cur=$pp}else{break}"
+                "} $out"
+            )
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                capture_output=True, text=True, timeout=4, check=False, creationflags=WIN_NO_WINDOW,
+            )
+            for line in (res.stdout or "").splitlines():
+                line = line.strip()
+                if line.isdigit() and int(line) > 0:
+                    family.add(int(line))
+        except Exception:
+            pass
+    return family
+
+
+def find_external_host_worker_pids(
+    exclude_pid: Optional[int] = None,
+    exclude_pids: Optional[set] = None,
+    include_autostart: bool = True,
+    include_all_workers: bool = False,
+    only_system_worker: bool = False,
+) -> list:
+    """Finds PIDs of other running MeikovaRelayHost worker/background processes (never includes own GUI family)."""
+    excluded = get_own_meikova_process_family()
+    if exclude_pid is not None and int(exclude_pid) > 0:
+        excluded.add(int(exclude_pid))
+    if exclude_pids:
+        for ep in exclude_pids:
+            try:
+                if int(ep) > 0:
+                    excluded.add(int(ep))
+            except (TypeError, ValueError):
+                pass
+    pids = []
+    if sys.platform == "win32":
+        try:
+            if only_system_worker:
+                where_clause = "$_.CommandLine -match '--system-worker\\b'"
+            elif include_all_workers:
+                where_clause = "$true"
+            elif include_autostart:
+                where_clause = "$_.CommandLine -match '--(headless|service-headless|service-mode|system-worker|service|autostart)\\b'"
+            else:
+                where_clause = "$_.CommandLine -match '--(headless|service-headless|service-mode|system-worker)\\b'"
+            ps_cmd = (
                 "Get-CimInstance Win32_Process -Filter \"Name LIKE 'MeikovaRelayHost%'\" "
-                "-ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match '--(headless|service-headless|service-mode|system-worker)\\b' } "
+                f"-ErrorAction SilentlyContinue | Where-Object {{ {where_clause} }} "
                 "| Select-Object -ExpandProperty ProcessId"
             )
             res = subprocess.run(
@@ -747,29 +790,49 @@ def find_external_host_worker_pids(exclude_pid: Optional[int] = None) -> list:
                 line = line.strip()
                 if line.isdigit():
                     pid = int(line)
-                    if pid > 0 and pid != my_pid and pid not in pids:
+                    if pid > 0 and pid not in excluded and pid not in pids:
                         pids.append(pid)
         except Exception:
             pass
     return pids
 
 
+def _taskkill_pid_tree(pid: int) -> bool:
+    if sys.platform != "win32" or int(pid or 0) <= 0:
+        return False
+    res = subprocess.run(
+        ["taskkill.exe", "/F", "/T", "/PID", str(int(pid))],
+        capture_output=True,
+        check=False,
+        creationflags=WIN_NO_WINDOW,
+    )
+    return res.returncode == 0
+
+
 def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
-    """Stops MeikovaRelayService and waits until both SCM and Session-1 SYSTEM worker fully exit.
-    Elevates via UAC automatically if invoked from a non-Admin GUI process."""
+    """Stops MeikovaRelayService and waits until SCM, Session-1 SYSTEM worker, and child trees exit.
+    Signals graceful WS unregister (stop.signal) first so web clients flip offline immediately."""
     if sys.platform != "win32":
         return False, "Only supported on Windows"
     import time as _time
     try:
-        from host_agent.windows_service import read_system_worker_state, get_worker_state_path
+        from host_agent.windows_service import (
+            read_system_worker_state, get_worker_state_path, write_stop_signal, clear_stop_signal
+        )
     except ImportError:
         try:
-            from windows_service import read_system_worker_state, get_worker_state_path
+            from windows_service import (
+                read_system_worker_state, get_worker_state_path, write_stop_signal, clear_stop_signal
+            )
         except ImportError:
             read_system_worker_state = lambda: None
             get_worker_state_path = lambda: get_admin_install_dir() / "worker_state.json"
+            write_stop_signal = lambda: False
+            clear_stop_signal = lambda: None
 
-    if not is_windows_service_running() and read_system_worker_state() is None:
+    sys_pids = find_external_host_worker_pids(only_system_worker=True)
+    if not is_windows_service_running() and read_system_worker_state() is None and not sys_pids:
+        clear_stop_signal()
         return True, "Windows Service đã ở trạng thái dừng."
 
     if not is_current_user_admin():
@@ -778,49 +841,116 @@ def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
             return False, "Cần cấp quyền Administrator (UAC) để dừng Dịch vụ Hệ thống 24/7."
         deadline = _time.monotonic() + max(timeout, 6.0)
         while _time.monotonic() < deadline:
-            if not is_windows_service_running() and read_system_worker_state() is None:
+            if (
+                not is_windows_service_running()
+                and read_system_worker_state() is None
+                and not find_external_host_worker_pids(only_system_worker=True)
+            ):
                 return True, "Đã dừng Dịch vụ Hệ thống 24/7."
             _time.sleep(0.25)
         return False, "Dịch vụ Hệ thống 24/7 vẫn đang chạy (UAC bị hủy hoặc chưa kịp dừng)."
+
+    # Signal graceful WebSocket host_closing BEFORE stopping SCM / force-killing
+    write_stop_signal()
+    if read_system_worker_state() is not None:
+        grace_end = _time.monotonic() + 1.2
+        while _time.monotonic() < grace_end:
+            if read_system_worker_state() is None:
+                break
+            _time.sleep(0.12)
 
     if is_windows_service_installed():
         manage_windows_service("stop")
 
     deadline = _time.monotonic() + timeout
-    halfway = _time.monotonic() + min(4.0, timeout * 0.5)
+    halfway = _time.monotonic() + min(3.5, timeout * 0.45)
     forced_kill = False
     while _time.monotonic() < deadline:
         srv_running = is_windows_service_running()
         worker_st = read_system_worker_state()
-        if not srv_running and worker_st is None:
+        sys_pids = find_external_host_worker_pids(only_system_worker=True)
+        if not srv_running and worker_st is None and not sys_pids:
+            clear_stop_signal()
             return True, "Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7."
         if not forced_kill and _time.monotonic() >= halfway:
             forced_kill = True
-            # Recover if Session-0 wrapper or Session-1 SYSTEM worker hung during stop
+            # Recover if Session-0 wrapper or PyInstaller child --system-worker hung during stop
             subprocess.run(
-                ["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe"],
+                ["taskkill.exe", "/F", "/T", "/IM", "MeikovaRelayService.exe"],
                 capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
             )
             if worker_st and worker_st.get("pid"):
-                subprocess.run(
-                    ["taskkill.exe", "/F", "/PID", str(worker_st["pid"])],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
-                )
-            for wp in find_external_host_worker_pids():
-                subprocess.run(
-                    ["taskkill.exe", "/F", "/PID", str(wp)],
-                    capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
-                )
+                _taskkill_pid_tree(int(worker_st["pid"]))
+            for wp in sys_pids:
+                _taskkill_pid_tree(wp)
         _time.sleep(0.25)
 
+    remaining_sys = find_external_host_worker_pids(only_system_worker=True)
+    for wp in remaining_sys:
+        _taskkill_pid_tree(wp)
+    _time.sleep(0.2)
+    remaining_sys = find_external_host_worker_pids(only_system_worker=True)
     try:
         ws_path = get_worker_state_path()
         if ws_path.exists() and read_system_worker_state() is None:
             ws_path.unlink(missing_ok=True)
     except Exception:
         pass
-    ok = (not is_windows_service_running()) and (read_system_worker_state() is None)
-    return ok, ("Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7." if ok else "Không thể dừng Dịch vụ Hệ thống 24/7 trong thời gian chờ.")
+    clear_stop_signal()
+    ok = (not is_windows_service_running()) and (read_system_worker_state() is None) and (not remaining_sys)
+    return ok, ("Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7." if ok else "Không thể dừng toàn bộ tiến trình Dịch vụ Hệ thống 24/7.")
+
+
+def stop_all_external_workers_and_wait(
+    exclude_pids: Optional[set] = None,
+    timeout: float = 8.0,
+) -> Tuple[bool, str]:
+    """Terminates all external MeikovaRelayHost workers (System Service, headless, autostart, and orphaned children)
+    outside own GUI family, auto-elevating via UAC if privileged processes resist local taskkill."""
+    if sys.platform != "win32":
+        return True, "Stopped"
+    import time as _time
+    safe_excludes = get_own_meikova_process_family()
+    if exclude_pids:
+        for ep in exclude_pids:
+            try:
+                if int(ep) > 0:
+                    safe_excludes.add(int(ep))
+            except (TypeError, ValueError):
+                pass
+
+    remaining = find_external_host_worker_pids(exclude_pids=safe_excludes, include_all_workers=True)
+    if not remaining:
+        return True, "Không còn tiến trình nền nào đang chạy."
+
+    for wp in remaining:
+        _taskkill_pid_tree(wp)
+    _time.sleep(0.35)
+    remaining = find_external_host_worker_pids(exclude_pids=safe_excludes, include_all_workers=True)
+    if not remaining:
+        return True, "Đã dừng sạch toàn bộ tiến trình nền."
+
+    if not is_current_user_admin():
+        excl_arg = ",".join(str(p) for p in sorted(safe_excludes))
+        elevated = elevate_and_execute(f"--stop-all-workers --exclude-pids {excl_arg}")
+        if not elevated:
+            return False, f"Cần quyền Administrator (UAC) để tắt các tiến trình đang chạy (PID: {', '.join(map(str, remaining))})."
+        deadline = _time.monotonic() + max(timeout, 6.0)
+        while _time.monotonic() < deadline:
+            remaining = find_external_host_worker_pids(exclude_pids=safe_excludes, include_all_workers=True)
+            if not remaining:
+                return True, "Đã dừng sạch toàn bộ tiến trình đang chạy."
+            _time.sleep(0.25)
+        return False, f"Vẫn còn tiến trình chưa tắt được (PID: {', '.join(map(str, remaining))})."
+
+    # Retry once more as Admin with process tree kill
+    for wp in remaining:
+        _taskkill_pid_tree(wp)
+    _time.sleep(0.35)
+    remaining = find_external_host_worker_pids(exclude_pids=safe_excludes, include_all_workers=True)
+    if not remaining:
+        return True, "Đã dừng sạch toàn bộ tiến trình đang chạy."
+    return False, f"Vẫn còn tiến trình chưa tắt được (PID: {', '.join(map(str, remaining))})."
 
 
 def start_windows_service_and_wait(source_config_path: Optional[Path] = None, timeout: float = 8.0) -> Tuple[bool, str]:
@@ -829,12 +959,14 @@ def start_windows_service_and_wait(source_config_path: Optional[Path] = None, ti
         return False, "Only supported on Windows"
     import time as _time
     try:
-        from host_agent.windows_service import read_system_worker_state
+        from host_agent.windows_service import read_system_worker_state, clear_stop_signal, build_native_scm_service_exe
     except ImportError:
         try:
-            from windows_service import read_system_worker_state
+            from windows_service import read_system_worker_state, clear_stop_signal, build_native_scm_service_exe
         except ImportError:
             read_system_worker_state = lambda: None
+            clear_stop_signal = lambda: None
+            build_native_scm_service_exe = lambda _d: None
 
     if not is_windows_service_installed():
         return False, "Windows Service chưa được cài đặt."
@@ -853,6 +985,12 @@ def start_windows_service_and_wait(source_config_path: Optional[Path] = None, ti
             return True, "Đã gửi lệnh bật Dịch vụ Hệ thống 24/7."
         return False, "Không thể bật Dịch vụ Hệ thống 24/7 (UAC bị hủy hoặc lỗi khởi động)."
 
+    clear_stop_signal()
+    if not is_windows_service_running():
+        try:
+            build_native_scm_service_exe(get_admin_install_dir())
+        except Exception:
+            pass
     if source_config_path:
         sync_config_to_program_data(source_config_path)
     ok, msg = manage_windows_service("start")

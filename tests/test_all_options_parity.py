@@ -1356,6 +1356,55 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertNotIn("(e.clientX - stageRect.left) < 280", web_js)
         self.assertNotIn("(stageRect.right - e.clientX) < 340", web_js)
 
+    def test_graceful_service_stop_and_orphan_tree_cleanup(self):
+        """Verifies stopping Windows Service signals graceful host_closing (stop.signal / --stop-event),
+        uses process-tree /F /T kill for PyInstaller --onefile children, and never marks stopped while external
+        worker processes remain alive."""
+        from types import SimpleNamespace
+        from host_agent import deployment_manager as dm
+
+        win_svc_src = (REPO_ROOT / "host_agent/windows_service.py").read_text(encoding="utf-8")
+        gui_src = (REPO_ROOT / "host_agent/gui_agent.py").read_text(encoding="utf-8")
+        self.assertIn("stop.signal", win_svc_src)
+        self.assertIn("--stop-event", win_svc_src)
+        self.assertIn("KillProcessTree", win_svc_src)
+        self.assertIn("/F /T /PID", win_svc_src)
+        self.assertIn("_graceful_system_stop_watcher", gui_src)
+        self.assertIn("stop_all_external_workers_and_wait", gui_src)
+        self.assertIn("--stop-all-workers", gui_src)
+
+        fake_win_svc = SimpleNamespace(
+            read_system_worker_state=lambda: None,
+            get_worker_state_path=lambda: REPO_ROOT / "nonexistent_worker_state.json",
+            write_stop_signal=lambda: True,
+            clear_stop_signal=lambda: None,
+        )
+        # 1. stop_windows_service_and_wait MUST NOT claim stopped when orphan --system-worker PID remains after UAC
+        with patch.dict("sys.modules", {"host_agent.windows_service": fake_win_svc}), \
+             patch("host_agent.deployment_manager.sys.platform", "win32"), \
+             patch("host_agent.deployment_manager.is_windows_service_running", return_value=False), \
+             patch("host_agent.deployment_manager.is_current_user_admin", return_value=False), \
+             patch("host_agent.deployment_manager.elevate_and_execute", return_value=True), \
+             patch("host_agent.deployment_manager.find_external_host_worker_pids", return_value=[18316]):
+            ok_s, _ = dm.stop_windows_service_and_wait(timeout=0.35)
+            self.assertFalse(ok_s, "Must not report stopped while orphan --system-worker PID survives")
+
+        # 2. stop_all_external_workers_and_wait elevates via --stop-all-workers when local taskkill leaves PIDs alive
+        with patch("host_agent.deployment_manager.sys.platform", "win32"), \
+             patch("host_agent.deployment_manager.get_own_meikova_process_family", return_value={99999}), \
+             patch("host_agent.deployment_manager.is_current_user_admin", return_value=False), \
+             patch("host_agent.deployment_manager._taskkill_pid_tree", return_value=False) as mock_tk, \
+             patch("host_agent.deployment_manager.elevate_and_execute", return_value=True) as mock_elev, \
+             patch(
+                 "host_agent.deployment_manager.find_external_host_worker_pids",
+                 side_effect=[[18316, 32220], [18316, 32220], []],
+             ):
+            ok_all, _ = dm.stop_all_external_workers_and_wait(timeout=0.6)
+            self.assertTrue(ok_all)
+            self.assertGreaterEqual(mock_tk.call_count, 2)
+            mock_elev.assert_called_once()
+            self.assertIn("--stop-all-workers --exclude-pids 99999", mock_elev.call_args[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()

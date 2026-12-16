@@ -566,3 +566,17 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `web-client/js/app.js` & `relay-server/public/js/app.js`: Added `isCursorNearCornerReadout(el, clientX, clientY)` using live `el.getBoundingClientRect()` expanded by proximity padding (`padX = 44px`, `padTop = 48px`, `padBottom = 32px`), bound via capture-phase `window` `mousemove` (`{ capture: true, passive: true }`) and cleared on `mouseleave` / `blur` / pointer-lock.
   - `tests/test_all_options_parity.py`: Added `test_corner_hud_pills_proximity_hide_on_edge_approach`.
 - **Verification:** `node --check`, `unittest` (`test_all_options_parity`, `test_20_point_upgrade`, `test_deck_responsive`, `test_i18n`, `test_desktop_client`: **62/62 PASS, 11.522s, Exit Code 0**), plus real Microsoft Edge `--headless=new` CDP verification confirming `opacity: "0"` and `backdropFilter: "none"` within 30px outside `#ro-tr` / `#ro-tl` edges and clean restoration on exit.
+
+
+---
+
+## 35. Graceful Service Stop (`host_closing`) & Full Process-Tree Cleanup (`stop_all_external_workers_and_wait`)
+- **Root Causes:**
+  1. Stopping `MeikovaRelayService` (`windows_service.py` C# wrapper & Python fallback) terminated only `_workerProcess` (the PyInstaller `--onefile` bootloader parent PID) via `TerminateProcess` without signaling `--system-worker` to invoke `HostService.stop()`, leaving Relay Server rooms stuck `ONLINE` for ~44s until ping timeout AND stranding orphaned PyInstaller child worker processes (`MeikovaRelayHost.exe`).
+  2. Deleting `worker_state.json` inside `TerminateWorker()` caused `stop_windows_service_and_wait()` to return `True` even while `--system-worker` children were still alive.
+  3. `find_external_host_worker_pids()` missed `--autostart`/`--service`/orphaned worker processes, and `HostApi.stop_service()` called un-elevated `taskkill /F /PID` without `/T` or UAC fallback against elevated/privileged workers from other sessions.
+- **Fixes:**
+  - `host_agent/windows_service.py`: Added inherited manual-reset `--stop-event` handle + `%ProgramData%\MeikovaRelayHost\stop.signal` propagation in both C# `MeikovaService` and Python `WindowsSCMService`, 2.5s graceful drain before `KillProcessTree` (`taskkill /F /T /PID`) + `TerminateProcess`, and cleanup order preserving `worker_state.json` until tree exit.
+  - `host_agent/gui_agent.py`: Added `_graceful_system_stop_watcher` in `run_service_headless` (`service.stop()` -> sends `host_closing` + closes WS before `os._exit(0)`), wired `--stop-all-workers` + `--exclude-pids` + `--stop-event`, and enforced `stop_all_external_workers_and_wait()` in `HostApi.stop_service()` and `_stop_service()` so UI stays `ready` rather than falsely flipping to `stopped` if external processes remain.
+  - `host_agent/deployment_manager.py`: Added `get_own_meikova_process_family()`, expanded `find_external_host_worker_pids()` (`--autostart`, `--service`, `only_system_worker`, `include_all_workers`), upgraded `stop_windows_service_and_wait()` to emit `stop.signal` + verify `--system-worker` PIDs exited, added `stop_all_external_workers_and_wait()` with `/F /T` tree kill + UAC escalation, and auto-refreshed `MeikovaRelayService.exe` in `start_windows_service_and_wait()`.
+- **Verification:** `py_compile`, C# `.NET 4.0 csc.exe` native compilation (`MeikovaRelayService.exe` 13,312 bytes), `-W error::ResourceWarning` unit run (**72/72 PASS in 10.278s, Exit Code 0**), rebuilt `relay-server/agent-package.zip`, and pushed `[build]`.
