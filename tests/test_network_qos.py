@@ -124,6 +124,26 @@ class TestNetworkQoS(unittest.TestCase):
         self.assertIn("network_qos:", server_js)
         self.assertIn("qos_priority_level:", server_js)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows 64-bit SetPriorityClass HANDLE verification")
+    def test_win32_process_priority_64bit_handle_not_normal_and_wan_sndbuf_override(self):
+        """Regression guard: 64-bit GetCurrentProcess/SetPriorityClass must NOT fail with ERROR_INVALID_HANDLE."""
+        from unittest.mock import patch
+        import host_agent.network_qos as nq_mod
+
+        mgr = nq_mod.NetworkQoSManager()
+        try:
+            with patch.object(nq_mod, "_is_test_runtime", return_value=False):
+                applied_prio = mgr.apply_process_priority("max")
+                self.assertEqual(applied_prio, "HIGH", "64-bit SetPriorityClass must apply HIGH instead of failing silently to NORMAL")
+                # Restore NORMAL priority after verification so test runner stays neutral
+                mgr.apply_process_priority("off")
+
+            fake_sock = _FakeSocket()
+            mgr.apply_socket_qos(fake_sock, level="max", sndbuf_override=131072)
+            self.assertIn((socket.SOL_SOCKET, socket.SO_SNDBUF, 131072), fake_sock.options)
+        finally:
+            mgr.close()
+
 
 if __name__ == "__main__":
     unittest.main()

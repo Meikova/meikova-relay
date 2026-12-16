@@ -600,3 +600,21 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `node --check` passed on `relay-server/server.js`, `web-client/js/app.js`, and `relay-server/public/js/app.js` (`Exit Code 0`).
   - Full suite `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **361 tests in 184.483s — OK (skipped=1, Exit Code 0)**.
 
+
+---
+
+## 37. Win32 64-bit `SetPriorityClass` / `qWave` Handle Fix & Proxy/WAN `SO_SNDBUF` Override (`v1.14.7`)
+- **Root Cause:**
+  1. `host_agent/network_qos.py` called `kernel32.GetCurrentProcess()` and `QOSCloseHandle` / `QOSAddSocketToFlow` via default `ctypes` 32-bit `c_int` types on 64-bit Windows (`ERROR_INVALID_HANDLE = 6`), causing `apply_process_priority("max")` to silently fail and return `"NORMAL"` in production (while unit tests mocked out `_is_test_runtime()`).
+  2. `apply_socket_qos` applied `SO_SNDBUF = 524288` (`512KB`) unconditionally, even on throttled Corporate HTTP Proxy (`10.0.252.28:8080`) or WAN TCP links where kernel buffers absorb excessive data ahead of `ping`/`pong`.
+  3. Clarified external boundary: OS QoS prioritizes Host egress & CPU over competing local apps (e.g. YouTube 4K), but cannot stop self-inflicted internal TCP queue buildup (`v1.14.6` fix) or prevent upstream HTTP proxies / ISP routers from stripping DSCP markings.
+- **Fixes Applied:**
+  - `host_agent/network_qos.py`: Added explicit `wintypes.HANDLE` / `wintypes.DWORD` / `wintypes.BOOL` `argtypes`/`restype` for `GetCurrentProcess`, `SetPriorityClass`, `IsUserAnAdmin`, `QOSCreateHandle`, `QOSAddSocketToFlow`, and `QOSCloseHandle`; added `DisableUserTOSSetting=0` under `Tcpip\Parameters` when elevated; added `sndbuf_override` parameter to `apply_socket_qos` and `apply_all`.
+  - `host_agent/host_service.py`: Passed `sndbuf_override` (`131072` behind proxy, `262144` on direct WAN) from `apply_network_qos` when not on LAN.
+  - `tests/test_network_qos.py`: Added live 64-bit Windows verification `test_win32_process_priority_64bit_handle_not_normal_and_wan_sndbuf_override`.
+- **Verification & Release (`v1.14.7`):**
+  - Live `NetworkQoSManager().apply_all(level="max")` outside unittest verified `process_priority: "HIGH"`.
+  - Bumped SSOT version `1.14.6 -> 1.14.7`, rebuilt `relay-server/agent-package.zip` (`1,037,433 bytes`).
+  - Full suite `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **362 tests in 185.312s — OK (skipped=1, Exit Code 0)**.
+
+

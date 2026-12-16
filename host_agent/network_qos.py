@@ -17,6 +17,7 @@ downloads, cloud backups, or heavy game updates):
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import logging
 import os
 import socket
@@ -48,6 +49,7 @@ MACOS_NET_SERVICE_TYPE_VO = 6
 
 WIN_QOS_POLICY_SUBKEY = r"SOFTWARE\Policies\Microsoft\Windows\QoS\MeikovaRelayHost"
 WIN_TCPIP_QOS_SUBKEY = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS"
+WIN_TCPIP_PARAMS_SUBKEY = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters"
 
 QOS_PROFILES: Dict[str, Dict[str, Any]] = {
     "off": {
@@ -129,7 +131,9 @@ def _is_windows_admin() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.IsUserAnAdmin.restype = wintypes.BOOL
+        return bool(shell32.IsUserAnAdmin())
     except Exception:
         return False
 
@@ -171,9 +175,12 @@ class NetworkQoSManager:
 
         if sys.platform == "win32":
             try:
-                kernel32 = ctypes.windll.kernel32
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+                kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel32.SetPriorityClass.restype = wintypes.BOOL
                 h_proc = kernel32.GetCurrentProcess()
-                ok = kernel32.SetPriorityClass(h_proc, ctypes.c_uint(profile["win_priority"]))
+                ok = kernel32.SetPriorityClass(h_proc, wintypes.DWORD(profile["win_priority"]))
                 if ok:
                     return profile["win_priority_label"]
             except Exception as e:
@@ -219,9 +226,14 @@ class NetworkQoSManager:
                     pass
                 return False
 
-            # Unlock DSCP packet marking on all interfaces (including non-domain Wi-Fi networks)
+            # Unlock DSCP/IP_TOS packet marking on all interfaces (including non-domain Wi-Fi networks)
             with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, WIN_TCPIP_QOS_SUBKEY, 0, winreg.KEY_SET_VALUE) as k_nla:
                 winreg.SetValueEx(k_nla, "Do not use NLA", 0, winreg.REG_SZ, "1")
+            try:
+                with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, WIN_TCPIP_PARAMS_SUBKEY, 0, winreg.KEY_SET_VALUE) as k_tp:
+                    winreg.SetValueEx(k_tp, "DisableUserTOSSetting", 0, winreg.REG_DWORD, 0)
+            except Exception:
+                pass
 
             exe_name = app_name or os.path.basename(sys.executable) or "MeikovaRelayHost.exe"
             dscp_clamped = max(0, min(63, int(dscp)))
@@ -247,23 +259,34 @@ class NetworkQoSManager:
         if sys.platform != "win32" or _is_test_runtime():
             return False
         try:
-            qwave = ctypes.windll.qwave
+            qwave = ctypes.WinDLL("qwave", use_last_error=True)
+            qwave.QOSCreateHandle.argtypes = [ctypes.POINTER(_QOS_VERSION), ctypes.POINTER(wintypes.HANDLE)]
+            qwave.QOSCreateHandle.restype = wintypes.BOOL
+            qwave.QOSAddSocketToFlow.argtypes = [
+                wintypes.HANDLE,
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong),
+            ]
+            qwave.QOSAddSocketToFlow.restype = wintypes.BOOL
             if self._qwave_handle is None:
                 ver = _QOS_VERSION(1, 0)
-                handle = ctypes.c_void_p()
+                handle = wintypes.HANDLE()
                 if not qwave.QOSCreateHandle(ctypes.byref(ver), ctypes.byref(handle)):
                     return False
                 self._qwave_handle = handle
 
             fd = sock.fileno()
-            if fd < 0:
+            if fd <= 0:
                 return False
 
             flow_id = ctypes.c_ulong(0)
             # For connected sockets, DestAddr can be NULL (None)
             ok = qwave.QOSAddSocketToFlow(
                 self._qwave_handle,
-                ctypes.c_void_p(fd),
+                wintypes.HANDLE(fd),
                 None,
                 ctypes.c_int(int(traffic_type)),
                 ctypes.c_ulong(QOS_NON_ADAPTIVE_FLOW),
@@ -273,7 +296,7 @@ class NetworkQoSManager:
                 flow_id = ctypes.c_ulong(0)
                 ok = qwave.QOSAddSocketToFlow(
                     self._qwave_handle,
-                    ctypes.c_void_p(fd),
+                    wintypes.HANDLE(fd),
                     None,
                     ctypes.c_int(QOS_TRAFFIC_AUDIO_VIDEO),
                     ctypes.c_ulong(QOS_NON_ADAPTIVE_FLOW),
@@ -284,7 +307,12 @@ class NetworkQoSManager:
             logger.debug(f"[QoS] qWave flow registration unavailable: {e}")
             return False
 
-    def apply_socket_qos(self, sock: Optional[socket.socket], level: str = "max") -> Dict[str, Any]:
+    def apply_socket_qos(
+        self,
+        sock: Optional[socket.socket],
+        level: str = "max",
+        sndbuf_override: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Applies low-latency & QoS markings directly to a connected TCP or UDP socket."""
         profile = get_qos_profile(level)
         result = {
@@ -316,8 +344,9 @@ class NetworkQoSManager:
             except Exception:
                 pass
 
+        target_sndbuf = int(sndbuf_override) if sndbuf_override is not None else int(profile["sndbuf"])
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, int(profile["sndbuf"]))
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, target_sndbuf)
         except Exception:
             pass
 
@@ -362,6 +391,7 @@ class NetworkQoSManager:
         sock: Optional[socket.socket] = None,
         enabled: bool = True,
         level: str = "max",
+        sndbuf_override: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Applies full QoS stack (process priority, Windows Policy QoS, socket DSCP/qWave) and returns status."""
         norm_level = normalize_qos_level(level, enabled=enabled)
@@ -370,7 +400,7 @@ class NetworkQoSManager:
 
         proc_prio = self.apply_process_priority(norm_level)
         policy_ok = self.configure_windows_qos_policy(enabled=is_enabled, dscp=profile["dscp"])
-        sock_res = self.apply_socket_qos(sock, norm_level) if sock is not None else {
+        sock_res = self.apply_socket_qos(sock, norm_level, sndbuf_override=sndbuf_override) if sock is not None else {
             "socket_applied": False,
             "qwave_active": False,
         }
@@ -394,7 +424,10 @@ class NetworkQoSManager:
     def close(self) -> None:
         if sys.platform == "win32" and self._qwave_handle is not None:
             try:
-                ctypes.windll.qwave.QOSCloseHandle(self._qwave_handle)
+                qwave = ctypes.WinDLL("qwave", use_last_error=True)
+                qwave.QOSCloseHandle.argtypes = [wintypes.HANDLE]
+                qwave.QOSCloseHandle.restype = wintypes.BOOL
+                qwave.QOSCloseHandle(self._qwave_handle)
             except Exception:
                 pass
             self._qwave_handle = None

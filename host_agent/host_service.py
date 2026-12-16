@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.14.6"
+APP_VERSION = "1.14.7"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -709,7 +709,15 @@ class HostService:
         self.host_config["network_qos"] = (level != "off")
         self.host_config["qos_priority_level"] = level
         self._active_qos_profile = get_qos_profile(level, enabled=self.host_config["network_qos"])
-        st = self.qos_manager.apply_all(sock=sock, enabled=self.host_config["network_qos"], level=level)
+        sndbuf_ovr = None
+        if sock is not None and not self.is_local_or_lan():
+            sndbuf_ovr = 131072 if bool(getattr(self, "_using_proxy", False)) else 262144
+        st = self.qos_manager.apply_all(
+            sock=sock,
+            enabled=self.host_config["network_qos"],
+            level=level,
+            sndbuf_override=sndbuf_ovr,
+        )
         if st.get("enabled"):
             logger.info(
                 f"[NetworkQoS] Active level={st.get('level')} dscp={st.get('dscp')} "
