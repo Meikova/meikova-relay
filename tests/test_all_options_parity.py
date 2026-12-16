@@ -5,6 +5,7 @@
 - 31-key CLI/Config parity, perm_pin hygiene, Auto-Wakeup XML, setup.bat/sh fixes
 """
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -1234,6 +1235,29 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertNotIn("`&pin=${encodeURIComponent(", web_app, "PIN must be passed via #pin= fragment, never query string")
         self.assertIn("#pin=${encodeURIComponent(", web_app)
         self.assertEqual(web_app, pub_app)
+
+    def test_cockpit_pin_maxlength_32_and_zero_double_border_css(self):
+        """Verifies Hero/Modal PIN fields allow 8..32 char PINs (CSPRNG & Permanent PINs) and cockpit inputs never render inner focus borders or native Edge eye icons."""
+        for rel in ("web-client/index.html", "relay-server/public/index.html"):
+            html = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            m_land = re.search(r'<input[^>]*id="landingPinInput"[^>]*>', html)
+            self.assertIsNotNone(m_land, f"landingPinInput missing in {rel}")
+            self.assertIn('maxlength="32"', m_land.group(0), f"landingPinInput must allow up to 32 chars in {rel}")
+            self.assertNotIn('maxlength="6"', m_land.group(0), f"landingPinInput must NOT cap PIN at 6 digits in {rel}")
+            m_dl = re.search(r'<input[^>]*id="dlAdvPin"[^>]*>', html)
+            self.assertIsNotNone(m_dl)
+            self.assertIn('maxlength="32"', m_dl.group(0))
+            m_qc = re.search(r'<input[^>]*id="qcPin"[^>]*>', html)
+            self.assertIsNotNone(m_qc)
+            self.assertIn('maxlength="32"', m_qc.group(0))
+
+        web_css = (REPO_ROOT / "web-client/css/style.css").read_text(encoding="utf-8")
+        pub_css = (REPO_ROOT / "relay-server/public/css/style.css").read_text(encoding="utf-8")
+        self.assertEqual(web_css, pub_css)
+        self.assertIn("input::-ms-reveal", web_css)
+        self.assertIn("input:not(.cockpit-input):not(.chat-input-field):not(#mobileVirtualInput):focus", web_css)
+        self.assertIn(".cockpit-input-wrap .cockpit-input:focus", web_css)
+        self.assertIn("input[type=\"password\"]:not(.cockpit-input)", web_css)
 
 
 if __name__ == "__main__":

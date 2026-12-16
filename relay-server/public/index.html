@@ -368,7 +368,7 @@
                       <span class="cockpit-input-icon" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
                       </span>
-                      <input type="password" id="landingPinInput" name="relay_pin_token" class="cockpit-input mono-font" placeholder="6 chữ số PIN bảo mật" data-i18n-placeholder="landing.ph_pin" maxlength="6" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" data-form-type="other">
+                      <input type="password" id="landingPinInput" name="relay_pin_token" class="cockpit-input mono-font" placeholder="Nhập mã PIN (6–32 ký tự)" data-i18n-placeholder="landing.ph_pin" maxlength="32" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" data-form-type="other">
                       <button type="button" id="btnToggleHeroPin" class="btn-cockpit-pill btn-cockpit-pill-ghost" data-i18n-title="hero.toggle_pin_title" title="Ẩn/hiện mã PIN">
                         <svg id="heroEyeSvg" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                         <span id="txtHeroEye" data-i18n="landing.cockpit_pin_show">Hiện</span>
@@ -3108,7 +3108,7 @@
         </div>
         <div class="form-group">
           <label for="qcPin" data-i18n="qc.pin">Mã PIN bảo mật</label>
-          <input type="password" id="qcPin" class="instrument-input mono-font" value="123456" required>
+          <input type="password" id="qcPin" class="instrument-input mono-font" maxlength="32" value="123456" required>
         </div>
         <div class="qc-btn-row" style="display: flex; gap: 10px; margin-top: 22px; align-items: center;">
           <button type="button" id="btnCancelQC" class="dialog-btn dialog-btn--secondary" style="flex: 1;" data-i18n="qc.btn_cancel">Hủy</button>
@@ -3356,7 +3356,7 @@
             </div>
             <div class="dl-adv-field">
               <label for="dlAdvPin" data-i18n="dl_modal.adv_pin">Mã PIN khởi tạo</label>
-              <input type="text" id="dlAdvPin" class="instrument-input mono-font" placeholder="Mặc định ngẫu nhiên 6 số" data-i18n-placeholder="modal.ph_auto_pin" maxlength="12">
+              <input type="text" id="dlAdvPin" class="instrument-input mono-font" placeholder="Mặc định ngẫu nhiên bảo mật" data-i18n-placeholder="modal.ph_auto_pin" maxlength="32">
             </div>
             <div class="dl-adv-field">
               <label for="dlAdvDeviceName" data-i18n="dl_modal.adv_device_name">Tên định danh máy trạm</label>

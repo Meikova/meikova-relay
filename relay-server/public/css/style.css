@@ -933,7 +933,7 @@ body.is-desktop-app .topbar {
     box-sizing: border-box !important;
   }
 
-  input,
+  input:not([type="checkbox"]):not([type="radio"]):not(.cockpit-input):not(.chat-input-field):not(.menu-search-input):not(#mobileVirtualInput),
   textarea,
   select,
   .instrument-input,
@@ -943,7 +943,7 @@ body.is-desktop-app .topbar {
     padding: 0 10px !important;
   }
 
-  input[type="password"] {
+  input[type="password"]:not(.cockpit-input) {
     font-family: var(--font-ui), system-ui, -apple-system, sans-serif !important;
     letter-spacing: 2px !important;
     font-size: 0.85rem !important;
@@ -1492,12 +1492,19 @@ input[type="search"]::-webkit-search-results-decoration {
   -webkit-appearance: none;
 }
 
+input::-ms-reveal,
+input::-ms-clear {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
 /* Universal Zero-Double-Border Standard */
 input, textarea, select {
   outline: none !important;
 }
 
-input:focus,
+input:not(.cockpit-input):not(.chat-input-field):not(#mobileVirtualInput):focus,
 textarea:focus,
 select:focus,
 .instrument-input:focus {
@@ -5698,36 +5705,52 @@ input:-webkit-autofill:active {
   color: var(--accent);
 }
 
-.cockpit-input {
+.cockpit-input-wrap .cockpit-input,
+.cockpit-input-wrap .cockpit-input:focus,
+.cockpit-input-wrap .cockpit-input:focus-visible,
+.cockpit-input-wrap input,
+.cockpit-input-wrap input:focus,
+.cockpit-input-wrap input:focus-visible {
   flex: 1;
   min-width: 0;
-  height: 100%;
+  height: 100% !important;
   background: transparent !important;
   border: none !important;
   outline: none !important;
   box-shadow: none !important;
-  padding: 0 8px 0 0;
-  font-family: var(--font-mono);
-  font-size: 0.94rem;
+  padding: 0 10px 0 2px !important;
+  font-family: var(--font-mono), monospace !important;
+  font-size: 0.92rem !important;
   font-weight: 500;
   color: #f8fafc;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.04em !important;
 }
 
-.cockpit-input::placeholder {
-  color: rgba(148, 163, 184, 0.42);
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-  letter-spacing: normal;
+.cockpit-input-wrap .cockpit-input[type="password"] {
+  letter-spacing: 0.14em !important;
+}
+
+.cockpit-input-wrap .cockpit-input::placeholder {
+  color: rgba(148, 163, 184, 0.46);
+  font-family: var(--font-mono), monospace !important;
+  font-size: 0.82rem !important;
+  letter-spacing: normal !important;
 }
 
 /* Chrome / Safari / Edge Autofill Fix: Seamless dark glass integration with container */
-.cockpit-input:-webkit-autofill,
-.cockpit-input:-webkit-autofill:hover,
-.cockpit-input:-webkit-autofill:focus,
-.cockpit-input:-webkit-autofill:active {
+.cockpit-input-wrap .cockpit-input:-webkit-autofill,
+.cockpit-input-wrap .cockpit-input:-webkit-autofill:hover,
+.cockpit-input-wrap .cockpit-input:-webkit-autofill:active {
   -webkit-box-shadow: 0 0 0px 1000px #070d17 inset !important;
   box-shadow: 0 0 0px 1000px #070d17 inset !important;
+  -webkit-text-fill-color: #f8fafc !important;
+  caret-color: #f8fafc !important;
+  transition: background-color 9999999s ease-in-out 0s !important;
+}
+
+.cockpit-input-wrap .cockpit-input:-webkit-autofill:focus {
+  -webkit-box-shadow: 0 0 0px 1000px #050a12 inset !important;
+  box-shadow: 0 0 0px 1000px #050a12 inset !important;
   -webkit-text-fill-color: #f8fafc !important;
   caret-color: #f8fafc !important;
   transition: background-color 9999999s ease-in-out 0s !important;
@@ -10958,7 +10981,7 @@ main.hidden {
   }
   .modal-overlay input[type="password"],
   .auth-container input[type="password"],
-  input[type="password"] {
+  input[type="password"]:not(.cockpit-input) {
     font-family: var(--font-ui), system-ui, -apple-system, sans-serif !important;
     letter-spacing: 2px !important;
     font-size: 0.78rem !important;
@@ -11780,7 +11803,7 @@ main.hidden {
   }
   .modal-overlay input[type="password"],
   .auth-container input[type="password"],
-  input[type="password"] {
+  input[type="password"]:not(.cockpit-input) {
     font-family: var(--font-ui), system-ui, -apple-system, sans-serif !important;
     letter-spacing: 2px !important;
     font-size: 0.72rem !important;
@@ -12268,7 +12291,7 @@ select,
 
 /* ------------------------------------------------------------------ Unified Input Typography SSOT */
 .instrument-input,
-input:not([type="checkbox"]):not([type="radio"]),
+input:not([type="checkbox"]):not([type="radio"]):not(.cockpit-input):not(.chat-input-field),
 select,
 textarea {
   font-family: var(--font-ui), system-ui, sans-serif !important;
@@ -12277,16 +12300,21 @@ textarea {
 }
 
 .instrument-input.mono-font,
-input.mono-font {
+input.mono-font:not(.cockpit-input) {
   font-family: var(--font-mono), monospace !important;
   font-size: 0.76rem !important;
 }
 
-input[type="password"],
+input[type="password"]:not(.cockpit-input),
 .instrument-input[type="password"] {
   font-family: var(--font-ui), system-ui, sans-serif !important;
   font-size: 0.78rem !important;
   letter-spacing: 2px !important;
+}
+
+input[type="password"]::placeholder,
+.instrument-input[type="password"]::placeholder {
+  letter-spacing: normal !important;
 }
 
 /* ------------------------------------------------------------------ Topbar Pills Unified SSOT */
@@ -13528,7 +13556,7 @@ input[type="password"],
 
 .meta-group-combobox .meta-group-input {
   width: 100%;
-  padding-right: 38px;
+  padding-right: 38px !important;
 }
 
 .meta-group-toggle {

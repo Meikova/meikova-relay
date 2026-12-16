@@ -502,3 +502,17 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `tests/test_all_options_parity.py`: Added regression assertions verifying `CERT_REQUIRED`, `check_hostname`, and `VERIFY_X509_STRICT` cleared on both `create_relay_ssl_context()` and `_make_updater_ssl_context()`.
 - **Verification (Exit Code 0):** `py_compile`, `node --check`, and `test_all_options_parity` + `test_deployment_manager` + `test_flapping_connection` + `test_connection_stability` (**45/45 PASS, 3.338s, Exit Code 0**).
 - **Release:** Bumped to `v1.14.2`, rebuilt `relay-server/agent-package.zip`, tagged `v1.14.2`, pushed `origin main` and `origin v1.14.2` with `[build] [release]`.
+
+
+---
+
+## 31. Unblock PIN Length (6 -> 32 chars) & Fix Cockpit Input Double-Border / Native Edge Reveal CSS
+- **Root Cause:**
+  1. `#landingPinInput` in `web-client/index.html` capped input length at `maxlength="6"`, rejecting 8-digit CSPRNG PINs (`setup.bat`), 9-digit fallback PINs, and 4–32 char Permanent PINs (`dlAdvPin` was also capped at 12).
+  2. Global `input:focus` (specificity `(0,1,1)` with `!important`) in `web-client/css/style.css` overrode `.cockpit-input` (`(0,1,0)`), rendering a sharp rectangular green border/box-shadow inside `.cockpit-input-wrap:focus-within` (double vertical lines & cramped left text). Global `input.mono-font` and `input[type="password"]` rules also shrank font size and distorted spacing inside `.cockpit-input-wrap`, while Microsoft Edge's native `::-ms-reveal` rendered a duplicate eye icon beside `#btnToggleHeroPin`.
+- **Fixes:**
+  - `web-client/index.html` & `relay-server/public/index.html`: Upgraded `#landingPinInput`, `#dlAdvPin`, and `#qcPin` to `maxlength="32"`.
+  - `web-client/js/i18n.js` & `relay-server/public/js/i18n.js`: Updated `landing.ph_pin`, `modal.ph_auto_pin`, and `landing.mode1_feat1` (VI/EN) to remove legacy 6-digit wording.
+  - `web-client/css/style.css` & `relay-server/public/css/style.css`: Excluded `.cockpit-input`, `.chat-input-field`, and `#mobileVirtualInput` from global `input:focus`; added strict `.cockpit-input-wrap .cockpit-input` focus/font/autofill overrides; hid native browser password reveal/clear icons (`input::-ms-reveal, input::-ms-clear`); preserved `.menu-search-input` left icon padding and `.meta-group-input` chevron padding on mobile.
+  - `tests/test_all_options_parity.py`: Added `test_cockpit_pin_maxlength_32_and_zero_double_border_css`.
+- **Verification:** `node --check`, `unittest` (`test_all_options_parity`, `test_i18n`, `test_deck_responsive`, `test_pwa_manifest`, `test_desktop_client`, `test_security_penetration`: **49/49 PASS, 17.081s, Exit Code 0**), plus real headless Microsoft Edge CDP computed-style & visual verification (`pinMaxLen: 32`, `pinBoxShadow: "none"`, `pinBorderWidth: "0px"`, `pinFontSize: "13.8px"`).
