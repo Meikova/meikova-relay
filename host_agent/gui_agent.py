@@ -75,7 +75,7 @@ from typing import Optional
 import multiprocessing
 multiprocessing.freeze_support()
 
-APP_VERSION = "1.13.7"
+APP_VERSION = "1.13.8"
 
 class SafeStreamWriter:
     """Resilient stream proxy that prevents crashes when console handles are invalidated."""
@@ -3072,9 +3072,34 @@ def launch_webview_app(autostart: bool = False):
         icon=icon_str,
     )
 
+def _attach_worker_file_logger(log_dir: Path) -> Optional[Path]:
+    """Attaches a rotating UTF-8 file logger (worker.log) so headless/LocalSystem service diagnostics are always preserved."""
+    try:
+        from logging.handlers import RotatingFileHandler
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "worker.log"
+        root_logger = logging.getLogger()
+        for existing in list(root_logger.handlers):
+            if getattr(existing, "_meikova_worker_log", False):
+                return log_path
+        fh = RotatingFileHandler(str(log_path), maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] [%(name)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        fh._meikova_worker_log = True  # type: ignore[attr-defined]
+        root_logger.addHandler(fh)
+        if root_logger.level == logging.NOTSET or root_logger.level > logging.INFO:
+            root_logger.setLevel(logging.INFO)
+        return log_path
+    except Exception:
+        return None
+
+
 def run_service_headless(config_override_path: Optional[Path] = None, is_system_worker: bool = False):
     """Runs the host service headless in background (for Windows Service Session-1 SYSTEM worker or CLI daemon)."""
     global _single_instance_lock
+    cfg_file = config_override_path if (config_override_path and config_override_path.exists()) else _get_default_config_path()
+    _attach_worker_file_logger(cfg_file.parent)
+
     mutex_name = "MeikovaRelayHost_SystemWorkerMutex" if is_system_worker else "MeikovaRelayHost_AppMutex"
     if _single_instance_lock is None:
         _single_instance_lock = SingleInstanceLock(mutex_name)
@@ -3082,8 +3107,20 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
         logger.warning("[SingleInstance] Another %s instance is already active. Terminating duplicate headless service.", mutex_name)
         sys.exit(0)
 
-    cfg_file = config_override_path if (config_override_path and config_override_path.exists()) else _get_default_config_path()
     config = _load_initial_config(cfg_file)
+    try:
+        from host_agent.host_service import configure_system_proxies
+    except ImportError:
+        from host_service import configure_system_proxies
+    detected_proxy = configure_system_proxies(config.get("proxy"))
+    logger.info(
+        "[HeadlessWorker] Starting v%s (is_system_worker=%s, cfg=%s, relay=%s, account=%s, room=%s, proxy=%s)",
+        APP_VERSION, is_system_worker, cfg_file,
+        config.get("relay") or config.get("relay_url"),
+        config.get("account") or "",
+        config.get("room_id") or "",
+        detected_proxy or "direct",
+    )
     relay_url = config.get("relay") or config.get("relay_url") or "wss://meikova-relay.onrender.com"
     room_id = config.get("room_id") or generate_secure_room_id()
     perm_pin = str(config.get("perm_pin") or "").strip()
@@ -3193,6 +3230,7 @@ def run_service_headless(config_override_path: Optional[Path] = None, is_system_
     except (KeyboardInterrupt, SystemExit):
         pass
     except Exception as e:
+        logger.exception("[HeadlessWorker] Fatal service run error: %s", e)
         print(f"[ERROR] Service run error: {e}")
 
 def main():
@@ -3418,6 +3456,16 @@ def main():
                 json.dump(initial_config, f, indent=2)
         except Exception:
             pass
+
+    # Inherit corporate proxy from active Windows user hives BEFORE auto-update / service launch
+    try:
+        from host_agent.host_service import configure_system_proxies
+    except ImportError:
+        from host_service import configure_system_proxies
+    try:
+        configure_system_proxies(initial_config.get("proxy"))
+    except Exception:
+        pass
 
     # Start auto-update polling loop if enabled (releases mutex & terminates cleanly via os._exit on swap)
     if initial_config.get("auto_update", True):

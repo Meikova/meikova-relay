@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.7"
+APP_VERSION = "1.13.8"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -128,14 +128,129 @@ def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
 
 socket.getaddrinfo = _patched_getaddrinfo
 
-def configure_system_proxies() -> Optional[str]:
-    """Inspects Windows Registry / WinINet proxy settings and exports to environment."""
+def _normalize_proxy_url(raw: str, default_scheme: str = "http") -> str:
+    """Normalizes a Windows ProxyServer entry (e.g. '10.0.252.28:8080') into a valid URL with scheme."""
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if "://" not in val:
+        return f"{default_scheme}://{val}"
+    return val
+
+
+def _parse_windows_proxy_server(raw: str) -> Dict[str, str]:
+    """Parses Windows Internet Settings ProxyServer value into {'http': ..., 'https': ...}.
+    Supports both single-host ('10.0.252.28:8080') and per-protocol ('http=a:80;https=b:8080') formats."""
+    val = str(raw or "").strip()
+    if not val:
+        return {}
+    result: Dict[str, str] = {}
+    if "=" in val:
+        for part in val.split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            proto, addr = part.split("=", 1)
+            proto = proto.strip().lower()
+            addr = addr.strip()
+            if not addr:
+                continue
+            if proto in ("http", "https"):
+                result[proto] = _normalize_proxy_url(addr, "http")
+            elif proto == "socks":
+                result.setdefault("https", _normalize_proxy_url(addr, "socks5"))
+                result.setdefault("http", _normalize_proxy_url(addr, "socks5"))
+    else:
+        norm = _normalize_proxy_url(val, "http")
+        result["http"] = norm
+        result["https"] = norm
+    return result
+
+
+def _discover_windows_user_hive_proxies() -> Tuple[Dict[str, str], Optional[str], Optional[str]]:
+    """Scans loaded interactive Windows user hives (HKEY_USERS\\S-1-5-21-*) for corporate WinINet Proxy settings.
+    Allows NT AUTHORITY\\SYSTEM Windows Services to inherit the logged-in corporate user's proxy automatically."""
+    if sys.platform != "win32":
+        return {}, None, None
     try:
-        proxies = urllib.request.getproxies()
+        import winreg
+    except Exception:
+        return {}, None, None
+
+    inet_subkey = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    try:
+        idx = 0
+        while True:
+            try:
+                sid = winreg.EnumKey(winreg.HKEY_USERS, idx)
+            except OSError:
+                break
+            idx += 1
+            if not sid.startswith("S-1-5-21-") or sid.endswith("_Classes"):
+                continue
+            try:
+                with winreg.OpenKey(winreg.HKEY_USERS, f"{sid}\\{inet_subkey}", 0, winreg.KEY_READ) as k:
+                    try:
+                        enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+                    except OSError:
+                        enabled = 0
+                    if int(enabled or 0) != 1:
+                        continue
+                    try:
+                        raw_srv, _ = winreg.QueryValueEx(k, "ProxyServer")
+                    except OSError:
+                        raw_srv = ""
+                    parsed = _parse_windows_proxy_server(raw_srv)
+                    if not parsed:
+                        continue
+                    override = None
+                    try:
+                        raw_ovr, _ = winreg.QueryValueEx(k, "ProxyOverride")
+                        if raw_ovr:
+                            # Convert Windows semicolon bypass list to comma-separated NO_PROXY
+                            items = [x.strip() for x in str(raw_ovr).split(";") if x.strip() and x.strip().lower() != "<local>"]
+                            if items:
+                                override = ",".join(items)
+                    except OSError:
+                        pass
+                    return parsed, sid, override
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return {}, None, None
+
+
+def configure_system_proxies(explicit_proxy: Optional[str] = None) -> Optional[str]:
+    """Inspects explicit config, environment, current HKCU WinINet, and (when running as LocalSystem/Admin)
+    loaded interactive Windows user hives (HKEY_USERS\\S-1-5-21-*) to auto-inherit corporate proxies."""
+    try:
+        proxies: Dict[str, str] = {}
+        if explicit_proxy and str(explicit_proxy).strip():
+            proxies = _parse_windows_proxy_server(str(explicit_proxy))
+
+        if not proxies:
+            raw_proxies = urllib.request.getproxies() or {}
+            for proto in ("http", "https"):
+                if raw_proxies.get(proto):
+                    proxies[proto] = _normalize_proxy_url(raw_proxies[proto], "http")
+
+        if not proxies and sys.platform == "win32":
+            hive_proxies, sid, override = _discover_windows_user_hive_proxies()
+            if hive_proxies:
+                proxies = hive_proxies
+                if override and "NO_PROXY" not in os.environ:
+                    os.environ["NO_PROXY"] = override
+                logger.info(
+                    "[Proxy] Inherited corporate proxy from active Windows user profile (%s): %s",
+                    sid,
+                    proxies.get("https") or proxies.get("http"),
+                )
+
         for proto in ("http", "https"):
             p_url = proxies.get(proto)
             env_key = f"{proto.upper()}_PROXY"
-            if p_url and env_key not in os.environ:
+            if p_url and not os.environ.get(env_key):
                 os.environ[env_key] = p_url
         return proxies.get("https") or proxies.get("http")
     except Exception:
@@ -3896,7 +4011,8 @@ class HostService:
         if self.host_config.get("keep_awake", True):
             PowerManager.prevent_sleep(True)
 
-        system_proxy = configure_system_proxies()
+        explicit_proxy = self.host_config.get("proxy")
+        system_proxy = configure_system_proxies(explicit_proxy)
         if getattr(self, "clipboard", None) and not getattr(self.clipboard, "_running", False):
             self.clipboard.start_listener()
         if getattr(self, "cursor_manager", None) and not getattr(self.cursor_manager, "_running", False):
@@ -3908,12 +4024,15 @@ class HostService:
 
         try:
             while self.running:
+                if not system_proxy:
+                    # Re-probe active user hives on reconnect (handles boot-before-login corporate proxy)
+                    system_proxy = configure_system_proxies(explicit_proxy)
                 ssl_context = None
                 if self.relay_url.startswith("wss://"):
                     ssl_context = create_relay_ssl_context(allow_insecure=self._allow_insecure_ssl)
 
                 try:
-                    logger.info(f"Connecting to Relay Server at {self.relay_url} (insecure_ssl={self._allow_insecure_ssl}) ...")
+                    logger.info(f"Connecting to Relay Server at {self.relay_url} (insecure_ssl={self._allow_insecure_ssl}, proxy={system_proxy or 'direct'}) ...")
                     qos_prof_conn = get_qos_profile(
                         self.host_config.get("qos_priority_level", "max"),
                         enabled=bool(self.host_config.get("network_qos", True)),

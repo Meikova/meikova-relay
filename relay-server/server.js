@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.13.7';
+let APP_VERSION = '1.13.8';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -1969,6 +1969,14 @@ if "%NEED_DL%"=="0" (
     goto :AFTER_EXE_DL
 )
 
+if not "%HTTPS_PROXY%"=="" goto :SKIP_AUTO_PROXY
+for /f "usebackq delims=" %%P in (\`powershell -NoProfile -ExecutionPolicy Bypass -Command "$found=''; Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -like 'S-1-5-21-*' -and $_.PSChildName -notlike '*_Classes' } | ForEach-Object { if (-not $found) { $v = Get-ItemProperty (Join-Path $_.PSPath 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings') -ErrorAction SilentlyContinue; if ($v -and $v.ProxyEnable -eq 1 -and $v.ProxyServer) { $p = [string]$v.ProxyServer; if ($p -match 'https=([^;]+)') { $p = $Matches[1] } elseif ($p -match 'http=([^;]+)') { $p = $Matches[1] }; $p = $p.Trim(); if ($p -and $p -notmatch '://') { $p = 'http://' + $p }; $found = $p } } }; if ($found) { Write-Output $found }"\`) do (
+    set "HTTP_PROXY=%%P"
+    set "HTTPS_PROXY=%%P"
+    echo [i] Tu dong ke thua Proxy cong ty tu tai khoan dang nhap: %%P
+)
+:SKIP_AUTO_PROXY
+
 if exist "%TARGET_DIR%\\MeikovaRelayHost.exe.new" del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
 echo [*] Dang tai MeikovaRelayHost.exe v${setupTargetVer} (~115MB)... Vui long cho tai xong 100%%, KHONG nhan Ctrl+C!
 where curl.exe >nul 2>&1
@@ -1982,7 +1990,7 @@ if errorlevel 1 (
 goto :VERIFY_EXE_DL
 
 :PS_DL
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $req = [Net.HttpWebRequest]::Create('${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}'); $req.UserAgent = 'MeikovaRelaySetup/${setupTargetVer}'; $req.Timeout = 15000; $req.ReadWriteTimeout = 25000; $resp = $req.GetResponse(); $in = $resp.GetResponseStream(); $out = [IO.File]::Create((Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')); try { $in.CopyTo($out) } finally { $out.Close(); $in.Close(); $resp.Close() } } catch { Write-Host ('[!] Khong the tai ban moi (' + $_.Exception.Message + ') -> se dung file .exe dang co.'); exit 1 }"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { $req = [Net.HttpWebRequest]::Create('${cfg.origin}/api/download/MeikovaRelayHost.exe?tag=v${setupTargetVer}'); $req.UserAgent = 'MeikovaRelaySetup/${setupTargetVer}'; if ($env:HTTPS_PROXY) { $req.Proxy = New-Object Net.WebProxy($env:HTTPS_PROXY) }; $req.Timeout = 15000; $req.ReadWriteTimeout = 25000; $resp = $req.GetResponse(); $in = $resp.GetResponseStream(); $out = [IO.File]::Create((Join-Path $env:TARGET_DIR 'MeikovaRelayHost.exe.new')); try { $in.CopyTo($out) } finally { $out.Close(); $in.Close(); $resp.Close() } } catch { Write-Host ('[!] Khong the tai ban moi (' + $_.Exception.Message + ') -> se dung file .exe dang co.'); exit 1 }"
 if errorlevel 1 (
     del /f /q "%TARGET_DIR%\\MeikovaRelayHost.exe.new" >nul 2>&1
     goto :AFTER_EXE_DL

@@ -644,6 +644,74 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("sync_config_to_program_data(source_config_path)", dep_src)
         self.assertIn('["sc.exe", "failure", SERVICE_NAME, "reset=", "0", "actions=", ""]', dep_src)
         self.assertIn('["taskkill.exe", "/F", "/IM", "MeikovaRelayService.exe", "/T"]', dep_src)
+        self.assertIn(":SKIP_AUTO_PROXY", server_src)
+        self.assertIn("Net.WebProxy($env:HTTPS_PROXY)", server_src)
+
+    def test_corporate_proxy_user_hive_inheritance_and_worker_log(self):
+        """Verifies LocalSystem services automatically inherit corporate proxies from active Windows user hives
+        (HKEY_USERS\\S-1-5-21-*) and --system-worker writes diagnostics to rotating worker.log."""
+        import logging
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from host_agent.host_service import _parse_windows_proxy_server, configure_system_proxies
+        from host_agent.gui_agent import _attach_worker_file_logger
+
+        self.assertEqual(
+            _parse_windows_proxy_server("10.0.252.28:8080"),
+            {"http": "http://10.0.252.28:8080", "https": "http://10.0.252.28:8080"},
+        )
+        self.assertEqual(
+            _parse_windows_proxy_server("http=10.0.0.1:8080;https=10.0.0.2:8443"),
+            {"http": "http://10.0.0.1:8080", "https": "http://10.0.0.2:8443"},
+        )
+
+        # Simulate NT AUTHORITY\SYSTEM (empty env & empty HKCU getproxies, active user hive has 10.0.252.28:8080)
+        clean_env = {k: v for k, v in os.environ.items() if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")}
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch("host_agent.host_service.urllib.request.getproxies", return_value={}), \
+             patch("host_agent.host_service.sys.platform", "win32"), \
+             patch(
+                 "host_agent.host_service._discover_windows_user_hive_proxies",
+                 return_value=({"http": "http://10.0.252.28:8080", "https": "http://10.0.252.28:8080"}, "S-1-5-21-test", "localhost,*.corp"),
+             ):
+            proxy_url = configure_system_proxies()
+            self.assertEqual(proxy_url, "http://10.0.252.28:8080")
+            self.assertEqual(os.environ.get("HTTPS_PROXY"), "http://10.0.252.28:8080")
+            self.assertEqual(os.environ.get("HTTP_PROXY"), "http://10.0.252.28:8080")
+            self.assertEqual(os.environ.get("NO_PROXY"), "localhost,*.corp")
+
+        # Verify explicit config proxy takes priority
+        with patch.dict(os.environ, clean_env, clear=True):
+            self.assertEqual(configure_system_proxies("10.1.2.3:3128"), "http://10.1.2.3:3128")
+
+        # Verify rotating worker.log attaches cleanly
+        root_logger = logging.getLogger()
+        orig_handlers = list(root_logger.handlers)
+        try:
+            for h in list(root_logger.handlers):
+                if getattr(h, "_meikova_worker_log", False):
+                    root_logger.removeHandler(h)
+                    h.close()
+            with tempfile.TemporaryDirectory() as td:
+                log_path = _attach_worker_file_logger(Path(td))
+                self.assertIsNotNone(log_path)
+                logging.getLogger("MeikovaTestWorker").info("worker_log_probe_ok")
+                for h in list(root_logger.handlers):
+                    if getattr(h, "_meikova_worker_log", False):
+                        h.flush()
+                        root_logger.removeHandler(h)
+                        h.close()
+                self.assertTrue(log_path.exists())
+                self.assertIn("worker_log_probe_ok", log_path.read_text(encoding="utf-8"))
+        finally:
+            for h in list(root_logger.handlers):
+                if h not in orig_handlers:
+                    root_logger.removeHandler(h)
+                    try:
+                        h.close()
+                    except Exception:
+                        pass
 
 
 if __name__ == "__main__":
