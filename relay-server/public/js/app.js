@@ -6708,13 +6708,11 @@
     if (incrementAck) {
       sendFastControl({ type: 'frame_ack', ts: Date.now() });
     }
-    // Zero-wait direct paint on desynchronized 2D canvas shaves up to 16.6ms of rAF wait per VideoFrame,
-    // and guarantees reconnect live-frame confirmation even when document.hidden pauses requestAnimationFrame!
-    const nowPaint = performance.now();
-    const forceDirectPaint = isAwaitingReconnectLiveFrame || isAwaitingInitialDisplaySync || isAwaitingSyncedLiveFrame || document.hidden ||
-      (typeof VideoFrame !== 'undefined' && surface instanceof VideoFrame && (nowPaint - lastDirectPaintTs) >= 1.5);
+    // Paint immediate only on reconnect/initial sync/background tab; steady-state VideoFrames use monitor VSync
+    // (requestAnimationFrame) so network jitter bursts never tear or judder mid-scanout while ACKs stay 0ms above.
+    const forceDirectPaint = isAwaitingReconnectLiveFrame || isAwaitingInitialDisplaySync || isAwaitingSyncedLiveFrame || document.hidden;
     if (forceDirectPaint) {
-      lastDirectPaintTs = nowPaint;
+      lastDirectPaintTs = performance.now();
       if (vsyncRafId) {
         cancelAnimationFrame(vsyncRafId);
         vsyncRafId = 0;

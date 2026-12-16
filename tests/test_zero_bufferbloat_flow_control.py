@@ -611,6 +611,10 @@ class TestRttRecoveryAndMkr0Pacing(unittest.TestCase):
         shipped = asyncio.run(_check_ws_send_not_stalled())
         self.assertEqual(len(shipped), 3, f"Expected IDR + 2 P-frames shipped without stop-and-wait stall, got {len(shipped)}")
 
+        # 4) Verify server.js does not drop small MKV1 P-frames at 128KB while a prior IDR flushes
+        srv_src = (ROOT / "relay-server" / "server.js").read_text(encoding="utf-8")
+        self.assertIn("effHighWaterMark = (isVideoDeltaFrame || isDeltaFrame) ? Math.max(384 * 1024, highWaterMark)", srv_src)
+
 
 if __name__ == "__main__":
     unittest.main()

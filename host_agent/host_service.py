@@ -1918,36 +1918,59 @@ class HostService:
                 await self._broadcast_display_topology_change(self.ws)
 
             try:
-                if self.capture._last_encoded_frame is not None and callable(getattr(self.capture.capture_frame, "__self__", None)):
-                    frame_bytes = self.capture.capture_frame(False)
+                # Clear _new_frame_event BEFORE inspecting FIFO/capture so no producer wakeup is ever lost
+                if self._new_frame_event is not None and self._new_frame_event.is_set():
+                    self._new_frame_event.clear()
+                enqueued_frames: List[bytes] = []
+                fifo_pop = getattr(self.capture, "pop_next_encoded_frame", None)
+                if self.capture._last_encoded_frame is not None and callable(fifo_pop):
+                    for _ in range(3):
+                        popped_item = fifo_pop()
+                        if popped_item is None:
+                            break
+                        seq_val, pkt_bytes = popped_item
+                        cur_seq = seq_val
+                        if pkt_bytes:
+                            enqueued_frames.append(pkt_bytes)
+                    if not enqueued_frames:
+                        # No new encoded frame -> sample static frame cache only when queue has room for MKR0 pacing
+                        if self.frame_queue is None or self.frame_queue.empty():
+                            static_bytes = self.capture.capture_frame(False)
+                            if static_bytes:
+                                enqueued_frames.append(static_bytes)
+                        cur_seq = getattr(self.capture, "_last_encoded_seq", 0)
                 else:
-                    executor = getattr(self, "_capture_executor", None)
-                    frame_bytes = await loop.run_in_executor(executor, self.capture.capture_frame, False)
-                cur_seq = getattr(self.capture, "_last_encoded_seq", 0)
-                if frame_bytes and self.frame_queue is not None:
-                    if self.frame_queue.full():
-                        # Never discard an unsent MKV1 frame just to push an identical cached object
-                        if frame_bytes is getattr(self, "_last_sent_frame_ref", None):
-                            frame_bytes = None
-                    if frame_bytes and self.frame_queue.full():
-                        try:
-                            dropped_q = self.frame_queue.get_nowait()
-                            # Rate-limit IDR requests on queue wrap (prevents 66ms 250KB IDR storms during RTT spikes!)
-                            if (
-                                isinstance(dropped_q, (bytes, bytearray))
-                                and len(dropped_q) >= 6
-                                and dropped_q[:4] == b"MKV1"
-                                and not (len(frame_bytes) >= 6 and frame_bytes[:4] == b"MKV1" and (frame_bytes[5] & 0x01))
-                                and hasattr(self.capture, "request_video_keyframe")
-                            ):
-                                now_idr = time.perf_counter()
-                                min_idr_gap = 1.0 if (getattr(self.capture, "wan_congested", False) or float(getattr(self, "last_rtt_ms", 0.0) or 0.0) >= 260.0) else 0.35
-                                if (now_idr - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= min_idr_gap:
-                                    self._last_idr_guard_ts = now_idr
-                                    self.capture.request_video_keyframe()
-                        except asyncio.QueueEmpty:
-                            pass
+                    if self.capture._last_encoded_frame is not None and callable(getattr(self.capture.capture_frame, "__self__", None)):
+                        frame_bytes = self.capture.capture_frame(False)
+                    else:
+                        executor = getattr(self, "_capture_executor", None)
+                        frame_bytes = await loop.run_in_executor(executor, self.capture.capture_frame, False)
+                    cur_seq = getattr(self.capture, "_last_encoded_seq", 0)
                     if frame_bytes:
+                        enqueued_frames.append(frame_bytes)
+                if enqueued_frames and self.frame_queue is not None:
+                    for frame_bytes in enqueued_frames:
+                        if self.frame_queue.full():
+                            # Never discard an unsent MKV1 frame just to push an identical cached object
+                            if frame_bytes is getattr(self, "_last_sent_frame_ref", None):
+                                continue
+                            try:
+                                dropped_q = self.frame_queue.get_nowait()
+                                # Rate-limit IDR requests on queue wrap (prevents 66ms 250KB IDR storms during RTT spikes!)
+                                if (
+                                    isinstance(dropped_q, (bytes, bytearray))
+                                    and len(dropped_q) >= 6
+                                    and dropped_q[:4] == b"MKV1"
+                                    and not (len(frame_bytes) >= 6 and frame_bytes[:4] == b"MKV1" and (frame_bytes[5] & 0x01))
+                                    and hasattr(self.capture, "request_video_keyframe")
+                                ):
+                                    now_idr = time.perf_counter()
+                                    min_idr_gap = 1.0 if (getattr(self.capture, "wan_congested", False) or float(getattr(self, "last_rtt_ms", 0.0) or 0.0) >= 260.0) else 0.35
+                                    if (now_idr - float(getattr(self, "_last_idr_guard_ts", 0.0) or 0.0)) >= min_idr_gap:
+                                        self._last_idr_guard_ts = now_idr
+                                        self.capture.request_video_keyframe()
+                            except asyncio.QueueEmpty:
+                                pass
                         try:
                             self.frame_queue.put_nowait(frame_bytes)
                         except asyncio.QueueFull:
@@ -2059,7 +2082,6 @@ class HostService:
             if rem > 0.004:
                 sleep_dur = rem - 0.0025
                 if was_same_seq and self._new_frame_event is not None:
-                    self._new_frame_event.clear()
                     try:
                         await asyncio.wait_for(self._new_frame_event.wait(), timeout=sleep_dur)
                         next_deadline = time.perf_counter()

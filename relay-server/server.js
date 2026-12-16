@@ -3354,10 +3354,13 @@ wss.on('connection', (ws, req) => {
 
               // Dynamic buffer ceiling supporting FHD (100KB), 2K (300KB), and 4K (600-850KB) frames:
               // allow at most 2 frames (min 128KB, max 384KB) in Node userspace buffer before slotting latestPendingFrame!
+              // Inter-frame MKV1 P-frames & MKD1 deltas are tiny (~4-30KB) and GOP-dependent, so keep >= 384KB headroom
+              // before dropping them while a prior 200KB+ IDR keyframe finishes flushing to the socket.
               const highWaterMark = Math.max(128 * 1024, Math.min(384 * 1024, msgLen * 2));  // ponytail: was 1.5MB, reduced to 384KB max to prevent bufferbloat
-              const lowWaterMark = Math.max(64 * 1024, Math.floor(highWaterMark * 0.5));  // ponytail: reduced proportionally
+              const effHighWaterMark = (isVideoDeltaFrame || isDeltaFrame) ? Math.max(384 * 1024, highWaterMark) : highWaterMark;
+              const lowWaterMark = Math.max(64 * 1024, Math.floor(effHighWaterMark * 0.5));  // ponytail: reduced proportionally
               client._lowWaterMark = lowWaterMark;
-              if (client.ws.bufferedAmount > highWaterMark) {
+              if (client.ws.bufferedAmount > effHighWaterMark) {
                 const needsKeyframeOnDrop = isDeltaFrame || isVideoDeltaFrame;
                 if (needsKeyframeOnDrop) {
                   // Dropping an MKD1 or inter-frame MKV1 requires gating until a fresh IDR/Full keyframe arrives
@@ -3432,9 +3435,11 @@ wss.on('connection', (ws, req) => {
 
               // Preserve an unsent queued MKV1 IDR keyframe before forwarding an incoming P-frame so GOP order stays intact
               const pendingFrame = client.latestPendingFrame;
-              if (pendingFrame && isVideoDeltaFrame) {
+              if (pendingFrame && (isVideoDeltaFrame || isDeltaFrame)) {
                 const pendLen = pendingFrame.byteLength || pendingFrame.length || 0;
-                const pendIsIdr = pendLen >= 14 && pendingFrame[0] === 0x4D && pendingFrame[1] === 0x4B && pendingFrame[2] === 0x56 && pendingFrame[3] === 0x31 && ((pendingFrame[5] & 0x01) !== 0);
+                const pendIsMkvIdr = pendLen >= 14 && pendingFrame[0] === 0x4D && pendingFrame[1] === 0x4B && pendingFrame[2] === 0x56 && pendingFrame[3] === 0x31 && ((pendingFrame[5] & 0x01) !== 0);
+                const pendIsE2eeKf = pendLen >= 32 && pendingFrame[0] === 0x4D && pendingFrame[1] === 0x4B && pendingFrame[2] === 0x45 && pendingFrame[3] === 0x31 && ((pendingFrame[5] & 0x01) !== 0);
+                const pendIsIdr = pendIsMkvIdr || pendIsE2eeKf;
                 clearClientDrain(client);
                 if (pendIsIdr) {
                   try { client.ws.send(pendingFrame, { binary: true }, () => { }); } catch (_) { }

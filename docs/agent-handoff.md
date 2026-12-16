@@ -676,6 +676,22 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **366 tests in 188.258s — OK (skipped=1, Exit Code 0)**.
 
 
+---
+
+## 42. Tối ưu độ mượt pipeline Encoder/FIFO/Relay/VSync (`[build]`)
+- **4 điểm nghẽn vi giật đã xử lý bổ sung:**
+  1. **`host_agent/video_encoder.py` (Teardown encoder khi ramp-up bitrate):** `set_bitrate_kbps` trước đây đóng (`_close_ctx_locked`) và tạo lại hoàn toàn bộ mã hóa H.264/HEVC + cấp phát mảng `14MB np.zeros` probe + ép 2 khung IDR ngay mỗi ~1.2s khi WAN slow-start tăng băng thông `+25%` (`4800 -> 6500 kbps`). Đã cập nhật `ctx.bit_rate` trực tiếp, cache `_probed_codecs` để bỏ qua bước cấp phát probe lặp lại, chỉ mở lại `_ctx` khi giảm nghẽn `>= 25%` (`cooldown 2.5s`) hoặc nhảy tăng cực lớn `>= 75% / +2500 kbps` (`cooldown 5.0s`).
+  2. **`host_agent/screen_capture.py` & `host_agent/host_service.py` (Song song hóa Capture/Encode với Socket Send & sửa mất wakeup `_new_frame_event`):** Thêm `_encoded_fifo` (`maxlen=4`) + `pop_next_encoded_frame()` cho phép `_bg_capture_loop` giữ độ sâu pipeline `<= 2` khung hình (`_last_encoded_seq - _last_consumed_seq < 2`), vừa mã hóa khung kế tiếp vừa truyền khung hiện tại; xóa cờ `_new_frame_event` **trước** khi rút FIFO/capture trong `_stream_screen` để tránh đánh rơi tín hiệu đánh thức và nâng `idle_after_sec=0.50` khi bật video codec để không xả 4:4:4 JPEG ngay khi mới tạm dừng cuộn trang.
+  3. **`relay-server/server.js` (Giữ gói `MKV1` P-frame nhỏ sau IDR):** Vì `highWaterMark = Math.max(128KB, min(384KB, msgLen*2))` tính theo kích thước từng gói, một P-frame `10KB` (`highWaterMark = 128KB`) bị drop ngay khi IDR `200KB` trước đó vẫn còn `135KB` đang xả xuống TCP, kéo `_awaitingFreshKeyframe = true` và bão IDR. Đã bổ sung `effHighWaterMark = (isVideoDeltaFrame || isDeltaFrame) ? Math.max(384 * 1024, highWaterMark) : highWaterMark` và hỗ trợ `MKE1` trong `pendIsIdr`.
+  4. **`web-client/js/app.js` & `relay-server/public/js/app.js` (Đồng bộ vẽ VSync `requestAnimationFrame`):** `frame_ack` vẫn gửi ngay lập tức 0ms sau decode (`enqueueReadyFullSurface`), còn bước vẽ `VideoFrame` ở trạng thái ổn định đi qua `scheduleVSyncPaint(false)` (`rAF`) thay vì vẽ trực tiếp phi đồng bộ mỗi `1.5ms` dễ gây rách nhịp (judder) khi gói TCP đến lệch pha.
+- **Kiểm chứng:**
+  - `py_compile` (`host_service.py`, `screen_capture.py`, `video_encoder.py`) và `node --check` (`web-client/js/app.js`, `relay-server/public/js/app.js`, `relay-server/server.js`) -> Exit Code 0.
+  - Nhóm kiểm thử hiệu năng/QoS (`test_zero_bufferbloat_flow_control`, `test_realtime_streaming_perf`, `test_crisp_smooth_pipeline`, `test_streaming_pipeline`, `test_latency_debounce`, `test_20_point_upgrade`, `test_all_options_parity`, `test_network_qos`): **105 tests in 29.942s — OK (Exit Code 0)**.
+  - Đã đóng gói lại `relay-server/agent-package.zip` (`1,040,497 bytes`).
+  - Toàn bộ test suite `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **366 tests in 189.382s — OK (skipped=1, Exit Code 0)**.
+
+
+
 
 
 

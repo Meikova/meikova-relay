@@ -17,6 +17,7 @@ import ctypes
 import ctypes.util
 import logging
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Tuple, Optional, List, Dict, Any, Callable
 from PIL import Image, ImageGrab
@@ -639,6 +640,8 @@ class ScreenCapture:
         self._last_encoded_frame: Optional[bytes] = None
         self._last_encoded_seq: int = 0
         self._last_consumed_seq: int = 0
+        self._encoded_fifo: deque = deque(maxlen=4)
+        self._fifo_lock = threading.Lock()
         self._last_encode_params: Optional[Tuple[Any, ...]] = None
         self.delta_enabled: bool = False
         self.suppress_standard_cursor: bool = False
@@ -803,6 +806,8 @@ class ScreenCapture:
         self._last_dxcam_bgra = None
         self._last_frame_hash = None
         self._last_encoded_frame = None
+        with self._fifo_lock:
+            self._encoded_fifo.clear()
         self._prev_bgra_ref = None
         self._prev_bgra_shape = None
         self._pending_ref_commit = None
@@ -1082,6 +1087,10 @@ class ScreenCapture:
         """Requests an immediate IDR keyframe from the active video encoder and wakes the background producer."""
         self._force_video_keyframe = True
         self._last_frame_hash = None
+        if getattr(self, "_fifo_lock", None) is not None and getattr(self, "_encoded_fifo", None) is not None:
+            with self._fifo_lock:
+                self._encoded_fifo.clear()
+        self._last_consumed_seq = getattr(self, "_last_encoded_seq", 0)
         v_enc = getattr(self, "video_encoder", None)
         if v_enc is not None:
             try:
@@ -1091,6 +1100,23 @@ class ScreenCapture:
         if getattr(self, "_bg_wake_event", None) is not None:
             self._bg_wake_event.set()
 
+    def _record_encoded_frame(self, encoded: bytes, current_params: Optional[Tuple[Any, ...]] = None, enqueue_fifo: bool = False) -> None:
+        """Publishes a newly encoded frame and optionally queues it in FIFO order for zero-drop streaming."""
+        self._last_encoded_frame = encoded
+        self._last_encoded_seq += 1
+        if current_params is not None:
+            self._last_encode_params = current_params
+        if enqueue_fifo:
+            with self._fifo_lock:
+                self._encoded_fifo.append((self._last_encoded_seq, encoded))
+
+    def pop_next_encoded_frame(self) -> Optional[Tuple[int, bytes]]:
+        """Pops the oldest queued (seq, frame_bytes) pair from the background producer FIFO."""
+        with self._fifo_lock:
+            if self._encoded_fifo:
+                return self._encoded_fifo.popleft()
+        return None
+
     def invalidate_delta_reference(self):
         """Forces the next encoded frame to be a full keyframe (e.g. on client connect/preset change/drop)."""
         with self._ref_lock:
@@ -1099,6 +1125,9 @@ class ScreenCapture:
             self._pending_ref_commit = None
         self._last_frame_hash = None
         self._last_encoded_frame = None
+        with self._fifo_lock:
+            self._encoded_fifo.clear()
+        self._last_consumed_seq = self._last_encoded_seq
         self._last_frame_sent_time = 0.0
         self._force_video_keyframe = True
         self._last_frame_was_video = False
@@ -1215,6 +1244,8 @@ class ScreenCapture:
         self._cached_geom = None
         self._last_frame_hash = None
         self._last_encoded_frame = None
+        with self._fifo_lock:
+            self._encoded_fifo.clear()
         self._prev_bgra_ref = None
         self._prev_bgra_shape = None
         self._bg_wake_event.set()
@@ -1335,16 +1366,15 @@ class ScreenCapture:
                         self._bg_wake_event.wait(timeout=0.08)
                         continue
 
-                # Just-in-time MKV1 pacing: never overwrite an un-transmitted H.264/HEVC/VP8 P-frame
-                # before _send_frames_worker ships it (prevents GOP reference desync & wasted encodes).
-                # Clear wake event BEFORE checking condition so commit_sent_frame() can never cause a missed wakeup!
+                # Pipeline depth <= 2 frames ahead in FIFO: captures & encodes Frame N+1 in parallel while
+                # Frame N transmits over TLS/WebSocket, cutting 10-15ms serial stop-start stutter without bufferbloat.
                 if (
                     getattr(self, "video_codec_enabled", False)
                     and getattr(self, "_last_frame_was_video", False)
-                    and self._last_encoded_seq > getattr(self, "_last_consumed_seq", 0)
+                    and (self._last_encoded_seq - getattr(self, "_last_consumed_seq", 0)) >= 2
                 ):
                     self._bg_wake_event.clear()
-                    if self._last_encoded_seq > getattr(self, "_last_consumed_seq", 0):
+                    if (self._last_encoded_seq - getattr(self, "_last_consumed_seq", 0)) >= 2:
                         self._bg_wake_event.wait(timeout=0.002)
                         continue
 
@@ -1352,7 +1382,7 @@ class ScreenCapture:
                 t0 = now_poll
                 prev_seq = self._last_encoded_seq
                 try:
-                    self._capture_and_encode_sync(force=False)
+                    self._capture_and_encode_sync(force=False, enqueue_fifo=True)
                 except Exception:
                     pass
                 elapsed = time.perf_counter() - t0
@@ -1360,11 +1390,14 @@ class ScreenCapture:
                 is_input_hot = time.perf_counter() < getattr(self, "_input_dirty_until", 0.0)
                 if not frame_changed and not is_input_hot and not getattr(self, "_last_frame_crisp_refined", True):
                     try:
+                        idle_wait = 0.50 if getattr(self, "video_codec_enabled", False) else 0.35
                         refined = self.maybe_encode_crisp_idle_frame(
-                            idle_after_sec=0.35,
+                            idle_after_sec=idle_wait,
                             max_bytes=getattr(self, "idle_refinement_max_bytes", None),
                         )
                         if refined:
+                            with self._fifo_lock:
+                                self._encoded_fifo.append((self._last_encoded_seq, refined))
                             frame_changed = True
                             cb = self._on_frame_ready_cb
                             if cb is not None:
@@ -1562,6 +1595,8 @@ class ScreenCapture:
         self._cached_geom = None
         self._last_frame_hash = None
         self._last_encoded_frame = None
+        with self._fifo_lock:
+            self._encoded_fifo.clear()
         self._last_encoded_seq = 0
         self._last_consumed_seq = 0
         self._prev_bgra_ref = None
@@ -2128,7 +2163,7 @@ class ScreenCapture:
         )
         return left, top, w, h, effective_max_w, current_params
 
-    def _capture_and_encode_sync(self, force: bool = False) -> Optional[bytes]:
+    def _capture_and_encode_sync(self, force: bool = False, enqueue_fifo: bool = False) -> Optional[bytes]:
         """Performs a single OS screen grab and SIMD JPEG encode, updating self._last_encoded_frame."""
         try:
             self._attach_window_station(force=force)
@@ -2191,9 +2226,7 @@ class ScreenCapture:
                             if encoded:
                                 self._last_frame_hash = None
                                 self._last_frame_sent_time = now
-                                self._last_encoded_frame = encoded
-                                self._last_encoded_seq += 1
-                                self._last_encode_params = current_params
+                                self._record_encoded_frame(encoded, current_params=current_params, enqueue_fifo=enqueue_fifo)
                                 cb = self._on_frame_ready_cb
                                 if cb is not None:
                                     try:
@@ -2251,9 +2284,7 @@ class ScreenCapture:
                             if encoded:
                                 self._last_frame_hash = curr_hash
                                 self._last_frame_sent_time = now
-                                self._last_encoded_frame = encoded
-                                self._last_encoded_seq += 1
-                                self._last_encode_params = current_params
+                                self._record_encoded_frame(encoded, current_params=current_params, enqueue_fifo=enqueue_fifo)
                                 cb = self._on_frame_ready_cb
                                 if cb is not None:
                                     try:
@@ -2297,9 +2328,7 @@ class ScreenCapture:
                         if encoded:
                             self._last_frame_hash = curr_hash
                             self._last_frame_sent_time = now
-                            self._last_encoded_frame = encoded
-                            self._last_encoded_seq += 1
-                            self._last_encode_params = current_params
+                            self._record_encoded_frame(encoded, current_params=current_params, enqueue_fifo=enqueue_fifo)
                             cb = self._on_frame_ready_cb
                             if cb is not None:
                                 try:
@@ -2347,9 +2376,7 @@ class ScreenCapture:
                     if encoded:
                         self._last_frame_hash = curr_hash
                         self._last_frame_sent_time = now
-                        self._last_encoded_frame = encoded
-                        self._last_encoded_seq += 1
-                        self._last_encode_params = current_params
+                        self._record_encoded_frame(encoded, current_params=current_params, enqueue_fifo=enqueue_fifo)
                         cb = self._on_frame_ready_cb
                         if cb is not None:
                             try:
@@ -2393,9 +2420,7 @@ class ScreenCapture:
             encoded = self._encode_pil_image(img, effective_max_w)
             self._last_frame_hash = curr_hash
             self._last_frame_sent_time = now
-            self._last_encoded_frame = encoded
-            self._last_encoded_seq += 1
-            self._last_encode_params = current_params
+            self._record_encoded_frame(encoded, current_params=current_params, enqueue_fifo=enqueue_fifo)
             return encoded
 
         except Exception:

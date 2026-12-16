@@ -195,6 +195,7 @@ class AdaptiveVideoEncoder:
         self._last_bitrate_reopen_ts: float = 0.0
         self._active_bitrate_kbps: int = self.bitrate_kbps
         self._closed: bool = False
+        self._probed_codecs: set = set()
         self._reusable_frame = None
         self._reusable_frame_key = None
         self._reusable_planes = None
@@ -241,11 +242,21 @@ class AdaptiveVideoEncoder:
             self.bitrate_kbps = target
             if self._ctx is None:
                 return
+            try:
+                self._ctx.bit_rate = target * 1000
+            except Exception:
+                pass
             now = time.perf_counter()
             active = max(500, int(self._active_bitrate_kbps or self.bitrate_kbps))
-            # Compare against actual active encoder bitrate (not previous request!) so cumulative
-            # ABR drops reliably adapt the live encoder while ignoring small single-tick jitter (<25%).
-            if abs(target - active) >= max(450, int(active * 0.25)) and (now - self._last_bitrate_reopen_ts) >= 1.2:
+            # Avoid tearing down & re-probing the live H.264 context during gradual slow-start ramp-up.
+            # Reopen on cumulative congestion drops (>=25%) or major upward jumps (>=75% / +2500kbps).
+            is_drop = target < active
+            should_reopen = (
+                ((active - target) >= max(450, int(active * 0.25)) and (now - self._last_bitrate_reopen_ts) >= 2.5)
+                if is_drop
+                else ((target - active) >= max(2500, int(active * 0.75)) and (now - self._last_bitrate_reopen_ts) >= 5.0)
+            )
+            if should_reopen:
                 self._last_bitrate_reopen_ts = now
                 self._close_ctx_locked()
                 self._force_keyframe = True
@@ -423,18 +434,21 @@ class AdaptiveVideoEncoder:
                 ctx.options = dict(opts)
                 ctx.open()
 
-                # Zero-delay probe: verify encoder emits bitstream immediately on first frame
-                # without internal lookahead buffering stalls (some HW/MFT drivers buffer frames).
-                probe_arr = np.zeros((h_even, w_even, 4), dtype=np.uint8)
-                probe_frame = self._bgra_to_yuv_frame(probe_arr, w_even, h_even, pix_fmt=pix_fmt)
-                probe_frame.pict_type = av.video.frame.PictureType.I
-                pkts = ctx.encode(probe_frame)
-                payload = b"".join(bytes(p) for p in pkts)
-                if not payload:
-                    ctx = None
-                    self._disabled_codecs[cname] = now + 30.0
-                    logger.info("Skipping video encoder %s due to zero-output buffering delay", cname)
-                    continue
+                # Zero-delay probe once per (codec, pix_fmt) so reopens never stall allocating 14MB test frames.
+                probe_key = (cname, pix_fmt)
+                payload = b""
+                if probe_key not in self._probed_codecs:
+                    probe_arr = np.zeros((h_even, w_even, 4), dtype=np.uint8)
+                    probe_frame = self._bgra_to_yuv_frame(probe_arr, w_even, h_even, pix_fmt=pix_fmt)
+                    probe_frame.pict_type = av.video.frame.PictureType.I
+                    pkts = ctx.encode(probe_frame)
+                    payload = b"".join(bytes(p) for p in pkts)
+                    if not payload:
+                        ctx = None
+                        self._disabled_codecs[cname] = now + 30.0
+                        logger.info("Skipping video encoder %s due to zero-output buffering delay", cname)
+                        continue
+                    self._probed_codecs.add(probe_key)
 
                 self._ctx = ctx
                 self._active_bitrate_kbps = self.bitrate_kbps
@@ -445,7 +459,7 @@ class AdaptiveVideoEncoder:
                 self._width = w_even
                 self._height = h_even
                 extra_hdr = _avcc_extradata_to_annexb(bytes(ctx.extradata)) if ctx.extradata else b""
-                if not extra_hdr and codec_id == CODEC_H264:
+                if not extra_hdr and codec_id == CODEC_H264 and payload:
                     extra_hdr = _extract_sps_pps_annexb(_nal_stream_to_annexb(payload))
                 self._annexb_header = extra_hdr
                 self._force_keyframe = True

@@ -83,6 +83,16 @@ class TestRealtimeStreamingAndWebRTC(unittest.TestCase):
         self.assertIsNone(enc._ctx, "Cumulative ABR drop >=25% must actually adapt live encoder bitrate")
         enc.close()
 
+        # Upward slow-start ramp / recovery (< +75%) must NOT tear down working H.264 context
+        enc2 = AdaptiveVideoEncoder(prefer_h264=True, prefer_vp8=True, bitrate_kbps=4800)
+        pkt_init = enc2.encode_bgra(arr, 640, 360, force_keyframe=True)
+        self.assertIsNotNone(pkt_init)
+        ctx_ramp = enc2._ctx
+        enc2._last_bitrate_reopen_ts = 0.0
+        enc2.set_bitrate_kbps(6500)
+        self.assertIs(enc2._ctx, ctx_ramp, "Gradual upward bitrate ramp (4800 -> 6500) must NOT stall encoder")
+        enc2.close()
+
         # Verify H.264 is prioritized BEFORE HEVC when both are requested (universal 0.5ms GPU WebCodecs decode)
         enc_both = AdaptiveVideoEncoder(prefer_h264=True, prefer_vp8=True, prefer_hevc=True, bitrate_kbps=5000)
         both_specs = enc_both._candidate_specs()
