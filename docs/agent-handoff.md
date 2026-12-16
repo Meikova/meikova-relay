@@ -691,6 +691,20 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Toàn bộ test suite `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **366 tests in 189.382s — OK (skipped=1, Exit Code 0)**.
 
 
+---
+
+## 43. Phát hành chính thức `v1.14.9` (`[build] [release]`)
+- **Phạm vi phát hành (`1.14.8 -> 1.14.9`):**
+  - Toàn bộ bản vá chống dao động RTT/FPS và vòng lặp tự ngắt `_pipe_drain_until` (`host_service.py`, `app.js`).
+  - Tối ưu độ mượt pipeline (`video_encoder.py` bỏ teardown encoder khi ramp-up bitrate & cache `_probed_codecs`, `screen_capture.py` + `host_service.py` FIFO pipeline `<= 2` khung + sửa race `_new_frame_event.clear()`, `relay-server/server.js` `effHighWaterMark = 384KB` cho `MKV1` P-frame/delta + `MKE1`, `web-client/js/app.js` VSync `requestAnimationFrame`).
+  - Đồng bộ SSOT version -> `1.14.9` qua `scripts/version.py --bump patch` và đóng gói lại `relay-server/agent-package.zip` (`1,040,497 bytes`).
+- **Kiểm chứng sau bump `v1.14.9`:**
+  - `node --check` trên `relay-server/server.js`, `web-client/js/app.js`, `relay-server/public/js/app.js`, `web-client/js/i18n.js`, `web-client/sw.js` -> Exit Code 0.
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **366 tests in 188.520s — OK (skipped=1, Exit Code 0)**.
+  - Tag phát hành: `v1.14.9` đẩy song song `main` và tag lên `origin`.
+
+
+
 
 
 
