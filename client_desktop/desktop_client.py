@@ -36,7 +36,7 @@ for _p in [str(_root_dir), str(_current_dir)]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-APP_VERSION = "1.14.7"
+APP_VERSION = "1.14.8"
 
 # Configure logging
 logging.basicConfig(
@@ -709,7 +709,7 @@ class ClientTray:
         item_pad = Padding(4, 5, 4, 5)
 
         # 1. Header (Branding, Disabled)
-        header = ToolStripMenuItem("MEIKOVA RELAY // v1.14.7")
+        header = ToolStripMenuItem("MEIKOVA RELAY // v1.14.8")
         header.Enabled = False
         header.Font = font_bold
         header.Padding = Padding(4, 6, 4, 6)
@@ -851,7 +851,7 @@ class ClientTray:
 
             auto_on = is_autostart_enabled()
             menu = pystray.Menu(
-                pystray.MenuItem("MEIKOVA RELAY // v1.14.7", None, enabled=False),
+                pystray.MenuItem("MEIKOVA RELAY // v1.14.8", None, enabled=False),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Mở Meikova Relay", on_show, default=True),
                 pystray.MenuItem("Mở trên trình duyệt Web", on_web),

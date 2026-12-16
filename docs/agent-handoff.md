@@ -646,5 +646,15 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
 - **Verification:** `py_compile`, rebuilt `relay-server/agent-package.zip` (`1,039,661 bytes`), and `-W error::ResourceWarning -m unittest tests.test_deployment_manager tests.test_system_hotkeys tests.test_block_input_hooks tests.test_build_packaging tests.test_all_options_parity`: **59 tests in 10.307s — OK (Exit Code 0)**.
 
 
+---
+
+## 40. Official Release `v1.14.8` Verification & Tagging
+- **Release Scope (`1.14.7 -> 1.14.8`):** Includes PyInstaller 6 `_MEI*` / `gui_view.html` / `init.tcl` environment isolation + auto-respawn self-heal (`auto_updater.py`, `deployment_manager.py`, `gui_agent.py`), `LocalSystem` `WTSQueryUserToken` lock fallback (`input_injector.py`), and `Ctrl+Alt+Shift+L` + DOM `Meta+L` remote workstation lock routing (`web-client/` + `relay-server/public/`).
+- **Verification (Post-bump `v1.14.8` & Rebuilt `agent-package.zip`):**
+  - `node --check` passed on `relay-server/server.js`, `web-client/js/app.js`, and `web-client/js/i18n.js` (`Exit Code 0`).
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **365 tests in 184.007s — OK (skipped=1, Exit Code 0)**.
+
+
+
 
 
