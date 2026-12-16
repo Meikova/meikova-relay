@@ -589,6 +589,10 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("this.fadeInRemaining", web_app)
         self.assertIn("resampleStereoLinear", web_app)
         self.assertIn("pendingWorkletChunks", web_app)
+        self.assertIn("lastMeasuredRttMs = rtt;", web_app)
+        self.assertIn("rtt < 160 ? 125 : 165", web_app)
+        self.assertIn("wan_byte_cap = 220 * 1024", host_src)
+        self.assertIn("self._using_proxy = bool(system_proxy)", host_src)
         self.assertEqual(web_app, pub_app, "web-client/js/app.js and relay-server/public/js/app.js must be identical")
 
     def test_setup_bat_service_conflict_cleanup_and_uninstall_flow(self):

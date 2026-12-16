@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.8"
+APP_VERSION = "1.13.9"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -1376,8 +1376,10 @@ class HostService:
         if hasattr(self.capture, "wan_congested"):
             self.capture.wan_congested = bool(severe)
         if is_video_mode:
-            # Keep video pipeline flowing (>=3 frames in flight) and shed bandwidth cleanly via bitrate instead of 5 FPS stop-and-wait
-            self._congestion_window = max(3, self._congestion_window - (2 if severe else 1))
+            # Keep video pipeline flowing (>=3 frames direct WAN, >=2 behind corporate HTTP proxy) and shed bitrate cleanly
+            using_proxy = bool(getattr(self, "_using_proxy", False))
+            min_cwnd = 2 if using_proxy else 3
+            self._congestion_window = max(min_cwnd, self._congestion_window - (2 if severe else 1))
         elif severe:
             self._congestion_window = 1
         else:
@@ -1388,9 +1390,12 @@ class HostService:
             if is_video_mode:
                 hw, hh = self.capture.resolution
                 px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
-                min_kbps = int(2000 * px_scale)  # ~2000 kbps @ 1080p, ~3500 kbps @ 2K 1:1 (prevents pixel breakup)
+                using_proxy = bool(getattr(self, "_using_proxy", False))
+                # Corporate HTTP proxies throttle per-TCP-socket throughput; allow lower bitrate floor to keep RTT tight
+                floor_base = 1100 if (using_proxy or severe) else 1800
+                min_kbps = int(floor_base * min(1.8, px_scale))
                 cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", int(5500 * px_scale)) or int(5500 * px_scale))
-                next_kbps = max(min_kbps, int(cur_kbps * (0.80 if severe else 0.88)))
+                next_kbps = max(min_kbps, int(cur_kbps * (0.76 if severe else 0.86)))
                 self.capture.video_bitrate_kbps = next_kbps
                 if getattr(self.capture, "video_encoder", None) is not None:
                     self.capture.video_encoder.set_bitrate_kbps(next_kbps)
@@ -1454,8 +1459,14 @@ class HostService:
                     hw, hh = self.capture.resolution
                     px_scale = max(1.0, min(2.5, (float(hw) * float(hh)) / (1920.0 * 1080.0)))
                     cur_kbps = int(getattr(self.capture, "video_bitrate_kbps", 5500) or 5500)
+                    using_proxy = bool(getattr(self, "_using_proxy", False))
+                    proxy_cap = int(4500 * min(1.5, px_scale))
                     default_cap = int(min(24000, (14000 if self.is_local_or_lan() else 9500) * (1.0 + (px_scale - 1.0) * 0.70)))
+                    if using_proxy and not self.is_local_or_lan():
+                        default_cap = min(default_cap, proxy_cap)
                     target_kbps = int(getattr(self, "_preset_base_bitrate_kbps", 0) or default_cap)
+                    if using_proxy and not self.is_local_or_lan():
+                        target_kbps = min(target_kbps, proxy_cap)
                     if cur_kbps < target_kbps:
                         next_kbps = min(target_kbps, cur_kbps + int(600 * px_scale))
                         self.capture.video_bitrate_kbps = next_kbps
@@ -2047,17 +2058,25 @@ class HostService:
                             max_in_flight = 10
 
                         cwnd = int(getattr(self, "_congestion_window", 2) or 2)
+                        using_proxy = bool(getattr(self, "_using_proxy", False))
+                        wan_congested = bool(getattr(self.capture, "wan_congested", False))
                         effective_max_in_flight = max(1, min(max_in_flight, cwnd))
                         if is_video_pkt and s_mode != "low_latency_drop":
-                            # Tiny 5-25KB H.264/VP8 frames pipeline smoothly across 100-150ms WAN RTT
-                            # without exceeding the 480KB max_inflight_bytes ceiling
-                            effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
+                            if wan_congested or using_proxy:
+                                # Respect congestion control tightly on corporate HTTP proxies so TCP queues drain
+                                # instead of bloating RTT and starving audio packets sharing the same WebSocket.
+                                effective_max_in_flight = max(2, min(4 if using_proxy else 5, cwnd))
+                            else:
+                                effective_max_in_flight = max(effective_max_in_flight, 6 if is_lan else min(10, max(5, cwnd + 2)))
                         elif s_mode == "low_latency_drop":
                             effective_max_in_flight = min(effective_max_in_flight, 2 if is_lan else 3)
                         is_hi_res = (self.capture.resolution[0] >= 2560)
-                        wan_byte_cap = (768 * 1024) if is_hi_res else (480 * 1024)
+                        if using_proxy or wan_congested:
+                            wan_byte_cap = 220 * 1024
+                        else:
+                            wan_byte_cap = (768 * 1024) if is_hi_res else (480 * 1024)
                         lan_byte_cap = (1280 * 1024) if is_hi_res else (768 * 1024)
-                        max_inflight_bytes = lan_byte_cap if is_lan else ((260 * 1024) if cwnd <= 1 else wan_byte_cap)
+                        max_inflight_bytes = lan_byte_cap if is_lan else ((180 * 1024) if cwnd <= 1 else wan_byte_cap)
 
                         rtt_ms_est = max(
                             float(getattr(self, "last_rtt_ms", 0.0) or 0.0),
@@ -4013,6 +4032,7 @@ class HostService:
 
         explicit_proxy = self.host_config.get("proxy")
         system_proxy = configure_system_proxies(explicit_proxy)
+        self._using_proxy = bool(system_proxy)
         if getattr(self, "clipboard", None) and not getattr(self.clipboard, "_running", False):
             self.clipboard.start_listener()
         if getattr(self, "cursor_manager", None) and not getattr(self.cursor_manager, "_running", False):
@@ -4027,6 +4047,7 @@ class HostService:
                 if not system_proxy:
                     # Re-probe active user hives on reconnect (handles boot-before-login corporate proxy)
                     system_proxy = configure_system_proxies(explicit_proxy)
+                    self._using_proxy = bool(system_proxy)
                 ssl_context = None
                 if self.relay_url.startswith("wss://"):
                     ssl_context = create_relay_ssl_context(allow_insecure=self._allow_insecure_ssl)

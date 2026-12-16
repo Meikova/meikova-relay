@@ -3,7 +3,7 @@
   'use strict';
   // PWA Cache Storage Purge on Version Bump
   try {
-    const PWA_VER = '1.13.8';
+    const PWA_VER = '1.13.9';
     const lastPwaVer = localStorage.getItem('meikova_pwa_ver');
     if (lastPwaVer && lastPwaVer !== PWA_VER && 'caches' in window) {
       localStorage.setItem('meikova_pwa_ver', PWA_VER);
@@ -4587,7 +4587,11 @@
             rtt = Math.max(1, Math.round(nowMono - lastPingSend));
           }
           metricPing.textContent = rtt;
+          lastMeasuredRttMs = rtt;
           recordPingSample(rtt);
+          if (typeof syncAudioWorkletJitterConfig === 'function') {
+            syncAudioWorkletJitterConfig(false);
+          }
           if (msg.host_online === false && isConnected && !isAwaitingRemoteRestart && !isUserInitiatedDisconnect) {
             handleAutoReconnecting('host_offline');
             return;
@@ -8544,6 +8548,7 @@
   let opusConfiguredRate = 0;
   let opusConfiguredCh = 0;
   let opusDecodeTimestamp = 0;
+  let lastMeasuredRttMs = 0;
   let lastWorkletRttSyncTs = 0;
   let nextAudioScheduledTime = 0;
 
@@ -8616,9 +8621,9 @@ class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
     this.lastL = 0;
     this.lastR = 0;
     this._recomputeThresholds = () => {
-      const primeMs = Math.min(180, Math.max(50, this.basePrimeMs + this.underrunBoostMs));
-      const trimMs = Math.min(200, primeMs + 15);
-      const maxMs = Math.min(380, Math.max(180, primeMs + 155));
+      const primeMs = Math.min(240, Math.max(50, this.basePrimeMs + this.underrunBoostMs));
+      const trimMs = Math.min(265, primeMs + 20);
+      const maxMs = Math.min(480, Math.max(180, primeMs + 175));
       this.targetPrimeFrames = Math.floor(this.sr * (primeMs / 1000));
       this.trimTargetFrames = Math.floor(this.sr * (trimMs / 1000));
       this.maxTargetFrames = Math.floor(this.sr * (maxMs / 1000));
@@ -8638,7 +8643,7 @@ class MeikovaAudioRingProcessor extends AudioWorkletProcessor {
       }
       if (msg.type === 'config' && typeof msg.rttMs === 'number') {
         const rtt = msg.rttMs;
-        this.basePrimeMs = rtt < 20 ? 55 : (rtt < 80 ? 85 : 120);
+        this.basePrimeMs = rtt < 25 ? 55 : (rtt < 80 ? 85 : (rtt < 160 ? 125 : 165));
         this._recomputeThresholds();
         return;
       }
