@@ -2217,7 +2217,7 @@ if %ERRORLEVEL% NEQ 0 (
 )
 
 echo Dang tai goi ma nguon Host Agent tu Relay Server...
-powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; try { (New-Object Net.WebClient).DownloadFile('${cfg.origin}/api/download/agent-package.zip', '%TARGET_DIR%\\agent-package.zip') } catch {}"
+powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; if ($env:HTTPS_PROXY) { [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy($env:HTTPS_PROXY); [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }; try { (New-Object Net.WebClient).DownloadFile('${cfg.origin}/api/download/agent-package.zip', '%TARGET_DIR%\\agent-package.zip') } catch {}"
 if not exist "%TARGET_DIR%\\agent-package.zip" goto :DOWNLOAD_FAIL
 powershell -ExecutionPolicy Bypass -Command "Expand-Archive -Path '%TARGET_DIR%\\agent-package.zip' -DestinationPath '%TARGET_DIR%' -Force"
 del /f /q "%TARGET_DIR%\\agent-package.zip" >nul 2>&1

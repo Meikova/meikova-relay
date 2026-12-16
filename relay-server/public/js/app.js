@@ -3972,7 +3972,7 @@
     const macUrl = buildHostDownloadUrl('setup-macos.sh', origin);
     const linuxUrl = buildHostDownloadUrl('setup-linux.sh', origin);
     return {
-      win: `powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (New-Object Net.WebClient).DownloadFile('${batUrl}', 'setup.bat'); .\\setup.bat"`,
+      win: `powershell -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Set-Variable p (Get-ItemProperty 'Registry::HKEY_USERS\\S-1-5-21-*\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings' -EA 0 | Where-Object ProxyEnable -eq 1 | Where-Object ProxyServer | Select-Object -ExpandProperty ProxyServer -First 1); if (Get-Variable -ValueOnly p) { Set-Variable p ((((Get-Variable -ValueOnly p).Split(';') -notmatch '^(socks|ftp)=') | Select-Object -Last 1) -replace '^[a-z]+='); [Net.WebRequest]::DefaultWebProxy = New-Object Net.WebProxy((Get-Variable -ValueOnly p)); [Net.WebRequest]::DefaultWebProxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }; (New-Object Net.WebClient).DownloadFile('${batUrl}', 'setup.bat'); .\\setup.bat"`,
       mac: `curl -sSL "${macUrl}" | bash`,
       linux: `curl -sSL "${linuxUrl}" | bash`
     };
