@@ -432,3 +432,16 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `host_agent/host_service.py`: Extended `_awaiting_reconnect_sync_until = now_conn + 0.35` to BOTH initial connect and reconnect so Host holds raw-MJPEG flooding until `sync_display_profile` enables H.264/VP8 `MKV1` + `MKD1`.
   - **Verification:** Synced `app.js` & `i18n.js`, rebuilt `relay-server/agent-package.zip`, `node --check`, `py_compile`, `unittest tests.test_all_options_parity tests.test_realtime_streaming_perf tests.test_zero_bufferbloat_flow_control tests.test_i18n` (**47/47 PASS, 2.625s, Exit Code 0**).
 - **Release:** Bumped to `v1.13.12`, rebuilt `relay-server/agent-package.zip`, verified `47/47 PASS (2.655s, Exit Code 0)`, tagged `v1.13.12`, pushed `origin main` and `origin v1.13.12` with `[build] [release]`.
+
+
+---
+
+## 26. Superuser Role & Global Multi-Tenant Host Fleet Visibility
+- **Implemented:**
+  - `relay-server/db.js`: Added `role TEXT DEFAULT 'user'` column & safe migration on `users`, `DB.isSuperuser(user)`, `DB.ensureSuperuser(...)` (scrypt + CSPRNG salt, plus optional env bootstrap via `SUPERUSER_USERNAME` / `SUPERUSER_PASSWORD` with zero hardcoded credentials in source), `DB.getDevices(userId, { includeAll })` joining owner metadata (`owner_username`, `owner_email`, `owner_display_name`) for superusers while maintaining strict OWASP A01 tenant isolation for normal users, plus `allowAnyOwner` support in `updateDeviceMeta` & `deleteDevice`.
+  - `relay-server/server.js`: `GET /api/devices` returns all DB devices across all users PLUS any live unlinked in-memory `rooms` when `DB.isSuperuser(session)` is true; `POST/PUT /api/devices/meta` and `DELETE /api/devices/:id` honor superuser privileges.
+  - `web-client/js/app.js` (synced to `relay-server/public/js/app.js`): Displays owner badge chip on each device card for superusers and includes owner fields in fleet search.
+  - `relay-server/scripts/create_superuser.js`: Reusable CLI to provision/rotate superuser accounts against Turso Cloud or local SQLite without ever storing plaintext passwords in git.
+- **Live Provisioning & Verification:**
+  - Provisioned `superuser` (`role='superuser'`) directly in both Turso Cloud SQLite and local `relay-server/meikova_relay.db` via ephemeral env var (`LIVE VERIFY: role='superuser', isSuper=true, totalDevicesVisible=3`).
+  - Verified `node --check`, `unittest tests.test_all_options_parity` (**24/24 PASS, 1.605s, Exit Code 0**), and zero plaintext password leaks in tracked files.

@@ -68,6 +68,7 @@ const SCHEMA_SQL = `
     display_name TEXT,
     gateway_user_id TEXT,
     auth_provider TEXT DEFAULT 'local',
+    role TEXT DEFAULT 'user',
     sync_status TEXT DEFAULT 'synced',
     created_at INTEGER NOT NULL,
     updated_at INTEGER
@@ -223,6 +224,7 @@ async function ensureInit() {
       'ALTER TABLE users ADD COLUMN display_name TEXT;',
       'ALTER TABLE users ADD COLUMN gateway_user_id TEXT;',
       'ALTER TABLE users ADD COLUMN auth_provider TEXT DEFAULT "local";',
+      'ALTER TABLE users ADD COLUMN role TEXT DEFAULT "user";',
       'ALTER TABLE users ADD COLUMN sync_status TEXT DEFAULT "synced";',
       'ALTER TABLE users ADD COLUMN updated_at INTEGER;',
       'CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);',
@@ -248,6 +250,21 @@ async function ensureInit() {
     try {
       await client.execute('UPDATE devices SET is_online = 0;');
     } catch (_) {}
+
+    // Optional env-driven superuser bootstrap (never hardcode passwords in source code)
+    const envSuPass = String(process.env.SUPERUSER_PASSWORD || '').trim();
+    if (envSuPass && process.env.NODE_ENV !== 'test') {
+      try {
+        await upsertSuperuserRow({
+          username: process.env.SUPERUSER_USERNAME || 'superuser',
+          password: envSuPass,
+          email: process.env.SUPERUSER_EMAIL || null,
+          displayName: process.env.SUPERUSER_DISPLAY_NAME || 'Superuser'
+        });
+      } catch (suErr) {
+        console.warn('[DB] Superuser env bootstrap notice:', suErr.message);
+      }
+    }
   })().catch(err => {
     initPromise = null;
     throw err;
@@ -266,6 +283,43 @@ const SSO_USER_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+async function upsertSuperuserRow({ username = 'superuser', password, email = null, displayName = 'Superuser' } = {}) {
+  const trimmedUser = String(username || 'superuser').trim().toLowerCase();
+  const rawPass = String(password || '');
+  const trimmedEmail = email ? String(email).trim().toLowerCase() : null;
+  const cleanDisplay = String(displayName || 'Superuser').trim() || 'Superuser';
+  if (!trimmedUser || rawPass.length < 6) {
+    throw new Error('Superuser username must not be empty and password must be at least 6 characters');
+  }
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = hashPassword(rawPass, salt);
+  const now = Date.now();
+  const existingRes = await client.execute({
+    sql: 'SELECT id, username, email FROM users WHERE lower(username) = ?',
+    args: [trimmedUser]
+  });
+  const existing = existingRes.rows[0];
+  if (existing) {
+    await client.execute({
+      sql: `UPDATE users
+            SET password_hash = ?, salt = ?, role = 'superuser',
+                display_name = COALESCE(?, display_name),
+                email = COALESCE(?, email),
+                sync_status = 'synced', updated_at = ?
+            WHERE id = ?`,
+      args: [hash, salt, cleanDisplay, trimmedEmail, now, existing.id]
+    });
+    return { id: existing.id, username: trimmedUser, email: trimmedEmail || existing.email || null, display_name: cleanDisplay, role: 'superuser', updated: true };
+  }
+  const userId = crypto.randomUUID();
+  await client.execute({
+    sql: `INSERT INTO users (id, username, password_hash, salt, email, display_name, auth_provider, role, sync_status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 'local', 'superuser', 'synced', ?, ?)`,
+    args: [userId, trimmedUser, hash, salt, trimmedEmail, cleanDisplay, now, now]
+  });
+  return { id: userId, username: trimmedUser, email: trimmedEmail, display_name: cleanDisplay, role: 'superuser', updated: false };
 }
 
 const DB = {
@@ -296,6 +350,15 @@ const DB = {
   },
 
   // --- User Auth ---
+  isSuperuser(user) {
+    return Boolean(user && String(user.role || '').trim().toLowerCase() === 'superuser');
+  },
+
+  async ensureSuperuser(opts = {}) {
+    await ensureInit();
+    return upsertSuperuserRow(opts);
+  },
+
   async registerUser(username, password, email = null) {
     await ensureInit();
     const trimmedUser = String(username || '').trim().toLowerCase();
@@ -324,7 +387,7 @@ const DB = {
         created_at: now
       });
 
-      return { id: userId, username: trimmedUser, email: trimmedEmail };
+      return { id: userId, username: trimmedUser, email: trimmedEmail, role: 'user' };
     } catch (err) {
       const msg = err.message || '';
       if (msg.includes('UNIQUE constraint failed') || msg.includes('constraint failed') || msg.includes('SQLITE_CONSTRAINT')) {
@@ -338,7 +401,7 @@ const DB = {
     await ensureInit();
     const trimmedUser = String(username || '').trim().toLowerCase();
     const res = await client.execute({
-      sql: 'SELECT id, username, password_hash, salt FROM users WHERE username = ?',
+      sql: 'SELECT id, username, email, display_name, COALESCE(role, \'user\') AS role, password_hash, salt FROM users WHERE lower(username) = ?',
       args: [trimmedUser]
     });
     const user = res.rows[0];
@@ -363,7 +426,16 @@ const DB = {
       args: [token, user.id, now]
     });
 
-    return { token, user: { id: user.id, username: user.username } };
+    return {
+      token,
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email || null,
+        display_name: user.display_name || user.username,
+        role: user.role || 'user'
+      }
+    };
   },
 
   async createSession(userId) {
@@ -428,7 +500,7 @@ const DB = {
     await ensureInit();
     const res = await client.execute({
       sql: `
-        SELECT u.id, u.username, u.email, u.display_name
+        SELECT u.id, u.username, u.email, u.display_name, COALESCE(u.role, 'user') AS role
         FROM sessions s 
         JOIN users u ON s.user_id = u.id 
         WHERE s.token = ?
@@ -694,22 +766,38 @@ const DB = {
   },
 
   // --- Device Management ---
-  async getDevices(userId) {
-    if (!userId) return [];
+  async getDevices(userId, options = {}) {
+    const includeAll = Boolean(options && options.includeAll);
+    if (!userId && !includeAll) return [];
     await ensureInit();
-    await this.deduplicateDevices(userId);
-    const res = await client.execute({
-      sql: `
-        SELECT id, machine_id, device_name, room_id, pin, is_online, last_seen, last_accessed,
-               os_info, resolution, group_name, tags, is_admin, host_config, notes
-        FROM devices 
-        WHERE user_id = ? 
-           OR user_id IN (SELECT id FROM users WHERE gateway_user_id = ? OR id = ?)
-           OR user_id IN (SELECT gateway_user_id FROM users WHERE id = ?)
-        ORDER BY is_online DESC, last_seen DESC
-      `,
-      args: [userId, userId, userId, userId]
-    });
+    let res;
+    if (includeAll) {
+      res = await client.execute({
+        sql: `
+          SELECT d.id, d.user_id, d.machine_id, d.device_name, d.room_id, d.pin, d.is_online,
+                 d.last_seen, d.last_accessed, d.os_info, d.resolution, d.group_name,
+                 d.tags, d.is_admin, d.host_config, d.notes,
+                 u.username AS owner_username, u.email AS owner_email, u.display_name AS owner_display_name
+          FROM devices d
+          LEFT JOIN users u ON d.user_id = u.id
+          ORDER BY d.is_online DESC, d.last_seen DESC
+        `
+      });
+    } else {
+      await this.deduplicateDevices(userId);
+      res = await client.execute({
+        sql: `
+          SELECT id, user_id, machine_id, device_name, room_id, pin, is_online, last_seen, last_accessed,
+                 os_info, resolution, group_name, tags, is_admin, host_config, notes
+          FROM devices 
+          WHERE user_id = ? 
+             OR user_id IN (SELECT id FROM users WHERE gateway_user_id = ? OR id = ?)
+             OR user_id IN (SELECT gateway_user_id FROM users WHERE id = ?)
+          ORDER BY is_online DESC, last_seen DESC
+        `,
+        args: [userId, userId, userId, userId]
+      });
+    }
     return (res.rows || []).map(r => {
       let parsedTags = [];
       let parsedCfg = {};
@@ -721,9 +809,16 @@ const DB = {
         tags: Array.isArray(parsedTags) ? parsedTags : [],
         host_config: parsedCfg,
         is_admin: Number(r.is_admin || 0) === 1,
-        last_accessed: Number(r.last_accessed || 0)
+        last_accessed: Number(r.last_accessed || 0),
+        owner_username: r.owner_username || null,
+        owner_email: r.owner_email || null,
+        owner_display_name: r.owner_display_name || null
       };
     });
+  },
+
+  async getAllDevices() {
+    return this.getDevices(null, { includeAll: true });
   },
 
   async deduplicateDevices(userId) {
@@ -751,13 +846,13 @@ const DB = {
     }
   },
 
-  async deleteDevice(deviceId, userId) {
-    if (!deviceId || !userId) return false;
+  async deleteDevice(deviceId, userId, options = {}) {
+    const allowAnyOwner = Boolean(options && options.allowAnyOwner);
+    if (!deviceId || (!userId && !allowAnyOwner)) return false;
     await ensureInit();
-    const res = await client.execute({
-      sql: 'DELETE FROM devices WHERE id = ? AND user_id = ?',
-      args: [deviceId, userId]
-    });
+    const res = allowAnyOwner
+      ? await client.execute({ sql: 'DELETE FROM devices WHERE id = ? OR room_id = ?', args: [deviceId, deviceId] })
+      : await client.execute({ sql: 'DELETE FROM devices WHERE id = ? AND user_id = ?', args: [deviceId, userId] });
     return (res.rowsAffected || 0) > 0;
   },
 
@@ -892,13 +987,18 @@ const DB = {
     } catch (_) {}
   },
 
-  async updateDeviceMeta(deviceIdOrRoom, userId, { deviceName, groupName, tags, notes, hostConfig, isAdmin } = {}) {
-    if (!deviceIdOrRoom || !userId) return false;
+  async updateDeviceMeta(deviceIdOrRoom, userId, { deviceName, groupName, tags, notes, hostConfig, isAdmin, allowAnyOwner = false } = {}) {
+    if (!deviceIdOrRoom || (!userId && !allowAnyOwner)) return false;
     await ensureInit();
-    const existingRes = await client.execute({
-      sql: 'SELECT id, device_name, group_name, tags, notes, host_config, is_admin FROM devices WHERE (id = ? OR room_id = ?) AND user_id = ?',
-      args: [deviceIdOrRoom, deviceIdOrRoom, userId]
-    });
+    const existingRes = allowAnyOwner
+      ? await client.execute({
+          sql: 'SELECT id, device_name, group_name, tags, notes, host_config, is_admin FROM devices WHERE id = ? OR room_id = ?',
+          args: [deviceIdOrRoom, deviceIdOrRoom]
+        })
+      : await client.execute({
+          sql: 'SELECT id, device_name, group_name, tags, notes, host_config, is_admin FROM devices WHERE (id = ? OR room_id = ?) AND user_id = ?',
+          args: [deviceIdOrRoom, deviceIdOrRoom, userId]
+        });
     const row = existingRes.rows[0];
     if (!row) return false;
 

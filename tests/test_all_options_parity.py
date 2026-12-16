@@ -836,6 +836,77 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertEqual(web_i18n, pub_i18n)
         self.assertIn("self._awaiting_reconnect_sync_until = now_conn + 0.35", host_src)
 
+    def test_superuser_role_sees_all_users_hosts_and_preserves_tenant_isolation(self):
+        """Verifies superuser role returns ALL hosts across ALL users (with owner metadata) while normal users
+        remain strictly isolated to their own devices (OWASP A01), with zero hardcoded credentials in source."""
+        import json
+        import os
+        import subprocess
+        import tempfile
+
+        script = r"""
+        const DB = require('./relay-server/db');
+        (async () => {
+          await DB.init({ dbPath: process.env.DB_PATH });
+          const u1 = await DB.registerUser('alice_dev', 'AlicePass123!', 'alice@example.com');
+          const u2 = await DB.registerUser('bob_ops', 'BobPass123!', 'bob@example.com');
+          const su = await DB.ensureSuperuser({ username: 'superuser', password: 'TestSuperPassword99!' });
+          await DB.upsertDevice({ userId: u1.id, machineId: 'm-alice', deviceName: 'ALICE-PC', roomId: 'RD-ALICE1', pin: '1111' });
+          await DB.upsertDevice({ userId: u2.id, machineId: 'm-bob', deviceName: 'BOB-WORKSTATION', roomId: 'RD-BOB002', pin: '2222' });
+          await DB.upsertDevice({ userId: null, machineId: 'm-guest', deviceName: 'UNLINKED-BOX', roomId: 'RD-GUEST3', pin: '3333' });
+
+          const authSu = await DB.authenticateUser('superuser', 'TestSuperPassword99!');
+          const sessSu = await DB.validateSession(authSu.token);
+          const aliceDevs = await DB.getDevices(u1.id, { includeAll: false });
+          const suDevs = await DB.getDevices(sessSu.id, { includeAll: DB.isSuperuser(sessSu) });
+          const metaOk = await DB.updateDeviceMeta('RD-BOB002', sessSu.id, { groupName: 'FleetOps', allowAnyOwner: DB.isSuperuser(sessSu) });
+
+          console.log(JSON.stringify({
+            suRole: authSu.user.role,
+            sessRole: sessSu.role,
+            isSu: DB.isSuperuser(sessSu),
+            aliceRooms: aliceDevs.map(d => d.room_id),
+            suRooms: suDevs.map(d => ({ room: d.room_id, owner: d.owner_username })),
+            metaOk
+          }));
+          await DB.close();
+        })().catch(e => { console.error(e); process.exit(1); });
+        """
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db_path = os.path.join(td, "test_su.db")
+            env = dict(os.environ)
+            env["NODE_ENV"] = "test"
+            env["DB_PATH"] = db_path
+            proc = subprocess.run(
+                ["node", "-e", script],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node DB superuser test failed:\n{proc.stderr}\n{proc.stdout}")
+            json_line = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")][-1]
+            res = json.loads(json_line)
+            self.assertEqual(res["suRole"], "superuser")
+            self.assertEqual(res["sessRole"], "superuser")
+            self.assertTrue(res["isSu"])
+            self.assertEqual(res["aliceRooms"], ["RD-ALICE1"], "Regular user must ONLY see own devices")
+            su_map = {item["room"]: item["owner"] for item in res["suRooms"]}
+            self.assertEqual(set(su_map.keys()), {"RD-ALICE1", "RD-BOB002", "RD-GUEST3"})
+            self.assertEqual(su_map["RD-ALICE1"], "alice_dev")
+            self.assertEqual(su_map["RD-BOB002"], "bob_ops")
+            self.assertIsNone(su_map["RD-GUEST3"])
+            self.assertTrue(res["metaOk"])
+
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        server_src = (REPO_ROOT / "relay-server/server.js").read_text(encoding="utf-8")
+        self.assertIn("const isSuper = DB.isSuperuser(session);", server_src)
+        self.assertIn("is_superuser: isSuper", server_src)
+        self.assertIn("const isSuperuserView =", web_app)
+        self.assertEqual(web_app, pub_app)
+
 
 if __name__ == "__main__":
     unittest.main()

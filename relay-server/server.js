@@ -1390,15 +1390,18 @@ const server = http.createServer(async (req, res) => {
 
 
 
-    // 4. Devices: List for logged-in user with live active sessions
+    // 4. Devices: List for logged-in user (or ALL hosts across all users for Superuser) with live active sessions
 
     if (pathname === '/api/devices' && req.method === 'GET') {
       if (!session) {
         return jsonResponse(res, 401, { success: false, code: 'AUTH_UNAUTHORIZED', message: 'Yêu cầu đăng nhập' });
       }
 
-      const rawDevices = await DB.getDevices(session.id);
+      const isSuper = DB.isSuperuser(session);
+      const rawDevices = await DB.getDevices(session.id, { includeAll: isSuper });
+      const seenRoomIds = new Set();
       const devices = rawDevices.map(d => {
+        seenRoomIds.add(d.room_id);
         const room = rooms.get(d.room_id);
         const isOnline = !!(room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
         const activeSessions = (room && room.clients) ? Array.from(room.clients.values()).map(c => ({
@@ -1426,7 +1429,48 @@ const server = http.createServer(async (req, res) => {
           session_count: activeSessions.length
         };
       });
-      return jsonResponse(res, 200, { success: true, devices });
+
+      // Superuser also sees any live connected host rooms in memory not yet persisted/linked in devices table
+      if (isSuper) {
+        for (const [liveRoomId, room] of rooms.entries()) {
+          if (seenRoomIds.has(liveRoomId)) continue;
+          const isOnline = !!(room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN);
+          if (!isOnline) continue;
+          const activeSessions = (room && room.clients) ? Array.from(room.clients.values()).map(c => ({
+            id: c.id,
+            username: c.username || 'Khách (Ẩn danh)',
+            clientIp: c.clientIp || '127.0.0.1',
+            clientDevice: c.clientDevice || 'Trình duyệt Web',
+            connectedAt: c.connectTime || Date.now()
+          })) : [];
+          const meta = room.hostMeta || {};
+          devices.unshift({
+            id: `live_${liveRoomId}`,
+            user_id: null,
+            machine_id: meta.machineId || null,
+            device_name: meta.deviceName || `Host ${liveRoomId}`,
+            room_id: liveRoomId,
+            pin: room.pin || '',
+            is_online: 1,
+            last_seen: Date.now(),
+            last_accessed: room.lastAccessed || Date.now(),
+            os_info: meta.osInfo || 'Windows 64-bit',
+            resolution: (meta.width && meta.height) ? `${meta.width}x${meta.height}` : '1920x1080',
+            group_name: 'Live Unlinked',
+            tags: [],
+            is_admin: Boolean(meta.isAdmin),
+            host_config: meta.hostConfig || {},
+            notes: '',
+            owner_username: null,
+            owner_email: null,
+            owner_display_name: null,
+            active_sessions: activeSessions,
+            session_count: activeSessions.length
+          });
+        }
+      }
+
+      return jsonResponse(res, 200, { success: true, is_superuser: isSuper, devices });
     }
 
     // 4.05 Devices: Update Group, Tags, Display Name, Notes & Metadata
@@ -1444,7 +1488,8 @@ const server = http.createServer(async (req, res) => {
         groupName: body.groupName ?? body.group_name,
         tags: body.tags,
         notes: body.notes,
-        hostConfig: body.hostConfig ?? body.host_config
+        hostConfig: body.hostConfig ?? body.host_config,
+        allowAnyOwner: DB.isSuperuser(session)
       });
       await DB.logAudit({
         action: 'DEVICE_META_UPDATED',
@@ -1611,7 +1656,7 @@ const server = http.createServer(async (req, res) => {
         return jsonResponse(res, 400, { success: false, code: 'VALIDATION_FAILED', message: 'Thiếu ID thiết bị' });
       }
 
-      const ok = await DB.deleteDevice(deviceId, session.id);
+      const ok = await DB.deleteDevice(deviceId, session.id, { allowAnyOwner: DB.isSuperuser(session) });
       if (ok) {
         await DB.logAudit({
           action: 'DEVICE_DELETED',

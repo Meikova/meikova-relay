@@ -3826,7 +3826,7 @@
       }
       if (activeFleetSearchQuery) {
         const q = activeFleetSearchQuery.toLowerCase();
-        const hay = `${d.device_name || ''} ${d.room_id || ''} ${d.group_name || ''} ${d.tags || ''} ${d.os_info || ''} ${d.notes || ''}`.toLowerCase();
+        const hay = `${d.device_name || ''} ${d.room_id || ''} ${d.group_name || ''} ${d.tags || ''} ${d.os_info || ''} ${d.notes || ''} ${d.owner_username || ''} ${d.owner_email || ''} ${d.owner_display_name || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -3877,8 +3877,12 @@
     const offlineLabel = t('dashboard.status_offline').toUpperCase();
     const connectLabel = t('dashboard.btn_connect');
 
+    const isSuperuserView = Boolean(currentUser && String(currentUser.role || '').toLowerCase() === 'superuser');
+    const ownerSvg = '<svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+
     deviceGrid.innerHTML = devList.map(d => {
       const isOnline = d.is_online === 1;
+      const ownerLabel = d.owner_username || d.owner_email || d.owner_display_name || 'Unlinked';
       return `
         <div class="device-card">
           <div class="device-card-header">
@@ -3891,6 +3895,7 @@
             <span class="spec-chip">${getOsSvg(d.os_info)} <span>${escapeHtml(formatFriendlyOsInfo(d.os_info))}</span></span>
             <span class="spec-chip">${resSvg} <span>${escapeHtml(d.resolution || '1920x1080')}</span></span>
             <span class="spec-chip">${roomSvg} <span>${escapeHtml(d.room_id)}</span></span>
+            ${isSuperuserView ? `<span class="spec-chip" style="border-color: rgba(167,139,250,0.4); color: #c4b5fd;" title="Owner: ${escapeHtml(ownerLabel)}">${ownerSvg} <span>${escapeHtml(ownerLabel)}</span></span>` : ''}
             ${d.group_name && d.group_name !== 'Default' && d.group_name !== 'Mặc định' && d.group_name.toLowerCase() !== 'default' ? `<span class="spec-chip" style="border-color: var(--accent-lo); color: var(--accent);"><svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:2px; vertical-align:middle;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg><span>${escapeHtml(d.group_name)}</span></span>` : ''}
             ${d.is_admin ? '<span class="spec-chip" style="border-color: rgba(245,158,11,0.4); color: #fbbf24;">ADMIN</span>' : ''}
           </div>
