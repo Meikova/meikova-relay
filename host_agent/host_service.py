@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.13.9"
+APP_VERSION = "1.13.10"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct

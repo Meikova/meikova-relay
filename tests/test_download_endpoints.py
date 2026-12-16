@@ -110,7 +110,7 @@ class TestDownloadEndpoints(unittest.TestCase):
         self.assertIn(":CHECK_PYINSTALLER_EXE", bat_src)
         self.assertIn(marker, bat_src, "setup.bat must use CRLF line endings with :CHECK_PYINSTALLER_EXE label")
         sub_body = bat_src[bat_src.rindex(marker) + 2:]
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             trunc = td_path / "trunc.exe"
             trunc.write_bytes(b"MZ" + b"\x00" * 7_097_982)
@@ -151,7 +151,7 @@ class TestDownloadEndpoints(unittest.TestCase):
         if csc is None:
             raise unittest.SkipTest("csc.exe unavailable for benign Win32 stub compilation")
 
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             td_path = Path(td)
             fake_bin = td_path / "bin"
             fake_bin.mkdir()
@@ -169,11 +169,31 @@ class TestDownloadEndpoints(unittest.TestCase):
             subprocess.run([str(csc), "/nologo", f"/out:{fake_bin / 'curl.exe'}", str(fail_cs)], check=True)
 
             marker = td_path / "launched.txt"
+            marker_tmp = td_path / "launched.txt.tmp"
             stub_cs = td_path / "stub.cs"
             stub_cs.write_text(
                 f'using System; using System.IO;\n'
-                f'class P {{ static int Main(string[] a) {{ File.WriteAllText(@"{marker}", string.Join(" ", a)); return 0; }} }}\n'
+                f'class P {{\n'
+                f'    static int Main(string[] a) {{\n'
+                f'        string tmp = @"{marker_tmp}";\n'
+                f'        string dst = @"{marker}";\n'
+                f'        File.WriteAllText(tmp, string.Join(" ", a));\n'
+                f'        if (File.Exists(dst)) File.Delete(dst);\n'
+                f'        File.Move(tmp, dst);\n'
+                f'        return 0;\n'
+                f'    }}\n'
+                f'}}\n'
             )
+
+            def _wait_for_marker(timeout_sec=8.0):
+                deadline = time.time() + timeout_sec
+                while time.time() < deadline:
+                    if marker.exists():
+                        txt = marker.read_text(encoding="utf-8")
+                        time.sleep(0.25)  # allow tiny stub process to finish exit & release exe handle
+                        return txt
+                    time.sleep(0.1)
+                return None
             local_app = td_path / "localapp"
             app_dir = local_app / "MeikovaRelayHost"
             app_dir.mkdir(parents=True)
@@ -209,12 +229,8 @@ class TestDownloadEndpoints(unittest.TestCase):
             self.assertFalse(raw_cfg.startswith(b"\xef\xbb\xbf"), "config.json must be UTF-8 without BOM")
             cfg1 = json.loads(raw_cfg.decode("utf-8"))
             self.assertEqual(cfg1["fps"], 90)
-            for _ in range(25):
-                if marker.exists():
-                    break
-                time.sleep(0.1)
-            self.assertTrue(marker.exists(), "Co-located MeikovaRelayHost.exe was not launched in --offline mode")
-            launched1 = marker.read_text(encoding="utf-8")
+            launched1 = _wait_for_marker()
+            self.assertIsNotNone(launched1, "Co-located MeikovaRelayHost.exe was not launched in --offline mode")
             self.assertIn("--fps 90", launched1)
             self.assertNotIn("--offline", launched1)
 
@@ -229,11 +245,8 @@ class TestDownloadEndpoints(unittest.TestCase):
             res2 = subprocess.run(["cmd.exe", "/c", str(bat_file)], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(res2.returncode, 0, f"stdout={res2.stdout}\nstderr={res2.stderr}")
             self.assertEqual(res2.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res2.stderr}")
-            for _ in range(25):
-                if marker.exists():
-                    break
-                time.sleep(0.1)
-            self.assertTrue(marker.exists(), "Existing MeikovaRelayHost.exe was not reused when download failed")
+            launched2 = _wait_for_marker()
+            self.assertIsNotNone(launched2, "Existing MeikovaRelayHost.exe was not reused when download failed")
 
             # 3. admin=1&service=1 --offline -> invokes --install-admin --config cleanly without UAC/BOM
             marker.unlink()
@@ -246,8 +259,8 @@ class TestDownloadEndpoints(unittest.TestCase):
             res_svc = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(res_svc.returncode, 0, f"stdout={res_svc.stdout}\nstderr={res_svc.stderr}")
             self.assertEqual(res_svc.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res_svc.stderr}")
-            self.assertTrue(marker.exists(), "--install-admin stub was not invoked")
-            launched_svc = marker.read_text(encoding="utf-8")
+            launched_svc = _wait_for_marker()
+            self.assertIsNotNone(launched_svc, "--install-admin stub was not invoked")
             self.assertIn("--install-admin", launched_svc)
             self.assertIn("--config", launched_svc)
 
@@ -257,12 +270,18 @@ class TestDownloadEndpoints(unittest.TestCase):
             shutil.move(str(stub_exe), str(other_user_dir / "MeikovaRelayHost.exe"))
             for p in list(app_dir.glob("*")):
                 if p.is_file():
-                    p.unlink()
+                    for _ in range(10):
+                        try:
+                            p.unlink()
+                            break
+                        except PermissionError:
+                            time.sleep(0.2)
             res_cross = subprocess.run(["cmd.exe", "/c", str(bat_file), "--offline"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(res_cross.returncode, 0, f"stdout={res_cross.stdout}\nstderr={res_cross.stderr}")
             self.assertEqual(res_cross.stderr.strip(), "", f"Unexpected cmd/PS stderr: {res_cross.stderr}")
             self.assertIn("thu muc nguoi dung khac", res_cross.stdout)
-            self.assertTrue(marker.exists(), "Cross-user profile MeikovaRelayHost.exe was not reused")
+            launched_cross = _wait_for_marker()
+            self.assertIsNotNone(launched_cross, "Cross-user profile MeikovaRelayHost.exe was not reused")
 
             # 5. --uninstall cleans isolated TARGET_DIR cleanly
             res3 = subprocess.run(["cmd.exe", "/c", str(bat_file), "--uninstall"], stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, timeout=30)
