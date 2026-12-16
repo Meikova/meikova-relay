@@ -536,6 +536,81 @@ class TestRttRecoveryAndMkr0Pacing(unittest.TestCase):
             "WAN slow-start bitrate must begin conservatively before healthy ACKs confirm capacity",
         )
 
+    def test_normal_wan_jitter_and_single_keyframe_never_freeze_or_stall(self):
+        """Transient WAN jitter (280-360ms) and single 200KB+ IDR keyframes must NOT trip _pipe_drain_until,
+        slash bitrate near 650kbps, or stall _send_frames_worker with stop-and-wait cwnd/cap collapse."""
+        ws = AsyncMock()
+        self.service.capture.set_video_codec_enabled(True, prefer_h264=True, prefer_vp8=True, bitrate_kbps=6000)
+        self.service._base_rtt_ms = 140.0
+        self.service._congestion_window = 6
+
+        # 1) Simulate transient WAN jitter (315ms ping, 250ms single frame RTT) -> no _pipe_drain_until freeze
+        self.service._update_congestion_control(315.0)
+        self.assertLessEqual(self.service._pipe_drain_until, time.perf_counter())
+
+        # 2) Simulate stale high last_rtt_ms=520ms followed by a single 260ms timeout ack sample -> no drain trap!
+        self.service.last_rtt_ms = 520.0
+        self.service._on_pipeline_congestion(frame_rtt_ms=260.0)
+        self.assertEqual(self.service._pipe_drain_until, 0.0)
+        self.assertGreaterEqual(self.service._congestion_window, 4)
+        self.assertGreaterEqual(self.service.capture.video_bitrate_kbps, 3000)
+
+        # 3) Verify _send_frames_worker ships a 240KB IDR + follow-up P-frames smoothly without choking at 160KB/112KB
+        host_src = (ROOT / "host_agent" / "host_service.py").read_text(encoding="utf-8")
+        self.assertNotIn("wan_byte_cap = 112 * 1024", host_src)
+        self.assertIn("if wan_congested and rtt_live_chk >= 450.0:", host_src)
+        self.assertIn("had_dropped_mkv", host_src)
+
+        async def _check_ws_send_not_stalled():
+            sent_frames = []
+
+            class DummyTransport:
+                def get_write_buffer_size(self):
+                    return 200 * 1024  # Normal single-IDR write buffer (~200KB < 256KB) must NEVER shed/stall
+
+            class DummyWS:
+                open = True
+                closed = False
+                transport = DummyTransport()
+
+                async def send(self, data):
+                    sent_frames.append(data)
+
+            dummy_ws = DummyWS()
+            self.service.ws = dummy_ws
+            self.service.has_active_client = True
+            self.service.running = True
+            self.service._base_rtt_ms = 180.0
+            self.service.last_rtt_ms = 210.0
+            self.service._congestion_window = 6
+            self.service.capture.wan_congested = False
+            self.service.frame_queue = asyncio.Queue(maxsize=4)
+            # Enqueue 1x 220KB IDR keyframe + 3x 18KB P-frames -> all 4 should send without blocking on wan_byte_cap
+            kf = b"MKV1\x01\x01" + (b"\x00" * 10) + (b"K" * (220 * 1024))
+            p1 = b"MKV1\x01\x00" + (b"\x00" * 10) + (b"P" * (18 * 1024))
+            p2 = b"MKV1\x01\x00" + (b"\x00" * 10) + (b"Q" * (18 * 1024))
+            await self.service.frame_queue.put(kf)
+            await self.service.frame_queue.put(p1)
+            await self.service.frame_queue.put(p2)
+
+            worker_task = asyncio.create_task(self.service._send_frames_worker(dummy_ws))
+            try:
+                for _ in range(40):
+                    if len([x for x in sent_frames if isinstance(x, (bytes, bytearray)) and x.startswith(b"MKV1")]) >= 3:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                self.service.running = False
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            return [x for x in sent_frames if isinstance(x, (bytes, bytearray)) and x.startswith(b"MKV1")]
+
+        shipped = asyncio.run(_check_ws_send_not_stalled())
+        self.assertEqual(len(shipped), 3, f"Expected IDR + 2 P-frames shipped without stop-and-wait stall, got {len(shipped)}")
+
 
 if __name__ == "__main__":
     unittest.main()

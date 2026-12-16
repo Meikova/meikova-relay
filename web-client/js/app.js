@@ -5164,7 +5164,7 @@
             if (ws && ws.readyState === WebSocket.OPEN && !isAwaitingReconnectLiveFrame && !document.hidden && !tabRecentlyResumed && !inReconnectGrace) {
               try { ws.send(JSON.stringify({ type: 'client_rtt', rtt_ms: rtt })); } catch (_) {}
             }
-            if (rtt >= 260 && !pingInitTimerId && ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
+            if (rtt >= 380 && !pingInitTimerId && ws && ws.readyState === WebSocket.OPEN && !document.hidden) {
               pingInitTimerId = setTimeout(() => {
                 pingInitTimerId = null;
                 if (isConnected && !document.hidden && ws && ws.readyState === WebSocket.OPEN) {

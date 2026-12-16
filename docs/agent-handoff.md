@@ -655,6 +655,28 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **365 tests in 184.007s — OK (skipped=1, Exit Code 0)**.
 
 
+---
+
+## 41. Khắc phục dao động RTT/FPS & giật lag sau v1.14.5 (`[build]`)
+- **Nguyên nhân gốc rễ đã định vị (so sánh `v1.14.5..v1.14.8`):**
+  1. **Vòng lặp tự ngắt `_pipe_drain_until` + `last_rtt_ms` cũ & bão IDR:** `ack_event` timeout trong `host_agent/host_service.py` truyền `max(wait_timeout * 1000, self.last_rtt_ms)`, khiến chỉ cần 1 mẫu ping cũ `>= 480ms` là mọi timeout `260ms` kế tiếp lại tái kích hoạt `_pipe_drain_until` (`0.22–0.85s` tạm dừng gửi khung), rồi khi thoát lại gọi `request_video_keyframe()` vô điều kiện kể cả khi chưa drop gói `MKV1`.
+  2. **False-positive `sustained_congestion` ngay trên 1 khung keyframe bình thường:** `max_buf` bị siết xuống `96KB / 128KB` với ngưỡng `1.6x` (`153KB / 204KB`) và `0.12s`, làm một khung IDR 1080p/2K (~180–250KB) tự kích hoạt `relay_congested=True`, xả `frame_queue`, gọi thêm IDR mới và ép bitrate xuống sàn `650 kbps`.
+  3. **Nghẽn stop-and-wait do `wan_byte_cap` (`112–220KB`) & `effective_max_in_flight` (`2–4`):** Chốt `cwnd` và giới hạn byte in-flight quá thấp khiến 1 khung IDR làm đứng chuỗi P-frame chờ ACK; đồng thời `ws_write_limit` (`128/256KB`) và `sndbuf_override` (`131KB/262KB`) bóp TCP BDP trên WAN, còn `_update_congestion_control` + `_on_frame_ack_sample` phản ứng quá nhạy với jitter ngắn hạn mà không có cooldown chia sẻ.
+- **Thay đổi đã thực hiện:**
+  - `host_agent/host_service.py`:
+    - Chỉ truyền `wait_timeout * 1000.0` (bỏ `last_rtt_ms` cũ) khi timeout `ack_event`; nâng trần `wait_timeout` lên `0.12–0.32s`.
+    - Cô lập `_pipe_drain_until` cho nghẽn nặng thực sự (`queue_delay_ms >= 500` hoặc `frame_rtt_ms >= 800`, tối đa `0.45s`), chỉ phát `request_video_keyframe()` khi thoát drain nếu thực sự đã bỏ gói `MKV1` (`_drain_dropped_mkv`), và thêm cooldown `_last_bitrate_cut_ts` (`0.45s`) với sàn bitrate usable (`1100–2200 kbps`) + `step_factor` mượt (`0.78 / 0.85 / 0.92`).
+    - Giữ `max_buf` theo `qos_prof["max_buf_wan"]` (`256KB`, giảm còn `192KB` khi `wan_congested && rtt >= 450`), nâng ngưỡng `sustained_congestion` lên `>= 0.25s` hoặc `1.9x`; mở `wan_byte_cap` (`320KB` 1080p / `480KB` 2K+ / `220KB` proxy / `180KB` congested nặng) và `effective_max_in_flight` (`5–8` WAN, `4–6` proxy, `3–4` congested nặng).
+    - Nới ngưỡng `_on_frame_ack_sample` (`ewma >= 115ms` / `queue_delay >= 165ms`), `_update_congestion_control` (`rtt >= 600` hoặc `rtt >= 420 && q_est >= 220`, cooldown `0.5s`), phục hồi bitrate (`+850 * px_scale`), slow-start ban đầu (`4800 kbps` 1080p WAN / `3800 kbps` proxy), `ws_write_limit` (`256KB` proxy / `512KB` WAN), và chỉ áp dụng `sndbuf_override = 262144` khi đi qua Proxy.
+  - `web-client/js/app.js` & `relay-server/public/js/app.js`: Nâng ngưỡng gửi ping kiểm tra phụ từ `rtt >= 260` lên `rtt >= 380`.
+  - `tests/test_zero_bufferbloat_flow_control.py`: Thêm `test_normal_wan_jitter_and_single_keyframe_never_freeze_or_stall`.
+- **Kiểm chứng:**
+  - `py_compile` `host_agent/host_service.py` và `node --check` trên `web-client/js/app.js`, `relay-server/public/js/app.js`, `relay-server/server.js` -> Exit Code 0.
+  - Đã đóng gói lại `relay-server/agent-package.zip` (`1,039,724 bytes`).
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **366 tests in 188.258s — OK (skipped=1, Exit Code 0)**.
+
+
+
 
 
 
