@@ -475,3 +475,17 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `test_all_options_parity`, `test_realtime_streaming_perf`, `test_zero_bufferbloat_flow_control`, `test_deployment_manager`, `test_i18n` (**63/63 PASS**), `test_download_endpoints` (**13/13 PASS**, real `cmd.exe` E2E), `test_crisp_smooth_pipeline` (**9/9 PASS**), `test_security_penetration` (**6/6 PASS**), `test_turso_relay` (**4/4 PASS**), `test_multi_client_sessions` + `test_connection_stability` (**4/4 PASS**), `test_integration_relay` (**2/2 PASS**).
   - Post-bump `v1.14.0`: rebuilt `relay-server/agent-package.zip` (with `e2ee.py`), verified `46/46 PASS (2.450s, Exit Code 0)`.
 - **Release:** Bumped to `v1.14.0`, tagged `v1.14.0`, pushed `origin main` and `origin v1.14.0` with `[build] [release]`.
+
+
+---
+
+## 29. Fix Duplicate WebSocket `Origin` Header Rejection (`1008 Untrusted WebSocket origin`) — Release `v1.14.1`
+- **Root Cause:** `host_agent/host_service.py` passed BOTH `"origin": origin_header` AND `"additional_headers": {"Origin": origin_header, ...}` to `websockets.connect()`, causing Python `websockets` to emit duplicate `Origin` headers. Node.js joined them as `"<origin>, <origin>"`, causing `new URL()` in `isTrustedOrigin()` to throw and reject Host Agent connections with WS close code `1008 Untrusted WebSocket origin` (breaking `test_host_service_stops_when_superseded` in CI and legacy Host Agents v1.13.x).
+- **Fixes:**
+  - `host_agent/host_service.py`: Removed duplicate `additional_headers` (`Origin`/`User-Agent`) from `websockets.connect` kwargs, retaining the canonical `origin` and `user_agent_header` parameters.
+  - `relay-server/server.js`: Hardened `isTrustedOrigin()` to tolerate strictly identical comma-joined duplicate `Origin` headers from legacy v1.13.x Host Agents (`unique.size === 1`) while strictly rejecting mismatched/smuggled multi-origin headers (`unique.size !== 1`).
+  - `tests/test_all_options_parity.py`: Added regression guards verifying single `Origin` header emission and header-smuggling rejection.
+- **Verification (Exit Code 0):**
+  - Full CI suite `python -m unittest discover -s tests -p "test_*.py"`: **352/352 PASS (175.680s, 1 skipped, Exit Code 0)**.
+  - Post-bump `v1.14.1`: Rebuilt `relay-server/agent-package.zip` (67 files), `node --check`, `py_compile`, and `test_flapping_connection` + `test_all_options_parity` (**30/30 PASS, 3.073s, Exit Code 0**).
+- **Release:** Bumped to `v1.14.1`, tagged `v1.14.1`, pushed `origin main` and `origin v1.14.1` with `[build] [release]`.

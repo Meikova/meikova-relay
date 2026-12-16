@@ -40,7 +40,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const FALLBACK_DIR = path.join(__dirname, '..', 'web-client');
 const WEB_CLIENT_DIR = fs.existsSync(path.join(PUBLIC_DIR, 'index.html')) ? PUBLIC_DIR : FALLBACK_DIR;
 
-let APP_VERSION = '1.14.0';
+let APP_VERSION = '1.14.1';
 try {
   const pkgData = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
   if (pkgData && pkgData.version) APP_VERSION = pkgData.version;
@@ -169,8 +169,16 @@ function getConfiguredAllowedOrigins() {
 
 function isTrustedOrigin(originHeader, reqHostHeader) {
   if (!originHeader) return true; // Non-browser native clients (Host Agent, Desktop shell, curl)
-  const rawOrigin = String(originHeader).trim();
+  let rawOrigin = String(originHeader).trim();
   if (!rawOrigin || rawOrigin === 'null' || rawOrigin.startsWith('file://')) return true;
+  // Backward compatibility: older Python websockets Host Agents (<= v1.14.0) emitted duplicate identical Origin headers,
+  // which Node.js joins with ", ". Accept ONLY when all comma-separated entries are strictly identical (blocks header smuggling).
+  if (rawOrigin.includes(',')) {
+    const parts = rawOrigin.split(',').map(s => s.trim()).filter(Boolean);
+    const unique = new Set(parts);
+    if (unique.size !== 1) return false;
+    rawOrigin = parts[0];
+  }
   let parsed;
   try {
     parsed = new URL(rawOrigin);

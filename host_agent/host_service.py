@@ -75,7 +75,7 @@ except ImportError:
         WebRTCP2PManager = None
         AIORTC_AVAILABLE = False
 
-APP_VERSION = "1.14.0"
+APP_VERSION = "1.14.1"
 
 # --- Resilient Network Infrastructure: DNS Bypass, Corporate Proxy, and Resilient SSL ---
 import struct as _struct
@@ -4309,7 +4309,6 @@ class HostService:
                         "compression": None,
                         "user_agent_header": browser_ua,
                         "origin": origin_header,
-                        "additional_headers": {"Origin": origin_header, "User-Agent": browser_ua},
                     }
                     if ssl_context:
                         connect_kwargs["ssl"] = ssl_context

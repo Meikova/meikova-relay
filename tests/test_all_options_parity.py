@@ -1223,6 +1223,8 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("function isTrustedOrigin(", server_src)
         self.assertIn("Untrusted WebSocket origin", server_src)
         self.assertIn("const isE2eeMke1 =", server_src)
+        self.assertNotIn('"additional_headers": {"Origin": origin_header', host_src, "Must NOT duplicate Origin header in websockets.connect")
+        self.assertIn("if (unique.size !== 1) return false;", server_src, "isTrustedOrigin must block mismatched Origin header smuggling while supporting legacy duplicate Origin")
         self.assertNotIn("`&pin=${encodeURIComponent(", web_app, "PIN must be passed via #pin= fragment, never query string")
         self.assertIn("#pin=${encodeURIComponent(", web_app)
         self.assertEqual(web_app, pub_app)
