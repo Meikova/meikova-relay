@@ -736,6 +736,20 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest tests.test_all_options_parity tests.test_deployment_manager tests.test_gui_i18n tests.test_host_chat`: **55 tests in 9.703s — OK (Exit Code 0)**.
 
 
+---
+
+## 46. Phát hành chính thức `v1.14.10` (`[build] [release]`)
+- **Phạm vi phát hành (`1.14.9 -> 1.14.10`):**
+  - Tự động phục hồi Windows Service kẹt `START_PENDING` (`deployment_manager.py`: tạm tắt `sc.exe failure` khi stop tránh SCM auto-respawn, giảm tần suất poll PowerShell, tự đồng bộ `binPath=` trỏ về native wrapper `MeikovaRelayService.exe`, và `gui_agent.py` không gắn nhầm trạng thái `START_PENDING` hoặc kẹt `_is_running`).
+  - Bổ sung phản hồi trạng thái tức thì và khóa chống nhấn đúp (`.is-busy`, `setServiceActionBusy`, `runBusyButtonAction`, `_adminLeverBusy`, log tiến trình) cho nút Bật/Tắt dịch vụ, Cần gạc Quản trị viên, nút Cài đặt/Gỡ User & Service, làm mới Room/PIN, Lưu cấu hình và toàn bộ công tắc trên `host_agent/gui_view.html`.
+  - Đồng bộ SSOT version -> `1.14.10` (`scripts/version.py --bump patch`) và đóng gói lại `relay-server/agent-package.zip` (`1,042,466 bytes`).
+- **Kiểm chứng sau bump `v1.14.10`:**
+  - `node --check` trên `relay-server/server.js`, `web-client/js/app.js`, `relay-server/public/js/app.js`, `web-client/js/i18n.js`, `web-client/sw.js` -> Exit Code 0.
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest discover -s tests -p "test_*.py"`: **371 tests in 219.644s — OK (Exit Code 0)**.
+  - Tag phát hành: `v1.14.10` đẩy song song `main` và tag lên `origin`.
+
+
+
 
 
 
