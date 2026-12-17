@@ -346,6 +346,15 @@
     }
     .btn-pill-sm.cyan { color: var(--accent-cyan); border-color: rgba(131, 232, 172, 0.3); }
     .btn-pill-sm.green { color: var(--accent); border-color: rgba(34, 197, 94, 0.3); }
+    .is-busy {
+      opacity: 0.68 !important;
+      pointer-events: none !important;
+      animation: pulseBusy 1.05s ease-in-out infinite;
+    }
+    @keyframes pulseBusy {
+      0%, 100% { opacity: 0.68; }
+      50% { opacity: 0.42; }
+    }
 
     .btn-deck-wide {
       background: var(--btn-surface);
@@ -1503,14 +1512,40 @@
       }
     }
 
+    let _adminLeverBusy = false;
     function toggleAdminElevation() {
+      if (_adminLeverBusy) return;
       const nextState = !isAdminActive;
+      const card = document.getElementById('cardAdminLever');
+      const badge = document.getElementById('badgeAdminStatus');
+      const sw = document.getElementById('swAdminElevation');
       if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_admin_elevation) {
-        window.pywebview.api.toggle_admin_elevation(nextState).then(res => {
+        _adminLeverBusy = true;
+        card?.classList.add('is-busy');
+        if (sw) sw.classList.toggle('on', nextState);
+        if (badge) {
+          badge.innerText = nextState ? 'ĐANG KÍCH HOẠT...' : 'ĐANG TẮT...';
+          badge.className = 'badge-mini amber';
+        }
+        addLog(nextState ? 'Đang kích hoạt Cần gạc Quản trị viên (UAC / Windows Service)...' : 'Đang tắt chế độ Quản trị viên...');
+        Promise.resolve(window.pywebview.api.toggle_admin_elevation(nextState)).then(res => {
           if (res) {
             updateAdminLeverUI(!!res.is_admin);
             if (res.message) addLog(res.message);
+          } else {
+            updateAdminLeverUI(isAdminActive);
           }
+          if (window.pywebview.api.get_deployment_info) {
+            Promise.resolve(window.pywebview.api.get_deployment_info()).then(dep => {
+              if (dep) updateDeploymentUI(dep);
+            }).catch(() => {});
+          }
+        }).catch(err => {
+          updateAdminLeverUI(isAdminActive);
+          addLog('Lỗi thao tác Cần gạc Quản trị viên: ' + (err && err.message ? err.message : String(err || 'unknown')));
+        }).finally(() => {
+          _adminLeverBusy = false;
+          card?.classList.remove('is-busy');
         });
       } else {
         updateAdminLeverUI(nextState);
@@ -1667,11 +1702,40 @@
       }
     }
 
+    function runBusyButtonAction(btnId, busyText, logMsg, apiPromiseFn, onDone) {
+      const btn = document.getElementById(btnId);
+      if (btn && btn.dataset.busy === '1') return;
+      const prevText = btn ? btn.innerText : '';
+      if (btn) {
+        btn.dataset.busy = '1';
+        btn.disabled = true;
+        btn.classList.add('is-busy');
+        if (busyText) btn.innerText = busyText;
+      }
+      if (logMsg) addLog(logMsg);
+      Promise.resolve().then(apiPromiseFn).then((res) => {
+        if (onDone) onDone(res);
+      }).catch((err) => {
+        addLog('Lỗi thao tác: ' + (err && err.message ? err.message : String(err || 'unknown')));
+      }).finally(() => {
+        if (btn) {
+          btn.dataset.busy = '';
+          btn.disabled = false;
+          btn.classList.remove('is-busy');
+          if (btn.innerText === busyText && prevText) btn.innerText = prevText;
+        }
+      });
+    }
+
     function renewRoom() {
       if (window.pywebview && window.pywebview.api) {
-        window.pywebview.api.renew_room().then(res => {
-          document.getElementById('txtRoomId').innerText = res;
-        });
+        runBusyButtonAction(
+          'btnRenewRoom',
+          '...',
+          'Đang đổi Room ID và đồng bộ kết nối...',
+          () => window.pywebview.api.renew_room(),
+          (res) => { if (res) document.getElementById('txtRoomId').innerText = res; }
+        );
       }
     }
 
@@ -1684,9 +1748,13 @@
 
     function renewPin() {
       if (window.pywebview && window.pywebview.api) {
-        window.pywebview.api.renew_pin().then(res => {
-          document.getElementById('txtPin').innerText = res;
-        });
+        runBusyButtonAction(
+          'btnRenewPin',
+          '...',
+          'Đang đổi PIN và đồng bộ kết nối...',
+          () => window.pywebview.api.renew_pin(),
+          (res) => { if (res) document.getElementById('txtPin').innerText = res; }
+        );
       }
     }
 
@@ -1760,32 +1828,32 @@
 
     function actionUserTier() {
       if (!window.pywebview || !window.pywebview.api) return;
-      if (currentDeployment.user_installed) {
-        window.pywebview.api.uninstall_user_tier().then(res => {
+      const removing = Boolean(currentDeployment.user_installed);
+      runBusyButtonAction(
+        'btnActionUser',
+        removing ? 'ĐANG GỠ...' : 'ĐANG CÀI...',
+        removing ? 'Đang gỡ cài đặt cấp độ Người dùng...' : 'Đang cài đặt tự khởi động cấp độ Người dùng...',
+        () => (removing ? window.pywebview.api.uninstall_user_tier() : window.pywebview.api.install_user_tier()),
+        (res) => {
           if (res && res.deployment) updateDeploymentUI(res.deployment);
-          addLog(res.message);
-        });
-      } else {
-        window.pywebview.api.install_user_tier().then(res => {
-          if (res && res.deployment) updateDeploymentUI(res.deployment);
-          addLog(res.message);
-        });
-      }
+          if (res && res.message) addLog(res.message);
+        }
+      );
     }
 
     function actionAdminTier() {
       if (!window.pywebview || !window.pywebview.api) return;
-      if (currentDeployment.service_installed) {
-        window.pywebview.api.uninstall_admin_tier().then(res => {
+      const removing = Boolean(currentDeployment.service_installed);
+      runBusyButtonAction(
+        'btnActionAdmin',
+        removing ? 'ĐANG GỠ...' : 'ĐANG CÀI...',
+        removing ? 'Đang gỡ bỏ Windows Service 24/7...' : 'Đang cài đặt & kích hoạt Windows Service 24/7 (UAC)...',
+        () => (removing ? window.pywebview.api.uninstall_admin_tier() : window.pywebview.api.install_admin_tier()),
+        (res) => {
           if (res && res.deployment) updateDeploymentUI(res.deployment);
-          addLog(res.message);
-        });
-      } else {
-        window.pywebview.api.install_admin_tier().then(res => {
-          if (res && res.deployment) updateDeploymentUI(res.deployment);
-          addLog(res.message);
-        });
-      }
+          if (res && res.message) addLog(res.message);
+        }
+      );
     }
 
     function toggleSwitch(name) {
@@ -1803,7 +1871,7 @@
       else if (name === 'privacy_curtain') swId = 'swPrivacyCurtainHost';
 
       const sw = document.getElementById(swId);
-      if (!sw) return;
+      if (!sw || sw.dataset.busy === '1') return;
       const isOn = sw.classList.toggle('on');
 
       if (name === 'keepawake') {
@@ -1813,31 +1881,47 @@
       }
 
       if (window.pywebview && window.pywebview.api) {
-        if (name === 'autostart') window.pywebview.api.toggle_autostart(isOn);
-        else if (name === 'open_on_boot') window.pywebview.api.toggle_open_on_boot(isOn);
-        else if (name === 'close_to_tray') window.pywebview.api.toggle_close_to_tray(isOn);
-        else if (name === 'keepawake' || name === 'admin_keepawake') window.pywebview.api.toggle_keepawake(isOn);
-        else if (name === 'show_tray') window.pywebview.api.toggle_show_tray(isOn);
+        let req = null;
+        if (name === 'autostart') req = window.pywebview.api.toggle_autostart(isOn);
+        else if (name === 'open_on_boot') req = window.pywebview.api.toggle_open_on_boot(isOn);
+        else if (name === 'close_to_tray') req = window.pywebview.api.toggle_close_to_tray(isOn);
+        else if (name === 'keepawake' || name === 'admin_keepawake') req = window.pywebview.api.toggle_keepawake(isOn);
+        else if (name === 'show_tray') req = window.pywebview.api.toggle_show_tray(isOn);
         else if (name === 'network_qos' && window.pywebview.api.toggle_network_qos) {
-          window.pywebview.api.toggle_network_qos(isOn);
+          req = window.pywebview.api.toggle_network_qos(isOn);
         }
         else if (name === 'stealth_mode' && window.pywebview.api.toggle_stealth_mode) {
-          window.pywebview.api.toggle_stealth_mode(isOn);
+          req = window.pywebview.api.toggle_stealth_mode(isOn);
         } else if (name === 'auto_wakeup' && window.pywebview.api.toggle_auto_wakeup) {
           const wTime = document.getElementById('inpWakeupTime')?.value || '08:00';
-          window.pywebview.api.toggle_auto_wakeup(isOn, wTime);
+          req = window.pywebview.api.toggle_auto_wakeup(isOn, wTime);
         } else if (name === 'block_input' && window.pywebview.api.toggle_block_input) {
-          window.pywebview.api.toggle_block_input(isOn);
+          req = window.pywebview.api.toggle_block_input(isOn);
         } else if (name === 'privacy_curtain' && window.pywebview.api.toggle_privacy_curtain) {
-          window.pywebview.api.toggle_privacy_curtain(isOn);
+          req = window.pywebview.api.toggle_privacy_curtain(isOn);
         } else if (name === 'service') {
-          window.pywebview.api.toggle_service(isOn).then(res => {
-            if (!res || !res.success) {
-              sw.classList.toggle('on', !isOn);
-              addLog("Dịch vụ: " + (res ? res.message : "Thất bại"));
-            } else {
-              addLog("Dịch vụ: " + (res ? res.message : "Thành công"));
+          addLog(isOn ? 'Đang cài đặt & khởi chạy Windows Service 24/7...' : 'Đang dừng & gỡ bỏ Windows Service 24/7...');
+          req = window.pywebview.api.toggle_service(isOn);
+        }
+
+        if (req !== null && req !== undefined) {
+          sw.dataset.busy = '1';
+          sw.classList.add('is-busy');
+          Promise.resolve(req).then(res => {
+            if (name === 'service') {
+              if (!res || !res.success) {
+                sw.classList.toggle('on', !isOn);
+                addLog("Dịch vụ: " + (res ? res.message : "Thất bại"));
+              } else {
+                addLog("Dịch vụ: " + (res ? res.message : "Thành công"));
+              }
             }
+          }).catch(err => {
+            sw.classList.toggle('on', !isOn);
+            addLog('Lỗi cập nhật tùy chọn: ' + (err && err.message ? err.message : String(err || 'unknown')));
+          }).finally(() => {
+            sw.dataset.busy = '';
+            sw.classList.remove('is-busy');
           });
         }
       }
@@ -1858,13 +1942,19 @@
       localConfig.fps = isNaN(fpsVal) || fpsVal < 0 ? 0 : fpsVal;
       localConfig.auto_wakeup_time = document.getElementById('inpWakeupTime')?.value || '08:00';
       if (window.pywebview && window.pywebview.api) {
-        window.pywebview.api.save_config(JSON.stringify(localConfig));
+        return window.pywebview.api.save_config(JSON.stringify(localConfig));
       }
+      return null;
     }
 
     function saveSettingsBtn() {
-      saveFields();
-      addLog("Đã lưu cấu hình.");
+      runBusyButtonAction(
+        'btnSaveSettings',
+        'ĐANG LƯU & ĐỒNG BỘ...',
+        'Đang lưu cấu hình máy trạm...',
+        () => saveFields(),
+        () => { addLog("Đã lưu cấu hình."); }
+      );
     }
 
     // Python-to-JS Event Callbacks

@@ -721,6 +721,22 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest tests.test_all_options_parity tests.test_deployment_manager tests.test_gui_i18n tests.test_host_chat`: **55 tests in 9.906s — OK (Exit Code 0)**.
 
 
+---
+
+## 45. Bổ sung phản hồi trạng thái tức thì cho toàn bộ nút bấm & cần gạc Host GUI (`[build]`)
+- **Thay đổi đã thực hiện:**
+  - `host_agent/gui_view.html`:
+    - Bổ sung CSS `.is-busy` (`@keyframes pulseBusy`, `pointer-events: none`) khóa chống nhấn đúp và tạo hiệu ứng nhấp nháy rõ ràng khi thao tác đang chạy.
+    - Cập nhật `toggleAdminElevation()` (`_adminLeverBusy`, badge `"ĐANG KÍCH HOẠT..."` / `"ĐANG TẮT..."`, log tức thì, tự đồng bộ `get_deployment_info()` sau khi xong).
+    - Thêm `runBusyButtonAction()` áp dụng cho `actionUserTier()` (`"ĐANG CÀI..."` / `"ĐANG GỠ..."`), `actionAdminTier()` (`"ĐANG CÀI..."` / `"ĐANG GỠ..."`), `renewRoom()`, `renewPin()`, và `saveSettingsBtn()` (`"ĐANG LƯU & ĐỒNG BỘ..."`).
+    - Cập nhật `toggleSwitch()` cho toàn bộ công tắc (`autostart`, `service`, `keepawake`, `network_qos`, `stealth_mode`, `auto_wakeup`, `block_input`, `privacy_curtain`, ...) để gắn `.is-busy` trong khi chờ `pywebview.api` hoàn tất và rollback nếu có lỗi.
+  - `tests/test_all_options_parity.py`: Mở rộng `test_gui_service_toggle_feedback_and_pending_recovery` kiểm tra `runBusyButtonAction`, `is-busy`, `_adminLeverBusy`.
+- **Kiểm chứng:**
+  - Đóng gói lại `relay-server/agent-package.zip` (`1,042,464 bytes`).
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest tests.test_all_options_parity tests.test_deployment_manager tests.test_gui_i18n tests.test_host_chat`: **55 tests in 9.703s — OK (Exit Code 0)**.
+
+
+
 
 
 

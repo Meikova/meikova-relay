@@ -1413,6 +1413,9 @@ class TestAllOptionsParity(unittest.TestCase):
 
         gui_html = (REPO_ROOT / "host_agent/gui_view.html").read_text(encoding="utf-8")
         self.assertIn("function setServiceActionBusy(", gui_html)
+        self.assertIn("function runBusyButtonAction(", gui_html)
+        self.assertIn("is-busy", gui_html)
+        self.assertIn("_adminLeverBusy", gui_html)
         self.assertIn("btn_starting", gui_html)
         self.assertIn("btn_stopping", gui_html)
         self.assertIn("Promise.resolve(req)", gui_html)
