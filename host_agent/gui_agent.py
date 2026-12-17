@@ -1645,6 +1645,7 @@ class MeikovaRelayHostGUI:
             self.btn_open_chat.pack_forget()
         self.btn_disconnect_client.pack_forget()
         self._log(self.t("log_service_stopped"))
+        return {"success": True, "status": "stopped", "message": "Service stopped"}
 
     def _on_service_status(self, status: str, detail: str = ""):
         if status == "ready":
@@ -2317,9 +2318,15 @@ class HostApi:
 
     def start_service(self):
         with self._service_lock:
-            if self._is_running:
-                return
+            has_live_backend = bool(
+                self._host_service is not None
+                or self._external_worker_mode is not None
+            )
+            if self._is_running and has_live_backend:
+                return {"success": True, "status": "ready", "message": "Service already running"}
             self._is_running = True
+
+        self._log("Đang khởi động dịch vụ...")
 
         relay_url = self._config.get("relay") or self._config.get("relay_url") or "wss://meikova-relay.onrender.com"
         room_id = self._config.get("room_id") or "RD-8888"
@@ -2350,8 +2357,8 @@ class HostApi:
                         from windows_service import is_running_as_system, read_system_worker_state
                     if not is_running_as_system():
                         worker_st = read_system_worker_state()
-                        srv_running = is_windows_service_running()
-                        if worker_st is not None or srv_running:
+                        svc_state = get_windows_service_state() if "get_windows_service_state" in globals() else ("running" if is_windows_service_running() else "stopped")
+                        if worker_st is not None or svc_state == "running":
                             self._reconcile_external_worker_config()
                             self._external_worker_mode = "system_service"
                             self._external_worker_pid = int(worker_st.get("pid", 0)) if worker_st else None
@@ -2363,8 +2370,8 @@ class HostApi:
                                 f"— Room {self._config.get('room_id', room_id)}."
                             )
                             self._on_service_status("ready")
-                            return
-                        # If Windows Service is installed (currently stopped) -> restart it cleanly instead of spawning duplicate user host!
+                            return {"success": True, "status": "ready", "message": "Attached to LocalSystem Service"}
+                        # If Windows Service is installed (stopped or stuck pending) -> clean-start/repair it instead of spawning duplicate user host!
                         if is_windows_service_installed():
                             ok_st, msg_st = start_windows_service_and_wait(self._config_path)
                             if ok_st:
@@ -2374,7 +2381,7 @@ class HostApi:
                                 self._push_deployment_update()
                                 self._log(f"[SYSTEM] {msg_st}")
                                 self._on_service_status("ready")
-                                return
+                                return {"success": True, "status": "ready", "message": msg_st}
                             self._log(f"[SYSTEM] {msg_st} — chuyển sang chạy chế độ người dùng trong GUI.")
                         elif is_current_user_admin():
                             # Fresh Admin launch without service installed -> auto-install LocalSystem Service for Lock Screen & UAC
@@ -2395,7 +2402,7 @@ class HostApi:
                                         f"dang phuc vu Room {room_id} voi full quyen Man hinh khoa & UAC."
                                     )
                                     self._on_service_status("ready")
-                                    return
+                                    return {"success": True, "status": "ready", "message": "Installed LocalSystem Service"}
                 # Check already-running non-service headless worker (via WORKER_IPC_PORT or legacy PID scan)
                 hw_state = _parse_worker_state_resp(send_worker_ipc_command("STATE", timeout=0.6))
                 ext_pids = find_external_host_worker_pids() if not hw_state else []
@@ -2413,7 +2420,7 @@ class HostApi:
                         f"— Room {self._config.get('room_id', room_id)}."
                     )
                     self._on_service_status("ready")
-                    return
+                    return {"success": True, "status": "ready", "message": "Attached to headless worker"}
             except Exception as _sys_err:
                 logger.debug("[GUI] External worker attach/handoff check skipped: %s", _sys_err)
 
@@ -2470,8 +2477,10 @@ class HostApi:
 
             self._host_service.on_chat_message = _on_webview_chat
         except Exception as e:
+            self._is_running = False
+            self._eval_js("window.__onServiceStatus && window.__onServiceStatus('stopped');")
             self._log(f"Service Init Error: {e}")
-            return
+            return {"success": False, "status": "stopped", "message": str(e)}
 
         def runner():
             loop = asyncio.new_event_loop()
@@ -2487,8 +2496,11 @@ class HostApi:
 
         self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
         self._log(self.t("log_service_started", room_id=room_id))
+        return {"success": True, "status": "ready", "message": "Service started"}
 
     def stop_service(self, stop_external: bool = True):
+        if stop_external:
+            self._log("Đang dừng dịch vụ...")
         with self._service_lock:
             self._external_poll_stop.set()
             if self._host_service:
@@ -2520,7 +2532,7 @@ class HostApi:
                             self._push_deployment_update()
                             self._log(f"[SYSTEM] {msg_stop}")
                             self._start_external_worker_poller()
-                            return
+                            return {"success": False, "status": "ready", "message": msg_stop}
                         self._log(f"[SYSTEM] {msg_stop}")
                     elif ext_mode == "system_service":
                         ok_stop, msg_stop = stop_windows_service_and_wait(timeout=8.0)
@@ -2529,7 +2541,7 @@ class HostApi:
                             self._eval_js("window.__onServiceStatus && window.__onServiceStatus('ready');")
                             self._push_deployment_update()
                             self._log(f"[SYSTEM] {msg_stop}")
-                            return
+                            return {"success": False, "status": "ready", "message": msg_stop}
                 # 2. Stop any running non-service headless / autostart / orphaned workers cleanly
                 if (ext_mode == "headless_worker" or ("unittest" not in sys.modules and os.environ.get("MEIKOVA_TEST_MODE") != "1")):
                     ipc_resp = send_worker_ipc_command("STOP", timeout=1.2)
@@ -2547,7 +2559,7 @@ class HostApi:
                             self._push_deployment_update()
                             self._log(f"[SYSTEM] {msg_ext}")
                             self._start_external_worker_poller()
-                            return
+                            return {"success": False, "status": "ready", "message": msg_ext}
                 self._external_worker_mode = None
                 self._external_worker_pid = None
 
@@ -2558,6 +2570,7 @@ class HostApi:
             if stop_external:
                 self._push_deployment_update()
         self._log(self.t("log_service_stopped"))
+        return {"success": True, "status": "stopped", "message": "Service stopped"}
 
     def _on_service_status(self, status: str, detail: str = ""):
         safe_st = json.dumps(status)

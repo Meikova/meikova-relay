@@ -704,6 +704,24 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Tag phát hành: `v1.14.9` đẩy song song `main` và tag lên `origin`.
 
 
+---
+
+## 44. Khắc phục nút Bật/Tắt dịch vụ không phản hồi & lỗi kẹt `START_PENDING` (`[build]`)
+- **Nguyên nhân gốc rễ phát hiện thực tế:**
+  1. **Không có phản hồi UI tức thì khi bấm Bật/Tắt (`host_agent/gui_view.html`):** `toggleMasterService()` gọi `stop_service()` / `start_service()` mà không khóa double-click, không hiển thị trạng thái `Đang dừng...` / `Đang khởi động...` hay ghi log trước khi đợi tác vụ hệ thống hoàn tất (~15–25s).
+  2. **Windows Service kẹt `START_PENDING` & tự respawn (`host_agent/deployment_manager.py`, `host_agent/gui_agent.py`):** `MeikovaRelayService` trên máy vẫn giữ `binPath="...\MeikovaRelayHost.exe" --service` (dễ kẹt `START_PENDING`), đồng thời `stop_windows_service_and_wait()` gọi `taskkill` khi `sc.exe failure` còn bật `restart/3000`, khiến SCM tự khởi động lại dịch vụ ngay sau khi tắt. Trong khi đó `is_windows_service_running()` coi `START_PENDING` là đang chạy, làm `start_service()` gắn nhầm hoặc kẹt không bật được; ngoài ra vòng chờ dừng gọi `powershell.exe Get-CimInstance` mỗi `0.25s` gây trễ ~17–25s.
+- **Thay đổi đã thực hiện:**
+  - `host_agent/gui_view.html`: Thêm `setServiceActionBusy()`, trạng thái `btn_starting` / `btn_stopping`, `status_starting` / `status_stopping`, ghi log tức thì `"Đang dừng dịch vụ..."` / `"Đang khởi động dịch vụ..."`, và xử lý `Promise.resolve(req).then(...).catch(...)` để luôn nhả khóa nút bấm.
+  - `host_agent/gui_agent.py`: Khắc phục trạng thái kẹt `_is_running = True` khi không có worker/service chạy thật, chỉ gắn `system_service` khi `svc_state == "running"` (không gắn nhầm `START_PENDING`), reset `_is_running = False` nếu init lỗi, và trả về JSON `{success, status, message}` từ `start_service()` / `stop_service()`.
+  - `host_agent/deployment_manager.py`: Tắt tạm `sc.exe failure` trước khi dừng dịch vụ để SCM không auto-respawn sau `taskkill`, giảm tần suất gọi PowerShell trong vòng chờ dừng (`1.0s`), và trong `start_windows_service_and_wait()` tự dọn tiến trình kẹt nếu `svc_state == "pending"`, tự động đồng bộ lại `binPath=` trỏ về native wrapper `MeikovaRelayService.exe` và khôi phục `sc.exe failure`.
+  - `tests/test_all_options_parity.py`: Bổ sung `test_gui_service_toggle_feedback_and_pending_recovery`.
+- **Kiểm chứng:**
+  - `py_compile` (`gui_agent.py`, `deployment_manager.py`) -> Exit Code 0.
+  - Đóng gói lại `relay-server/agent-package.zip`.
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest tests.test_all_options_parity tests.test_deployment_manager tests.test_gui_i18n tests.test_host_chat`: **55 tests in 9.906s — OK (Exit Code 0)**.
+
+
+
 
 
 

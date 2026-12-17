@@ -1405,6 +1405,45 @@ class TestAllOptionsParity(unittest.TestCase):
             mock_elev.assert_called_once()
             self.assertIn("--stop-all-workers --exclude-pids 99999", mock_elev.call_args[0][0])
 
+    def test_gui_service_toggle_feedback_and_pending_recovery(self):
+        """Verifies immediate GUI busy feedback on Start/Stop, stale _is_running recovery,
+        and Windows Service START_PENDING self-healing."""
+        from host_agent.gui_agent import HostApi
+        import tempfile
+
+        gui_html = (REPO_ROOT / "host_agent/gui_view.html").read_text(encoding="utf-8")
+        self.assertIn("function setServiceActionBusy(", gui_html)
+        self.assertIn("btn_starting", gui_html)
+        self.assertIn("btn_stopping", gui_html)
+        self.assertIn("Promise.resolve(req)", gui_html)
+
+        dep_src = (REPO_ROOT / "host_agent/deployment_manager.py").read_text(encoding="utf-8")
+        self.assertIn('if svc_state_now == "pending":', dep_src)
+        self.assertIn('"binPath="', dep_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            api = HostApi({"room_id": "RD-RECOVER"}, Path(td) / "config.json")
+            try:
+                # Stale _is_running=True with no live backend must NOT block start_service()
+                api._is_running = True
+                api._host_service = None
+                api._external_worker_mode = None
+                with patch("host_agent.gui_agent.HostService") as mock_hs_cls, \
+                     patch("host_agent.gui_agent.start_auto_update_loop"):
+                    mock_hs = unittest.mock.MagicMock()
+                    mock_hs_cls.return_value = mock_hs
+                    res = api.start_service()
+                    self.assertIsInstance(res, dict)
+                    self.assertTrue(res.get("success"))
+                    self.assertEqual(res.get("status"), "ready")
+                    mock_hs_cls.assert_called_once()
+                stop_res = api.stop_service(stop_external=False)
+                self.assertIsInstance(stop_res, dict)
+                self.assertTrue(stop_res.get("success"))
+                self.assertEqual(stop_res.get("status"), "stopped")
+            finally:
+                api.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

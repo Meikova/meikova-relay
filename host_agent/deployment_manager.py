@@ -878,6 +878,13 @@ def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
             _time.sleep(0.25)
         return False, "Dịch vụ Hệ thống 24/7 vẫn đang chạy (UAC bị hủy hoặc chưa kịp dừng)."
 
+    # Temporarily disable SCM auto-restart recovery so stopping/killing a stuck service never respawns it!
+    if is_windows_service_installed():
+        subprocess.run(
+            ["sc.exe", "failure", SERVICE_NAME, "reset=", "0", "actions=", ""],
+            capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+        )
+
     # Signal graceful WebSocket host_closing BEFORE stopping SCM / force-killing
     write_stop_signal()
     if read_system_worker_state() is not None:
@@ -891,18 +898,23 @@ def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
         manage_windows_service("stop")
 
     deadline = _time.monotonic() + timeout
-    halfway = _time.monotonic() + min(3.5, timeout * 0.45)
+    halfway = _time.monotonic() + min(3.0, timeout * 0.4)
     forced_kill = False
+    last_ps_check = 0.0
     while _time.monotonic() < deadline:
         srv_running = is_windows_service_running()
         worker_st = read_system_worker_state()
-        sys_pids = find_external_host_worker_pids(only_system_worker=True)
+        now_m = _time.monotonic()
+        # Avoid spawning powershell.exe Get-CimInstance every 0.25s while SCM/worker is still shutting down
+        if (not srv_running and worker_st is None) or (now_m - last_ps_check >= 1.0):
+            last_ps_check = now_m
+            sys_pids = find_external_host_worker_pids(only_system_worker=True)
         if not srv_running and worker_st is None and not sys_pids:
             clear_stop_signal()
             return True, "Đã dừng hoàn toàn Dịch vụ Hệ thống 24/7."
-        if not forced_kill and _time.monotonic() >= halfway:
+        if not forced_kill and now_m >= halfway:
             forced_kill = True
-            # Recover if Session-0 wrapper or PyInstaller child --system-worker hung during stop
+            # Recover if Session-0 wrapper or PyInstaller --onefile --service / --system-worker hung during stop
             subprocess.run(
                 ["taskkill.exe", "/F", "/T", "/IM", "MeikovaRelayService.exe"],
                 capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
@@ -911,6 +923,8 @@ def stop_windows_service_and_wait(timeout: float = 8.0) -> Tuple[bool, str]:
                 _taskkill_pid_tree(int(worker_st["pid"]))
             for wp in sys_pids:
                 _taskkill_pid_tree(wp)
+            for wp_all in find_external_host_worker_pids(include_all_workers=True):
+                _taskkill_pid_tree(wp_all)
         _time.sleep(0.25)
 
     remaining_sys = find_external_host_worker_pids(only_system_worker=True)
@@ -1014,22 +1028,49 @@ def start_windows_service_and_wait(source_config_path: Optional[Path] = None, ti
         return False, "Không thể bật Dịch vụ Hệ thống 24/7 (UAC bị hủy hoặc lỗi khởi động)."
 
     clear_stop_signal()
+    admin_dir = get_admin_install_dir()
+    svc_state_now = get_windows_service_state()
+    if svc_state_now == "pending":
+        # Recover any service stuck in START_PENDING/STOP_PENDING (e.g. legacy PyInstaller --onefile --service)
+        subprocess.run(
+            ["sc.exe", "failure", SERVICE_NAME, "reset=", "0", "actions=", ""],
+            capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+        )
+        subprocess.run(
+            ["taskkill.exe", "/F", "/T", "/IM", "MeikovaRelayService.exe"],
+            capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+        )
+        for wp in find_external_host_worker_pids(include_all_workers=True):
+            _taskkill_pid_tree(wp)
+        _time.sleep(0.4)
+
+    wrapper_exe = None
     if not is_windows_service_running():
         try:
-            build_native_scm_service_exe(get_admin_install_dir())
+            wrapper_exe = build_native_scm_service_exe(admin_dir)
         except Exception:
-            pass
+            wrapper_exe = None
+    # Self-heal legacy binPath ("MeikovaRelayHost.exe --service" -> native MeikovaRelayService.exe) & restore SCM failure recovery
+    if wrapper_exe is not None and wrapper_exe.exists():
+        subprocess.run(
+            ["sc.exe", "config", SERVICE_NAME, "binPath=", f'"{wrapper_exe}"', "start=", "auto", "obj=", "LocalSystem"],
+            capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+        )
+    subprocess.run(
+        ["sc.exe", "failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/3000/restart/5000/restart/10000"],
+        capture_output=True, check=False, creationflags=WIN_NO_WINDOW,
+    )
     if source_config_path:
         sync_config_to_program_data(source_config_path)
     ok, msg = manage_windows_service("start")
-    if not ok and "1056" not in (msg or "") and not is_windows_service_running():
+    if not ok and "1056" not in (msg or "") and get_windows_service_state() != "running":
         return False, msg or "Không thể khởi động MeikovaRelayService."
     deadline = _time.monotonic() + timeout
     while _time.monotonic() < deadline:
-        if read_system_worker_state() is not None:
+        if read_system_worker_state() is not None and get_windows_service_state() == "running":
             return True, "Dịch vụ Hệ thống 24/7 đang hoạt động."
         _time.sleep(0.25)
-    return is_windows_service_running(), "Dịch vụ Hệ thống 24/7 đã khởi động."
+    return (get_windows_service_state() == "running"), "Dịch vụ Hệ thống 24/7 đã khởi động."
 
 
 def manage_windows_service(action: str = "install", start_type: str = "auto", source_config_path: Optional[Path] = None) -> Tuple[bool, str]:
@@ -1139,11 +1180,11 @@ def manage_windows_service(action: str = "install", start_type: str = "auto", so
 
     elif action == "start":
         res = subprocess.run(["sc.exe", "start", SERVICE_NAME], capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW)
-        return res.returncode == 0, res.stdout.strip()
+        return res.returncode == 0, res.stderr.strip() or res.stdout.strip()
 
     elif action == "stop":
         res = subprocess.run(["sc.exe", "stop", SERVICE_NAME], capture_output=True, text=True, check=False, creationflags=WIN_NO_WINDOW)
-        return res.returncode == 0, res.stdout.strip()
+        return res.returncode == 0, res.stderr.strip() or res.stdout.strip()
 
     return False, f"Unknown action: {action}"
 

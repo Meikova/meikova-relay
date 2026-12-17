@@ -1341,7 +1341,11 @@
         lbl_log: "NHẬT KÝ HOẠT ĐỘNG:",
         btn_start: "● BẬT DỊCH VỤ",
         btn_stop: "■ DỪNG DỊCH VỤ",
+        btn_starting: "◌ ĐANG KHỞI ĐỘNG...",
+        btn_stopping: "◌ ĐANG DỪNG...",
         status_stopped: "● ĐÃ DỪNG",
+        status_starting: "● ĐANG KHỞI ĐỘNG...",
+        status_stopping: "● ĐANG DỪNG...",
         status_ready: "● SẴN SÀNG KẾT NỐI",
         status_reconnecting: "● ĐANG KẾT NỐI LẠI...",
         status_connected: "● ĐANG CÓ KẾT NỐI",
@@ -1422,7 +1426,11 @@
         lbl_log: "ACTIVITY LOG:",
         btn_start: "● START SERVICE",
         btn_stop: "■ STOP SERVICE",
+        btn_starting: "◌ STARTING...",
+        btn_stopping: "◌ STOPPING...",
         status_stopped: "● STOPPED",
+        status_starting: "● STARTING...",
+        status_stopping: "● STOPPING...",
         status_ready: "● READY TO CONNECT",
         status_reconnecting: "● RECONNECTING...",
         status_connected: "● ACTIVE SESSION",
@@ -1609,14 +1617,53 @@
       box.scrollTop = box.scrollHeight;
     }
 
+    let _serviceActionBusy = false;
+    function setServiceActionBusy(busy, mode) {
+      _serviceActionBusy = Boolean(busy);
+      const btnMaster = document.getElementById('btnMasterToggle');
+      const txtToggle = document.getElementById('txtMasterToggle');
+      const txtStatus = document.getElementById('txtStatus');
+      const pill = document.getElementById('statusPill');
+      if (btnMaster) {
+        btnMaster.disabled = _serviceActionBusy;
+        btnMaster.style.opacity = _serviceActionBusy ? '0.72' : '';
+        btnMaster.style.pointerEvents = _serviceActionBusy ? 'none' : '';
+      }
+      if (_serviceActionBusy) {
+        const isStopping = mode === 'stop';
+        if (txtToggle) txtToggle.innerText = t(isStopping ? 'btn_stopping' : 'btn_starting');
+        if (txtStatus) txtStatus.innerText = t(isStopping ? 'status_stopping' : 'status_starting');
+        if (pill) pill.className = 'status-pill status-reconnecting';
+      }
+    }
+
     // Bridge Calls
     function toggleMasterService() {
+      if (_serviceActionBusy) return;
       if (window.pywebview && window.pywebview.api) {
-        if (isServiceRunning) {
-          window.pywebview.api.stop_service();
-        } else {
-          window.pywebview.api.start_service();
-        }
+        const wasRunning = Boolean(isServiceRunning);
+        setServiceActionBusy(true, wasRunning ? 'stop' : 'start');
+        addLog(wasRunning ? 'Đang dừng dịch vụ...' : 'Đang khởi động dịch vụ...');
+        const req = wasRunning
+          ? window.pywebview.api.stop_service()
+          : window.pywebview.api.start_service();
+        Promise.resolve(req).then((res) => {
+          if (res && res.status === 'ready') {
+            window.__onServiceStatus('ready');
+          } else if (res && res.status === 'stopped') {
+            window.__onServiceStatus('stopped');
+          } else {
+            setServiceActionBusy(false);
+            window.__onServiceStatus(isServiceRunning ? 'ready' : 'stopped');
+          }
+          if (res && res.success === false && res.message) {
+            addLog(res.message);
+          }
+        }).catch((err) => {
+          setServiceActionBusy(false);
+          window.__onServiceStatus(isServiceRunning ? 'ready' : 'stopped');
+          addLog('Lỗi thao tác dịch vụ: ' + (err && err.message ? err.message : String(err || 'unknown')));
+        });
       }
     }
 
@@ -1869,6 +1916,9 @@
     };
 
     window.__onServiceStatus = function(status) {
+      if (status === 'ready' || status === 'stopped') {
+        setServiceActionBusy(false);
+      }
       const pill = document.getElementById('statusPill');
       const txtStatus = document.getElementById('txtStatus');
       const btnMaster = document.getElementById('btnMasterToggle');
