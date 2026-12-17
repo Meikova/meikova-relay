@@ -749,6 +749,19 @@ Toàn bộ tham số cấu hình của Meikova Relay đều có thể truyền q
   - Tag phát hành: `v1.14.10` đẩy song song `main` và tag lên `origin`.
 
 
+---
+
+## 47. Khắc phục lỗi bật/tắt Cloudflare Tunnel trả 401 (`sessionToken` -> `authToken`)
+- **Nguyên nhân gốc rễ:** `operateTunnel()` trong `web-client/js/app.js` kiểm tra biến `sessionToken` không tồn tại thay vì `authToken` / `localStorage.getItem('meikova_relay_token')`, nên header `Authorization: Bearer ...` không bao giờ được gửi lên `/api/tunnel/toggle`, `/api/tunnel/start`, `/api/tunnel/stop`, `/api/tunnel/restart`. Khi truy cập qua Docker bridge (`172.18.0.1`) hoặc link `trycloudflare.com`, server trả `401` (`{ ok: false, message: ... }`), còn client chỉ đọc `data.error` nên luôn hiện thông báo chung `"Thao tác Tunnel thất bại."`.
+- **Thay đổi đã thực hiện:**
+  - `web-client/js/app.js` & `relay-server/public/js/app.js`: Sửa `operateTunnel()` gửi `Authorization: Bearer <authToken || localStorage.getItem('meikova_relay_token')>` và hiển thị `data.error || data.message || t('toast.tunnel_failed')`.
+  - `tests/test_all_options_parity.py`: Bổ sung kiểm tra hồi quy cho `operateTunnel()` và parity giữa `web-client/js/app.js` với `relay-server/public/js/app.js`.
+- **Kiểm chứng:**
+  - `node --check` trên `web-client/js/app.js` và `relay-server/public/js/app.js` -> Exit Code 0.
+  - `.\.venv\Scripts\python.exe -W error::ResourceWarning -m unittest tests.test_all_options_parity tests.test_20_point_upgrade tests.test_auth_sync_and_linking`: **54 tests in 14.582s — OK (Exit Code 0)**.
+
+
+
 
 
 

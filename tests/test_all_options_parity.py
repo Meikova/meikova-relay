@@ -1417,6 +1417,13 @@ class TestAllOptionsParity(unittest.TestCase):
         self.assertIn("is-busy", gui_html)
         self.assertIn("_adminLeverBusy", gui_html)
         self.assertIn("btn_starting", gui_html)
+
+        web_app = (REPO_ROOT / "web-client/js/app.js").read_text(encoding="utf-8")
+        pub_app = (REPO_ROOT / "relay-server/public/js/app.js").read_text(encoding="utf-8")
+        self.assertEqual(web_app, pub_app)
+        self.assertNotIn("typeof sessionToken === 'string'", web_app)
+        self.assertIn("localStorage.getItem('meikova_relay_token')", web_app)
+        self.assertIn("data.error || data.message || t('toast.tunnel_failed')", web_app)
         self.assertIn("btn_stopping", gui_html)
         self.assertIn("Promise.resolve(req)", gui_html)
 

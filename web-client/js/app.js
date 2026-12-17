@@ -14398,8 +14398,9 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
 
       try {
         const headers = { 'Content-Type': 'application/json' };
-        if (typeof sessionToken === 'string' && sessionToken) {
-          headers['Authorization'] = `Bearer ${sessionToken}`;
+        const tok = (typeof authToken === 'string' && authToken) ? authToken : localStorage.getItem('meikova_relay_token');
+        if (tok) {
+          headers['Authorization'] = `Bearer ${tok}`;
         }
         const res = await fetch(endpoint, {
           method: 'POST',
@@ -14421,7 +14422,7 @@ registerProcessor('meikova-audio-ring', MeikovaAudioRingProcessor);
           }
           try { updateRelayModalData(); } catch (_) {}
         } else {
-          showToast(data.error || t('toast.tunnel_failed'), 'error');
+          showToast(data.error || data.message || t('toast.tunnel_failed'), 'error');
           fetchTunnelStatus();
         }
       } catch (err) {
